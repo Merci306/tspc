@@ -97,6 +97,39 @@ class LutOp(IRDLOperation):
 
 
 @irdl_op_definition
+class MulOp(IRDLOperation):
+    """y = clip(rint(a * b * scale), -128, 127)(逐元素乘,例如 SwiGLU 的 silu(gate)·up)。"""
+    name = "tsp.mul"
+    a = operand_def(TensorType)
+    b = operand_def(TensorType)
+    res = result_def(TensorType)
+    scale = prop_def(FloatAttr)
+
+
+@irdl_op_definition
+class AttentionOp(IRDLOperation):
+    """decode / 验证阶段的注意力(语义见 numerics.attention):
+        q [B, H·hd];k_cache / v_cache [Lc, KVH·hd];k_new / v_new [B, KVH·hd](本步新 token,追加在 cache 之后)
+        mask [B, Lc+B] int8(1 = 可见;用于因果 mask 和树注意力)
+        s = q·kᵀ(int32);z = s·scale_qk;p = softmax(z)(float32,被 mask 的位置不参与)
+        o = Σ_n rint(127·p)·v(int32);y = requant(o, scale_out)
+    """
+    name = "tsp.attention"
+    q = operand_def(TensorType)
+    k_cache = operand_def(TensorType)
+    v_cache = operand_def(TensorType)
+    k_new = operand_def(TensorType)
+    v_new = operand_def(TensorType)
+    mask = operand_def(TensorType)
+    res = result_def(TensorType)
+    heads = prop_def(IntegerAttr)
+    kv_heads = prop_def(IntegerAttr)
+    head_dim = prop_def(IntegerAttr)
+    scale_qk = prop_def(FloatAttr)
+    scale_out = prop_def(FloatAttr)
+
+
+@irdl_op_definition
 class MoeFfnOp(IRDLOperation):
     """MoE FFN(语义见 numerics.moe_ffn):
         logits = x·Wg;取 top-k 个专家;g = softmax(logits_sel · scale_gate)
@@ -146,6 +179,7 @@ class PreloadOp(_HostIO):
     byte = b 表示取 int32 张量的第 b 个字节平面(int32 向量拆成 4 个字节平面存在 4 个 slice 上)。"""
     name = "tsp.preload"
     byte = opt_prop_def(IntegerAttr)
+    xform = opt_prop_def(StringAttr)     # 特殊布局:"maskT:<H>" 注意力 mask 的转置布局;"zero" 全零行
 
 
 @irdl_op_definition
@@ -258,6 +292,10 @@ class VxmOp(_Isa):
         copy   (原样输出,用于把数据搬到另一个 slice)
         gacc   (vacc[slot] (+)= g[reg] * int32 输入,float32 累加;first 表示清零)
         gout   (无输入:requant(vacc[slot], scale) -> int8)
+        mul2   (两个 int8 逐元素相乘再乘 scale)
+        sum    (若干个 lane 互不重叠的 int8 向量相加,用于把各 head 的输出拼回自然布局)
+        smax / ssum / sprob  (注意力 softmax 的三遍:前 nparts 个操作数是 int32 部分和,
+                              可选最后一个是 mask 行;状态存在 VXM 累加器 slot 里)
     """
     name = "tsp.vxm"
     ins = var_operand_def(VectorType)
@@ -268,6 +306,8 @@ class VxmOp(_Isa):
     slot = opt_prop_def(IntegerAttr)
     reg = opt_prop_def(IntegerAttr)
     first = opt_prop_def(UnitAttr)
+    nparts = opt_prop_def(IntegerAttr)
+    masked = opt_prop_def(UnitAttr)
     res = opt_result_def(VectorType)
 
     def __init__(self, ins, fn, result_type=None, chip=0, **kw):
@@ -289,6 +329,48 @@ class RouteOp(_Isa):
     def __init__(self, logits, k, n_experts, scale, reg0, chip=0):
         super().__init__(operands=[logits],
                          properties=_props(chip, k=k, n_experts=n_experts, scale=scale, reg0=reg0))
+
+
+@irdl_op_definition
+class TLoadOp(_Isa):
+    """SXM 转置器:把输入(先按 perm 做 lane 置换,可来自 1~2 个向量)写进转置缓冲的第 row 行;
+    first 表示先把缓冲清零。perm[i] 是拼接后输入的下标,-1 表示填 0。"""
+    name = "tsp.tload"
+    ins = var_operand_def(VectorType)
+    unit = prop_def(StringAttr)          # SXM_W / SXM_E
+    row = prop_def(IntegerAttr)
+    perm = opt_prop_def(DenseArrayBase)
+    first = opt_prop_def(UnitAttr)
+
+    def __init__(self, ins, unit, row, perm=None, first=False, chip=0):
+        super().__init__(operands=[list(ins)],
+                         properties=_props(chip, unit=unit, row=row, perm=perm, first=first))
+
+
+@irdl_op_definition
+class TEmitOp(_Isa):
+    """SXM 转置器:输出转置缓冲的第 col 列(即转置后的第 col 行)。"""
+    name = "tsp.temit"
+    unit = prop_def(StringAttr)
+    col = prop_def(IntegerAttr)
+    res = result_def(VectorType)
+
+    def __init__(self, unit, col, vl=320, chip=0):
+        super().__init__(properties=_props(chip, unit=unit, col=col), result_types=[vec(i8, vl)])
+
+
+@irdl_op_definition
+class PermOp(_Isa):
+    """SXM lane 置换:out[i] = concat(ins)[perm[i]],perm[i] = -1 时填 0。"""
+    name = "tsp.perm"
+    ins = var_operand_def(VectorType)
+    unit = prop_def(StringAttr)
+    perm = prop_def(DenseArrayBase)
+    res = result_def(VectorType)
+
+    def __init__(self, ins, unit, perm, vl=320, chip=0):
+        super().__init__(operands=[list(ins)], properties=_props(chip, unit=unit, perm=perm),
+                         result_types=[vec(i8, vl)])
 
 
 @irdl_op_definition
@@ -316,6 +398,6 @@ class RecvOp(_Isa):
 
 
 ISA_OPS = (ReadOp, ReadIndOp, WriteOp, InstallOp, ActivateOp, MatvecOp, MatvecOutOp, VxmOp,
-           RouteOp, SendOp, RecvOp)
-TSP = Dialect("tsp", [RequantOp, AddOp, LutOp, MoeFfnOp, ProgramOp, PreloadOp, OutputOp, *ISA_OPS],
-              [LinkType])
+           RouteOp, SendOp, RecvOp, TLoadOp, TEmitOp, PermOp)
+TSP = Dialect("tsp", [RequantOp, AddOp, LutOp, MulOp, AttentionOp, MoeFfnOp, ProgramOp, PreloadOp, OutputOp,
+                      *ISA_OPS], [LinkType])

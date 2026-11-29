@@ -45,7 +45,7 @@ class Instr:
 @dataclass
 class Binary:
     instrs: list
-    preloads: list       # [(chip, slice, addr, tensor, index, byte)]
+    preloads: list       # [(chip, slice, addr, tensor, index, byte, xform)]
     outputs: list        # [(chip, slice, addr, tensor, index, shape)]
 
 
@@ -73,7 +73,8 @@ def emit(prog) -> Binary:
     for op in prog.body.block.ops:
         if isinstance(op, PreloadOp):
             byte = op.byte.value.data if op.byte is not None else None
-            preloads.append(_host(op) + (byte,))
+            xform = op.xform.data if op.xform is not None else None
+            preloads.append(_host(op) + (byte, xform))
             continue
         if isinstance(op, OutputOp):
             outputs.append(_host(op) + (tuple(a.value.data for a in op.shape.data),))
@@ -130,6 +131,8 @@ class Simulator:
         self.idx = {}                                   # (chip, reg) -> 专家号
         self.g = {}                                     # (chip, reg) -> gate 权重 float32
         self.vacc = {}                                  # (chip, slot) -> float32[V]
+        self.attn = {}                                  # (chip, slot) -> {"m": ..., "l": ...} softmax 状态
+        self.tbuf = defaultdict(lambda: np.zeros((V, V), np.int8))   # (chip, SXM) 转置缓冲
 
     def preload(self, chip, slice_, addr, data):
         self.sram[(chip, slice_, addr)] = np.asarray(data, dtype=np.int8).copy()
@@ -165,7 +168,7 @@ class Simulator:
         t = self.t
         cap = t.port_capacity()
         lat = {"tsp.read": t.lat_mem_read, "tsp.read_ind": t.lat_mem_read, "tsp.matvec_out": t.lat_mxm,
-               "tsp.vxm": t.lat_vxm, "tsp.recv": t.lat_recv}
+               "tsp.vxm": t.lat_vxm, "tsp.recv": t.lat_recv, "tsp.temit": t.lat_sxm, "tsp.perm": t.lat_sxm}
         used = defaultdict(int)
         busy = defaultdict(int)
         end = 0
@@ -228,6 +231,15 @@ class Simulator:
                 if got is None or got[0] != ins.link_in:
                     raise Hazard(f"{who} @ 第 {ins.cycle} 拍: 链路 {a['link']} 上没有期望的数据 v{ins.link_in}")
                 result = got[1]
+            elif op == "tsp.tload":
+                buf = self.tbuf[(ch, a["unit"])]
+                if "first" in a:
+                    buf[:] = 0
+                buf[a["row"]] = nm.perm_apply(opnd, a["perm"]) if "perm" in a else opnd[0]
+            elif op == "tsp.temit":
+                result = self.tbuf[(ch, a["unit"])][:, a["col"]].copy()
+            elif op == "tsp.perm":
+                result = nm.perm_apply(opnd, a["perm"])
             else:
                 raise Hazard(f"未知指令 {op}")
             done = ins.cycle + dur
@@ -261,6 +273,25 @@ class Simulator:
             return None
         if fn == "gout":
             return nm.requant(self.vacc[(ch, a["slot"])], a["scale"])
+        if fn == "mul2":
+            return nm.mul2(opnd[0], opnd[1], a["scale"])
+        if fn == "sum":
+            return np.clip(np.sum([np.asarray(v, np.int16) for v in opnd], axis=0), -128, 127).astype(np.int8)
+        if fn in ("smax", "ssum", "sprob"):
+            k = a["nparts"]
+            z = nm.score_z(opnd[:k], a["scale"])
+            mask = opnd[k] if "masked" in a else np.ones_like(z, np.int8)
+            key = (ch, a["slot"])
+            st = self.attn.setdefault(key, {})
+            if fn != "smax" and "m" not in st:
+                raise Hazard(f"{who} @ 第 {cycle} 拍: softmax 状态 {a['slot']} 未初始化")
+            if fn == "smax":
+                st["m"] = nm.smax(None if "first" in a else st["m"], z, mask)
+                return None
+            if fn == "ssum":
+                st["l"] = nm.ssum(None if "first" in a else st["l"], z, st["m"], mask)
+                return None
+            return nm.sprob(z, st["m"], st["l"], mask)
         raise Hazard(f"未知 VXM 函数 {fn}")
 
 

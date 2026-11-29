@@ -58,6 +58,76 @@ def gacc(acc, g: np.float32, x_int32):
     return term if acc is None else (acc + term).astype(np.float32)
 
 
+def mul2(a, b, scale: float) -> np.ndarray:
+    y = np.rint(np.asarray(a, np.float64) * np.asarray(b, np.float64) * scale)
+    return np.clip(y, -128, 127).astype(np.int8)
+
+
+def perm_apply(ins, perm) -> np.ndarray:
+    """SXM lane 置换:out[i] = concat(ins)[perm[i]],perm[i] < 0 填 0。"""
+    cat = np.concatenate([np.asarray(v, np.int8) for v in ins])
+    idx = np.asarray(perm, np.int64)
+    out = np.zeros(len(idx), np.int8)
+    ok = idx >= 0
+    out[ok] = cat[idx[ok]]
+    return out
+
+
+# ---- 注意力 softmax 的三遍(逐 lane、float32;沿位置 n 顺序累加)----
+def score_z(parts, scale: float) -> np.ndarray:
+    s = np.sum([np.asarray(p, np.int64) for p in parts], axis=0)
+    return s.astype(np.float32) * np.float32(scale)
+
+
+def smax(m, z, mask):
+    zm = np.where(np.asarray(mask) != 0, z, np.float32(-np.inf)).astype(np.float32)
+    return zm if m is None else np.maximum(m, zm)
+
+
+def ssum(l, z, m, mask):
+    with np.errstate(invalid="ignore"):
+        e = np.where(np.asarray(mask) != 0, np.exp(z - m), np.float32(0)).astype(np.float32)
+    return e if l is None else (l + e).astype(np.float32)
+
+
+def sprob(z, m, l, mask) -> np.ndarray:
+    with np.errstate(invalid="ignore", divide="ignore"):
+        p = np.where(np.asarray(mask) != 0, np.exp(z - m) / l, np.float32(0)).astype(np.float32)
+        return np.clip(np.rint(p * np.float32(127)), 0, 127).astype(np.int8)
+
+
+def attention(q, kc, vc, kn, vn, mask, H, KVH, hd, scale_qk, scale_out) -> np.ndarray:
+    """注意力参考实现。q [B, H·hd];K = concat(kc, kn) [L, KVH·hd];mask [B, L]。"""
+    B = q.shape[0]
+    K = np.concatenate([kc, kn]).astype(np.int64)
+    Vv = np.concatenate([vc, vn]).astype(np.int64)
+    L = K.shape[0]
+    grp = H // KVH
+    J = B * H
+    s = np.zeros((L, J), np.int64)                 # 分数的转置布局:每个位置一行,lane = (b, h)
+    msk = np.zeros((L, J), np.int8)
+    for b in range(B):
+        for h in range(H):
+            g = h // grp
+            j = b * H + h
+            s[:, j] = K[:, g * hd:(g + 1) * hd] @ q[b, h * hd:(h + 1) * hd].astype(np.int64)
+            msk[:, j] = mask[b, :L]
+    m = l = None
+    zs = [score_z([s[n]], scale_qk) for n in range(L)]
+    for n in range(L):
+        m = smax(m, zs[n], msk[n])
+    for n in range(L):
+        l = ssum(l, zs[n], m, msk[n])
+    P = np.stack([sprob(zs[n], m, l, msk[n]) for n in range(L)])      # [L, J]
+    out = np.zeros((B, H * hd), np.int8)
+    for b in range(B):
+        for h in range(H):
+            g, j = h // grp, b * H + h
+            o = (P[:, j].astype(np.int64) @ Vv[:, g * hd:(g + 1) * hd]).astype(np.int32)
+            out[b, h * hd:(h + 1) * hd] = requant(o, scale_out)
+    return out
+
+
 def moe_ffn(x, wg, w1, w2, k, scale_gate, scale1, scale2, relu):
     """MoE FFN 参考实现,x: [B, D] int8。每个 token 独立路由。"""
     B = x.shape[0]

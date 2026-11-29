@@ -21,9 +21,10 @@ from xdsl.dialects.linalg.ops import FillOp, MatmulOp
 from xdsl.passes import ModulePass
 
 from .dialect import (
-    ActivateOp, AddOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, OutputOp, PreloadOp,
-    ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RouteOp, SendOp, VxmOp, WriteOp, vec,
+    ActivateOp, AddOp, AttentionOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, MulOp, OutputOp,
+    PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RouteOp, SendOp, VxmOp, WriteOp, vec,
 )
+from .lower_attention import attn_needs, lower_attention
 from .target import Target
 
 
@@ -129,8 +130,8 @@ class _Lowerer:
         self.blk.add_op(op)          # xDSL 的 add_op 返回 None,包一层以便取 .res
         return op
 
-    def preload(self, chip, s, a, name, index, byte=None):
-        self.preloads.append(PreloadOp(s, a, name, index, chip=chip, byte=byte))
+    def preload(self, chip, s, a, name, index, byte=None, xform=None):
+        self.preloads.append(PreloadOp(s, a, name, index, chip=chip, byte=byte, xform=xform))
 
     def interleave(self, work: dict):
         keys = sorted(work)
@@ -164,7 +165,7 @@ class _Lowerer:
             act = Act("out" if n.res is ret else f"t{len(self.acts)}", B, N)
             if n.kind == "matmul":
                 act.prod = (lambda node: lambda nt: self.chip_plane(node, nt)[0])(n)
-            elif n.kind == "moe":
+            elif n.kind in ("moe", "attn"):
                 act.prod = (lambda c: lambda nt: c)(n.chips[0])
             else:
                 act.prod = (lambda node: lambda tt: node.chips[tt % len(node.chips)])(n)
@@ -209,6 +210,10 @@ class _Lowerer:
                 nodes.append(Node("add", o, [o.a, o.b], o.res))
             elif isinstance(o, LutOp):
                 nodes.append(Node("lut", o, [o.inp], o.res))
+            elif isinstance(o, MulOp):
+                nodes.append(Node("mul", o, [o.a, o.b], o.res))
+            elif isinstance(o, AttentionOp):
+                nodes.append(Node("attn", o, [o.q, o.k_new, o.v_new], o.res))
             elif isinstance(o, MoeFfnOp):
                 nodes.append(Node("moe", o, [o.x], o.res))
             elif isinstance(o, func.ReturnOp):
@@ -224,6 +229,8 @@ class _Lowerer:
             return [n.mm.inputs[1]] + ([n.bias] if n.bias is not None else [])
         if n.kind == "moe":
             return [n.op.wg, n.op.w1, n.op.w2]
+        if n.kind == "attn":
+            return [n.op.k_cache, n.op.v_cache, n.op.mask]      # 由 host 预置,不是激活
         return []
 
     def partition(self, nodes):
@@ -249,7 +256,9 @@ class _Lowerer:
                     for b in range(x.B):
                         for kt in range(x.T):
                             x.needs[(b, kt)].add((c, t.plane_side(p)))
-            elif n.kind in ("add", "lut"):
+            elif n.kind == "attn":
+                attn_needs(self, n, t)
+            elif n.kind in ("add", "lut", "mul"):
                 for v in n.ins:
                     a = self.acts[v]
                     for b in range(a.B):
@@ -388,6 +397,18 @@ class _Lowerer:
                 ra, rb = self.read_operands(c, b, tt, [a, b_])
                 self.deliver(lambda ra=ra, rb=rb, c=c: self.vxm([ra, rb], "add2", c, scale=sa, scale_b=sb),
                              out, b, tt, c)
+
+    def lower_mul(self, n):
+        a, b_, out = self.acts[n.op.a], self.acts[n.op.b], self.acts[n.res]
+        sc = n.op.scale.value.data
+        for b in range(out.B):
+            for tt in range(out.T):
+                c = out.prod(tt)
+                ra, rb = self.read_operands(c, b, tt, [a, b_])
+                self.deliver(lambda ra=ra, rb=rb, c=c: self.vxm([ra, rb], "mul2", c, scale=sc), out, b, tt, c)
+
+    def lower_attn(self, n):
+        lower_attention(self, n)
 
     def lower_lut(self, n):
         x, out = self.acts[n.op.inp], self.acts[n.res]

@@ -29,9 +29,11 @@ from xdsl.dialects.builtin import ArrayAttr, IntegerAttr, i64
 from xdsl.passes import ModulePass
 
 from .dialect import (
-    ActivateOp, InstallOp, LinkType, MatvecOp, MatvecOutOp, OutputOp, PreloadOp, ProgramOp,
-    ReadIndOp, ReadOp, RecvOp, RouteOp, SendOp, VxmOp, WriteOp,
+    ActivateOp, InstallOp, LinkType, MatvecOp, MatvecOutOp, OutputOp, PermOp, PreloadOp, ProgramOp,
+    ReadIndOp, ReadOp, RecvOp, RouteOp, SendOp, TEmitOp, TLoadOp, VxmOp, WriteOp,
 )
+
+_VACC_FNS = ("gacc", "gout", "smax", "ssum", "sprob")     # 使用 VXM 累加器 slot 的函数
 from .target import Target
 
 
@@ -53,11 +55,14 @@ def unit_of(op) -> str:
         return "VXM"
     if isinstance(op, (SendOp, RecvOp)):
         return f"L{op.link.value.data}"
+    if isinstance(op, (TLoadOp, TEmitOp, PermOp)):
+        return op.unit.data
     raise ScheduleError(f"未知指令 {op.name}")
 
 
 _PORT = {ReadOp: "rd", ReadIndOp: "rd", WriteOp: "wr", InstallOp: "install", ActivateOp: "activate",
-         MatvecOp: "mv", MatvecOutOp: "mv", VxmOp: "alu", RouteOp: "alu", SendOp: "tx", RecvOp: "rx"}
+         MatvecOp: "mv", MatvecOutOp: "mv", VxmOp: "alu", RouteOp: "alu", SendOp: "tx", RecvOp: "rx",
+         TLoadOp: "tload", TEmitOp: "temit", PermOp: "perm"}
 
 
 def port_of(op) -> str:
@@ -71,7 +76,7 @@ def port_duration(op, t: Target) -> int:
 
 def out_latency(op, t: Target) -> int:
     return {ReadOp: t.lat_mem_read, ReadIndOp: t.lat_mem_read, MatvecOutOp: t.lat_mxm,
-            VxmOp: t.lat_vxm, RecvOp: t.lat_recv}.get(type(op), 0)
+            VxmOp: t.lat_vxm, RecvOp: t.lat_recv, TEmitOp: t.lat_sxm, PermOp: t.lat_sxm}.get(type(op), 0)
 
 
 def value_width(v) -> int:
@@ -107,6 +112,7 @@ class _Scheduler:
         self.mem = defaultdict(lambda: [-1, -1])     # (chip, slice, addr) -> [last_write, last_read]
         self.regs = defaultdict(lambda: {"route": -1, "use": -1})   # (chip, reg)
         self.vacc = defaultdict(lambda: -1)          # (chip, slot) -> 最后一次访问
+        self.tr = defaultdict(lambda: {"load": -1, "first": -1, "emit": -1})   # (chip, SXM) 转置缓冲
         self.busy = defaultdict(int)
         self.makespan = 0
 
@@ -162,8 +168,14 @@ class _Scheduler:
             return max(max(self.regs[(ch, r)]["route"], self.regs[(ch, r)]["use"]) for r in regs) + 1
         if isinstance(op, VxmOp) and op.fn.data == "gacc":
             return max(self.vacc[(ch, op.slot.value.data)], self.regs[(ch, op.reg.value.data)]["route"]) + 1
-        if isinstance(op, VxmOp) and op.fn.data == "gout":
+        if isinstance(op, VxmOp) and op.fn.data in _VACC_FNS:
             return self.vacc[(ch, op.slot.value.data)] + 1
+        if isinstance(op, TLoadOp):
+            s = self.tr[(ch, op.unit.data)]
+            # 块的第一行:等上一块全部读出;其余行:等本块第一行(它负责清零)
+            return (max(s["load"], s["emit"]) if op.first is not None else s["first"]) + 1
+        if isinstance(op, TEmitOp):
+            return self.tr[(ch, op.unit.data)]["load"] + 1
         return 0
 
     def route_regs(self, op):
@@ -187,11 +199,18 @@ class _Scheduler:
         elif isinstance(op, RouteOp):
             for r in self.route_regs(op):
                 self.regs[(ch, r)]["route"] = c
-        elif isinstance(op, VxmOp) and op.fn.data in ("gacc", "gout"):
+        elif isinstance(op, VxmOp) and op.fn.data in _VACC_FNS:
             key = (ch, op.slot.value.data)
             self.vacc[key] = max(self.vacc[key], c)
             if op.fn.data == "gacc":
                 r = self.regs[(ch, op.reg.value.data)]; r["use"] = max(r["use"], c)
+        elif isinstance(op, TLoadOp):
+            s = self.tr[(ch, op.unit.data)]
+            s["load"] = max(s["load"], c)
+            if op.first is not None:
+                s["first"] = c
+        elif isinstance(op, TEmitOp):
+            s = self.tr[(ch, op.unit.data)]; s["emit"] = max(s["emit"], c)
 
     # ---------- 值在 stream 上的轨迹 ----------
     def value_tracks(self, group, rel, pos):

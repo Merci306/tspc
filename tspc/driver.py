@@ -15,7 +15,7 @@ from xdsl.dialects.linalg.ops import FillOp, MatmulOp
 from xdsl.parser import Parser
 
 from . import numerics as nm
-from .dialect import TSP, AddOp, LutOp, MoeFfnOp, ProgramOp, RequantOp
+from .dialect import TSP, AddOp, AttentionOp, LutOp, MoeFfnOp, MulOp, ProgramOp, RequantOp
 from .lowering import LowerToISA
 from .scheduler import ScheduleStats, schedule_program
 from .sim import Binary, Simulator, SimStats, emit
@@ -73,13 +73,28 @@ def _row(arr, index, V, byte=None):
     return nm.int32_byte_plane(out, byte) if byte is not None else out
 
 
+def _mask_row(mask, n, H, V):
+    """注意力 mask 的转置布局:位置 n 一行,lane j = b·H + h 的值为 mask[b, n]。"""
+    out = np.zeros(V, np.int8)
+    B = mask.shape[0]
+    if n < mask.shape[1]:
+        out[:B * H] = np.repeat(mask[:, n], H)
+    return out
+
+
 def run(c: Compiled, inputs: dict, hw: Target | None = None) -> tuple[dict, SimStats]:
     """在模拟芯片上执行。hw 默认与编译目标相同;传入不同的 hw 可以演示“为 A 编译、在 B 上跑”会出错。"""
     t = hw or c.target
     V = t.vl
     sim = Simulator(t)
-    for chip, s, a, name, index, byte in c.binary.preloads:
-        sim.preload(chip, s, a, _row(np.asarray(inputs[name]), index, V, byte))
+    for chip, s, a, name, index, byte, xform in c.binary.preloads:
+        if xform == "zero":
+            row = np.zeros(V, np.int8)
+        elif xform is not None and xform.startswith("maskT:"):
+            row = _mask_row(np.asarray(inputs[name]), index[0], int(xform.split(":")[1]), V)
+        else:
+            row = _row(np.asarray(inputs[name]), index, V, byte)
+        sim.preload(chip, s, a, row)
     stats = sim.run(c.binary)
     result = {}
     for chip, s, a, name, (b, tt), shape in c.binary.outputs:
@@ -110,6 +125,12 @@ def reference(text: str, inputs: dict) -> np.ndarray:
             env[o.res] = nm.add2(env[o.a], env[o.b], o.scale_a.value.data, o.scale_b.value.data)
         elif isinstance(o, LutOp):
             env[o.res] = nm.lut(env[o.inp], list(o.table.get_values()))
+        elif isinstance(o, MulOp):
+            env[o.res] = nm.mul2(env[o.a], env[o.b], o.scale.value.data)
+        elif isinstance(o, AttentionOp):
+            env[o.res] = nm.attention(env[o.q], env[o.k_cache], env[o.v_cache], env[o.k_new], env[o.v_new],
+                                      env[o.mask], o.heads.value.data, o.kv_heads.value.data,
+                                      o.head_dim.value.data, o.scale_qk.value.data, o.scale_out.value.data)
         elif isinstance(o, MoeFfnOp):
             env[o.res] = nm.moe_ffn(env[o.x], env[o.wg], env[o.w1], env[o.w2], o.k.value.data,
                                     o.scale_gate.value.data, o.scale1.value.data, o.scale2.value.data,
