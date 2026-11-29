@@ -41,10 +41,14 @@ class Compiled:
     binary: Binary
 
     def isa_text(self, limit: int | None = 40) -> str:
+        """调度后的 IR;preload 只显示条数,其余按程序顺序显示前 limit 行。"""
         lines = str(self.module).splitlines()
-        if limit is None or len(lines) <= limit:
-            return "\n".join(lines)
-        return "\n".join(lines[:limit] + [f"    ... (共 {len(lines)} 行,省略)"])
+        pre = [l for l in lines if '"tsp.preload"' in l]
+        body = [l for l in lines if '"tsp.preload"' not in l]
+        head = [f"    // ... 省略 {len(pre)} 条 tsp.preload(运行前由 host 写入 SRAM 的权重/输入)"]
+        if limit is not None and len(body) > limit:
+            body = body[:limit] + [f"    // ... (共 {len(body)} 行,省略)"]
+        return "\n".join(body[:2] + head + body[2:])
 
 
 def compile_mlir(text: str, target: Target = Target()) -> Compiled:

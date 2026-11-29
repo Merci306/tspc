@@ -84,7 +84,10 @@ def lower_func(f: func.FuncOp, t: Target) -> ProgramOp:
     alloc = SramAllocator(t)
     prog = ProgramOp(f.sym_name.data)
     blk = prog.body.block
-    emit = blk.add_op
+
+    def emit(op):
+        blk.add_op(op)          # xDSL 的 add_op 返回 None,这里包一层以便链式取 .res
+        return op
 
     arg_names = {a: (a.name_hint or f"arg{i}") for i, a in enumerate(f.body.block.args)}
     weight_args = {o.inputs[1] for o in f.body.walk() if isinstance(o, MatmulOp)}
