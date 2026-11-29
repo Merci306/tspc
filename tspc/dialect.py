@@ -196,6 +196,43 @@ class ShuffleOp(IRDLOperation):
 
 
 @irdl_op_definition
+class SparseAttentionOp(IRDLOperation):
+    """稀疏注意力(DeepSeek V3.2 DSA / V4 CSA):tsp.topk_index 选出的 k 个压缩 KV 行 + 窗口 cache + 新 token 一起做注意力。
+    参与注意力的位置依次是 [ck[sel[0..k-1]] | k_cache | k_new],mask: [B, k + Lc + B];K、V 都取同一张量(MQA)。
+    芯片上用索引寄存器间接取行(read_ind),时序与选中哪几行无关。目前要求 B = 1(每个 query 各选各的行)。"""
+    name = "tsp.sparse_attention"
+    q = operand_def(TensorType)
+    k_cache = operand_def(TensorType)
+    k_new = operand_def(TensorType)
+    mask = operand_def(TensorType)
+    ck = operand_def(TensorType)
+    sel = operand_def(TensorType)
+    res = result_def(TensorType)
+    heads = prop_def(IntegerAttr)
+    head_dim = prop_def(IntegerAttr)
+    scale_qk = prop_def(FloatAttr)
+    scale_out = prop_def(FloatAttr)
+
+
+@irdl_op_definition
+class TopkIndexOp(IRDLOperation):
+    """稀疏注意力的 indexer(DeepSeek V3.2 DSA / V4 CSA 的 lightning indexer;语义见 numerics.index_topk):
+        score[s] = Σ_h w_h · ReLU(scale · q_h·k_s),只在 valid[s] = 1 的位置里取 top-k(并列取下标小的)
+    qi: [1, H·di];kit: [di, S](indexer key cache 的转置:每个维度一行、lane = 位置,由 host 维护);
+    valid: [1, S] int8。结果是 k 个位置号,在芯片上存在索引寄存器里,供 tsp.attention 间接取行。"""
+    name = "tsp.topk_index"
+    qi = operand_def(TensorType)
+    kit = operand_def(TensorType)
+    valid = operand_def(TensorType)
+    res = result_def(TensorType)        # [1, k] i32
+    heads = prop_def(IntegerAttr)
+    dim = prop_def(IntegerAttr)
+    k = prop_def(IntegerAttr)
+    scale = prop_def(FloatAttr)
+    head_w = prop_def(DenseArrayBase)   # f64 [H]
+
+
+@irdl_op_definition
 class Conv1dOp(IRDLOperation):
     """因果深度卷积(Gated DeltaNet 的短卷积,decode 形式;语义见 numerics.conv_apply):
         xx = concat(hist, x)(hist 是之前 K-1 个 token 的输入行,由 host 保存);
@@ -458,10 +495,11 @@ class RouteOp(_Isa):
     n_experts = prop_def(IntegerAttr)
     scale = prop_def(FloatAttr)
     reg0 = prop_def(IntegerAttr)
+    slot = opt_prop_def(IntegerAttr)     # 设了 slot:分数取自 VXM 累加器(float32,转成保序整数键),操作数是有效位掩码行
 
-    def __init__(self, logits, k, n_experts, scale, reg0, chip=0):
+    def __init__(self, logits, k, n_experts, scale, reg0, chip=0, slot=None):
         super().__init__(operands=[logits],
-                         properties=_props(chip, k=k, n_experts=n_experts, scale=scale, reg0=reg0))
+                         properties=_props(chip, k=k, n_experts=n_experts, scale=scale, reg0=reg0, slot=slot))
 
 
 @irdl_op_definition
@@ -532,5 +570,5 @@ class RecvOp(_Isa):
 
 ISA_OPS = (ReadOp, ReadIndOp, WriteOp, InstallOp, ActivateOp, MatvecOp, MatvecOutOp, VxmOp,
            RouteOp, SendOp, RecvOp, TLoadOp, TEmitOp, PermOp)
-TSP = Dialect("tsp", [RequantOp, RequantPcOp, RopeOp, AddOp, LutOp, MulOp, RmsNormOp, AttentionOp, ShuffleOp, Conv1dOp, GdnOp, MoeFfnOp,
+TSP = Dialect("tsp", [RequantOp, RequantPcOp, RopeOp, AddOp, LutOp, MulOp, RmsNormOp, AttentionOp, SparseAttentionOp, ShuffleOp, TopkIndexOp, Conv1dOp, GdnOp, MoeFfnOp,
                       ProgramOp, PreloadOp, OutputOp, *ISA_OPS], [LinkType])

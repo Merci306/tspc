@@ -17,7 +17,7 @@ from xdsl.parser import Parser
 
 from . import numerics as nm
 from .dialect import (TSP, AddOp, AttentionOp, LutOp, MoeFfnOp, MulOp, ProgramOp, RequantOp, RequantPcOp,
-                      RmsNormOp, RopeOp, ShuffleOp, Conv1dOp, GdnOp)
+                      RmsNormOp, RopeOp, ShuffleOp, Conv1dOp, GdnOp, SparseAttentionOp, TopkIndexOp)
 from xdsl.dialects.builtin import Float32Type
 
 from .lowering import LowerToISA, fmt_of
@@ -229,6 +229,15 @@ def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
                                       F(o.q), F(o.k_cache), F(o.v_cache), F(o.res))
         elif isinstance(o, ShuffleOp):
             env[o.res] = nm.shuffle([env[v] for v in o.ins], list(o.perm.get_values()))
+        elif isinstance(o, TopkIndexOp):
+            env[o.res] = nm.index_topk(env[o.qi], env[o.kit], env[o.valid], o.heads.value.data, o.dim.value.data,
+                                       o.k.value.data, o.scale.value.data, [float(x) for x in o.head_w.get_values()],
+                                       F(o.qi), F(o.kit))
+        elif isinstance(o, SparseAttentionOp):
+            kc = np.concatenate([np.asarray(env[o.ck])[env[o.sel][0]], np.asarray(env[o.k_cache])])
+            env[o.res] = nm.attention(env[o.q], kc, kc, env[o.k_new], env[o.k_new], env[o.mask], o.heads.value.data,
+                                      1, o.head_dim.value.data, o.scale_qk.value.data, o.scale_out.value.data,
+                                      F(o.q), F(o.k_cache), F(o.k_cache), F(o.res))
         elif isinstance(o, Conv1dOp):
             env[o.res] = nm.conv1d(env[o.x], env[o.hist], env[o.w], o.scale_x.value.data, o.scale_w.value.data,
                                    o.scale_out.value.data, o.silu is not None, F(o.x), F(o.res))

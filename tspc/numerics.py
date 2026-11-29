@@ -429,6 +429,37 @@ def gdn(q, k, v, a, b, z, state, alog, dtb, w, H, KH, dk, dv, sc, fq="i8", fk="i
     return out, S
 
 
+# ---------------- 稀疏注意力的 indexer(DeepSeek V3.2 DSA / V4 CSA)----------------
+def f32_key(x) -> np.ndarray:
+    """float32 -> 保序的整数键(负数翻转低 31 位):整数大小顺序与浮点大小顺序一致,可直接交给 route 取 top-k。"""
+    b = np.asarray(x, np.float32).view(np.int32).astype(np.int64)
+    return np.where(b < 0, b ^ 0x7FFFFFFF, b)
+
+
+def index_acc(acc, units, ush: int, scale: float, w_h: float):
+    """第 h 个 indexer head:acc += w_h · ReLU(q_h·k_s · scale)(float32,按 head 顺序累加)。"""
+    t = (np.asarray(units, np.float64) * 2.0 ** -ush * scale).astype(F32)
+    acc = np.zeros_like(t) if acc is None else acc
+    return (acc + F32(w_h) * np.maximum(t, F32(0))).astype(F32)
+
+
+def index_key(acc, valid) -> np.ndarray:
+    key = f32_key(acc)
+    key[np.asarray(valid)[:len(key)] == 0] = np.iinfo(np.int32).min
+    return key
+
+
+def index_topk(qi, kit, valid, H, di, k, scale, head_w, fq="i8", fk="i8"):
+    """tsp.topk_index 的参考实现:返回 [1, k] 个位置号。"""
+    ush = UNIT_SHIFT[fq] + UNIT_SHIFT[fk]
+    uq, uk = units(qi[0], fq), units(kit, fk)                    # uk: [di, S]
+    acc = None
+    for h in range(H):
+        acc = index_acc(acc, uq[h * di:(h + 1) * di] @ uk, ush, scale, head_w[h])
+    key = index_key(acc, valid[0])
+    return np.argsort(-key, kind="stable")[:k][None, :].astype(np.int32)
+
+
 def moe_ffn(x, wg, w1, w2, k, scale_gate, scale1, scale2, relu):
     """MoE FFN 参考实现,x: [B, D] int8。每个 token 独立路由。"""
     B = x.shape[0]

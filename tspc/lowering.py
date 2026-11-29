@@ -23,7 +23,7 @@ from xdsl.passes import ModulePass
 from xdsl.dialects.builtin import DenseArrayBase, f32, f64, i32
 
 from .dialect import (
-    ActivateOp, AddOp, AttentionOp, Conv1dOp, GdnOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, MulOp, OutputOp, PermOp,
+    ActivateOp, AddOp, AttentionOp, Conv1dOp, GdnOp, SparseAttentionOp, TopkIndexOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, MulOp, OutputOp, PermOp,
     PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RequantPcOp, RmsNormOp, RopeOp, RouteOp, SendOp, ShuffleOp,
     VxmOp, WriteOp, _i, vec,
 )
@@ -173,6 +173,10 @@ def collect_nodes(f):
             nodes.append(Node("norm", o, [o.x], o.res))
         elif isinstance(o, ShuffleOp):
             nodes.append(Node("shuffle", o, list(o.ins), o.res))
+        elif isinstance(o, SparseAttentionOp):
+            nodes.append(Node("sattn", o, [o.q, o.k_new], o.res))
+        elif isinstance(o, TopkIndexOp):
+            nodes.append(Node("topk", o, [o.qi], o.res))
         elif isinstance(o, Conv1dOp):
             nodes.append(Node("conv", o, [o.x], o.res))
         elif isinstance(o, GdnOp):
@@ -203,6 +207,10 @@ def weight_operands(n):
         return [n.op.w]
     if n.kind == "conv":
         return [n.op.hist, n.op.w]
+    if n.kind == "sattn":
+        return [n.op.k_cache, n.op.mask, n.op.ck]
+    if n.kind == "topk":
+        return [n.op.kit, n.op.valid]
     if n.kind == "gdn":
         return [n.op.state, n.op.a_log, n.op.dt_bias, n.op.w]
     return []
@@ -241,6 +249,8 @@ class _Lowerer:
         self.ph = {}                 # 占位地址 -> (chip, slice, 入口地址)
         self.frame = {}              # (chip, slice) -> 本段占用的地址数(帧大小)
         self.extra_out = {}          # 非激活结果 -> [(chip, slice, addr, index, byte, shape)](按字节平面取回)
+        self.idx_regs = {}           # tsp.topk_index 的结果 -> (起始索引寄存器, k)
+        self.reg_rr = 0
 
     # ---------------- 工具 ----------------
     def emit(self, op):
@@ -302,7 +312,7 @@ class _Lowerer:
             act = Act(ret_name.get(n.res, f"t{len(self.acts)}"), B, N)
             if n.kind == "matmul":
                 act.prod = (lambda node: lambda nt: self.chip_plane(node, nt)[0])(n)
-            elif n.kind in ("moe", "attn", "norm", "rope", "shuffle", "conv", "gdn"):
+            elif n.kind in (("moe", "attn", "sattn", "topk", "norm", "rope", "shuffle", "conv", "gdn")):
                 act.prod = (lambda c: lambda nt: c)(n.chips[0])
             else:
                 act.prod = (lambda node: lambda tt: node.chips[tt % len(node.chips)])(n)
@@ -371,7 +381,7 @@ class _Lowerer:
                 for b in range(x.B):
                     for tt in range(x.T):
                         x.needs[(b, tt)].add((n.chips[0], "W"))
-            if n.kind in ("conv", "gdn"):          # 激活输入都在西侧(gdn 的 q、k、a、b 经 SXM_W 广播)
+            if n.kind in ("conv", "gdn", "topk"):  # 激活输入都在西侧(gdn 的 q、k、a、b 经 SXM_W 广播)
                 for v in n.ins:
                     a = self.acts[v]
                     for b in range(a.B):
@@ -397,7 +407,7 @@ class _Lowerer:
                     for b in range(x.B):
                         for kt in range(x.T):
                             x.needs[(b, kt)].add((c, t.plane_side(p)))
-            elif n.kind == "attn":
+            elif n.kind in ("attn", "sattn"):
                 attn_needs(self, n, t)
             elif n.kind in ("add", "lut", "mul"):
                 for v in n.ins:
@@ -857,6 +867,47 @@ class _Lowerer:
                         self.emit(WriteOp(upd, s_, a_, chip=c, byte=byte))
         self.extra_out[op.state_out] = [(c, s_, a_, (i, tt), byte, (dk, lanes))
                                         for (i, tt), locs in sloc.items() for byte, (s_, a_) in enumerate(locs)]
+
+    # ---------------- 稀疏注意力(DeepSeek V3.2 DSA / V4 CSA)----------------
+    def lower_topk(self, n):
+        """indexer:转置的 key cache(每个维度一行,lane = 位置)装进 MXM,每个 indexer head 一次矩阵向量乘
+        得到全部位置的分数;VXM 累加 w_h·ReLU(·);再转成保序整数键,由 route 取 top-k 写进索引寄存器。"""
+        t, V, c, op = self.t, self.V, n.chips[0], n.op
+        qi = self.acts[op.qi]
+        H, di, k = op.heads.value.data, op.dim.value.data, op.k.value.data
+        S = _shape(op.kit)[1]
+        if S > V or di > V:
+            raise LoweringError(f"indexer:位置数 {S} 与维数 {di} 都不能超过 {V}")
+        if k > t.n_idx_regs:
+            raise LoweringError("top-k 超过索引寄存器个数")
+        fq, fk = fmt_of(op.qi), fmt_of(op.kit)
+        rows = []
+        for r in range(di):
+            rows.append(self.alloc.alloc(c, "W"))
+            self.preload(c, *rows[-1], self.names[op.kit], (r, 0))
+        P = 0
+        self.install_tile(c, P, lambda r: rows[r] if r < di else self.zero_row(c), fmt=_f(fk))
+        vs = self.vslot
+        self.vslot += 1
+        hw = [float(x) for x in op.head_w.get_values()]
+        ush = UNIT_SHIFT[fq] + UNIT_SHIFT[fk]
+        for h in range(H):
+            gl = [h * di + r for r in range(di)]
+            ts = sorted({g // V for g in gl})
+            locs = self.distinct(c, [qi.loc[(c, "W", 0, x)] for x in ts], ["W"] * len(ts))
+            qh = self.bcast(c, locs, [ts.index(g // V) * V + g % V for g in gl])
+            mv = self.emit(MatvecOutOp(qh, P, 0, True, V, chip=c, fmt=_f(fq))).res
+            self.vxm([mv], "iacc", c, result=False, slot=vs, first=(h == 0), ush=ush or None,
+                     fs=_farr([op.scale.value.data, hw[h]]), alus=3)
+        vloc = self.alloc.alloc(c, "W")
+        self.preload(c, *vloc, self.names[op.valid], (0, 0))
+        reg0 = self.reg_rr % t.n_idx_regs
+        self.reg_rr += k
+        self.emit(RouteOp(self.emit(ReadOp(*vloc, V, chip=c)).res, k, S, 0.0, reg0, chip=c, slot=vs))
+        self.idx_regs[op.res] = (reg0, k)
+
+    def lower_sattn(self, n):
+        lower_attention(self, n)
 
     def zero_row(self, c):
         if not hasattr(self, "_zero"):

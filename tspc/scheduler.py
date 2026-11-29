@@ -34,7 +34,7 @@ from .dialect import (
 )
 
 _VACC_FNS = ("gacc", "gout", "smax", "ssum", "sprob", "rms", "rmsmul",
-             "gdn_acc", "gdn_gate", "gdn_mix", "gdn_sq", "gdn_norm", "gdn_upd")     # 使用 VXM 累加器 slot 的函数
+             "gdn_acc", "gdn_gate", "gdn_mix", "gdn_sq", "gdn_norm", "gdn_upd", "iacc", "ikey")     # 使用 VXM 累加器 slot 的函数
 from .target import Target
 
 
@@ -177,7 +177,10 @@ class _Scheduler:
             return max(w, r) + 1
         if isinstance(op, RouteOp):
             regs = self.route_regs(op)
-            return max(max(self.regs[(ch, r)]["route"], self.regs[(ch, r)]["use"]) for r in regs) + 1
+            lb = max(max(self.regs[(ch, r)]["route"], self.regs[(ch, r)]["use"]) for r in regs) + 1
+            if op.slot is not None:
+                lb = max(lb, self.vacc[(ch, op.slot.value.data)] + 1)
+            return lb
         if isinstance(op, VxmOp) and op.fn.data == "gacc":
             return max(self.vacc[(ch, op.slot.value.data)], self.regs[(ch, op.reg.value.data)]["route"]) + 1
         if isinstance(op, VxmOp) and op.fn.data in _VACC_FNS:
@@ -213,6 +216,9 @@ class _Scheduler:
         elif isinstance(op, RouteOp):
             for r in self.route_regs(op):
                 self.regs[(ch, r)]["route"] = c
+            if op.slot is not None:
+                key = (ch, op.slot.value.data)
+                self.vacc[key] = max(self.vacc[key], c)
         elif isinstance(op, VxmOp) and op.fn.data in _VACC_FNS:
             key = (ch, op.slot.value.data)
             self.vacc[key] = max(self.vacc[key], c)

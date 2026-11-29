@@ -231,6 +231,8 @@ def profile(binary: Binary, t: Target, iface=frozenset()) -> Profile:
         elif op == "tsp.route":
             for j in range(a["k"]):
                 ev(("reg", ch, (a["reg0"] + j) % t.n_idx_regs), c)
+            if "slot" in a:
+                ev(("vslot", ch, a["slot"]), c)
         elif op == "tsp.read_ind":
             ev(("reg", ch, a["reg"]), c)
         elif op in ("tsp.tload", "tsp.temit"):

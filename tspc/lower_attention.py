@@ -17,9 +17,20 @@
 """
 from xdsl.dialects.builtin import DenseArrayBase, i32
 
+from dataclasses import dataclass
+
 from .dialect import (
-    ActivateOp, InstallOp, MatvecOp, MatvecOutOp, PermOp, ReadOp, TEmitOp, TLoadOp, WriteOp,
+    ActivateOp, InstallOp, MatvecOp, MatvecOutOp, PermOp, ReadIndOp, ReadOp, SparseAttentionOp, TEmitOp, TLoadOp,
+    WriteOp,
 )
+
+
+@dataclass(frozen=True)
+class Ind:
+    """间接地址:base + idx[reg]·stride(索引寄存器由 tsp.route 写入)。"""
+    base: int
+    stride: int
+    reg: int
 
 
 class AttentionLoweringError(Exception):
@@ -34,8 +45,16 @@ def _perm(lst):
     return DenseArrayBase.from_list(i32, [int(x) for x in lst])
 
 
+def kv_ops(op):
+    """(k_cache, v_cache, k_new, v_new, kv_heads):稀疏注意力是 MQA,K、V 取同一张量。"""
+    if isinstance(op, SparseAttentionOp):
+        return op.k_cache, op.k_cache, op.k_new, op.k_new, 1
+    return op.k_cache, op.v_cache, op.k_new, op.v_new, op.kv_heads.value.data
+
+
 def attn_dims(op, q_act):
-    H, KVH, hd = op.heads.value.data, op.kv_heads.value.data, op.head_dim.value.data
+    H, hd = op.heads.value.data, op.head_dim.value.data
+    KVH = kv_ops(op)[4]
     Lc = list(op.k_cache.type.get_shape())[0]
     return H, KVH, hd, Lc, q_act.B
 
@@ -43,7 +62,8 @@ def attn_dims(op, q_act):
 def attn_needs(L, n, t):
     """需求分析:q 要在用到的各侧都有一份;新 token 的 k/v 第 kt 块放在 plane kt 那一侧。"""
     op = n.op
-    q, kn, vn = (L.acts[v] for v in (op.q, op.k_new, op.v_new))
+    _, _, kn_v, vn_v, _ = kv_ops(op)
+    q, kn, vn = L.acts[op.q], L.acts[kn_v], L.acts[vn_v]
     H, KVH, hd, Lc, B = attn_dims(op, q)
     KT = cdiv(KVH * hd, t.vl)
     c = n.chips[0]
@@ -60,11 +80,18 @@ def attn_needs(L, n, t):
 def lower_attention(L, n):
     t, V = L.t, L.V
     op, c = n.op, n.chips[0]
-    q, kn, vn, out = (L.acts[v] for v in (op.q, op.k_new, op.v_new, n.res))
+    kc_v, vc_v, kn_v, vn_v, _ = kv_ops(op)
+    q, kn, vn, out = (L.acts[v] for v in (op.q, kn_v, vn_v, n.res))
     H, KVH, hd, Lc, B = attn_dims(op, q)
     grp = H // KVH
     kvd = KVH * hd
-    NL = Lc + B                         # 总位置数
+    sparse = isinstance(op, SparseAttentionOp)
+    pre = 0                             # 稀疏注意力:排在最前面、经索引寄存器间接取的 k 行
+    if sparse:
+        reg0, pre = L.idx_regs[op.sel]
+        if B != 1:
+            raise AttentionLoweringError("稀疏注意力目前要求 B = 1(每个 query 各自选行)")
+    NL = pre + Lc + B                   # 总位置数
     J = B * H
     KT = cdiv(kvd, V)
     NB = cdiv(NL, V)
@@ -74,18 +101,21 @@ def lower_attention(L, n):
         raise AttentionLoweringError(f"B·H = {J} 超过 {V}(需要按 query 分块,尚未实现)")
     if KT > t.n_planes:
         raise AttentionLoweringError(f"kv 维度 {kvd} 超过 {t.n_planes}×{V}")
-    kc_name, vc_name, mask_name = (L.names[v] for v in (op.k_cache, op.v_cache, op.mask))
+    kc_name, vc_name, mask_name = (L.names[v] for v in (kc_v, vc_v, op.mask))
     sqk, sout = op.scale_qk.value.data, op.scale_out.value.data
     from .lowering import fmt_of, _f
     from .numerics import UNIT_SHIFT
-    fq, fk, fv, fo = fmt_of(op.q), fmt_of(op.k_cache), fmt_of(op.v_cache), fmt_of(n.res)
+    fq, fk, fv, fo = fmt_of(op.q), fmt_of(kc_v), fmt_of(vc_v), fmt_of(n.res)
     ush_qk, ush_v = UNIT_SHIFT[fq] + UNIT_SHIFT[fk], UNIT_SHIFT[fv]
     side = t.plane_side
     sxm = lambda p: "SXM_W" if side(p) == "W" else "SXM_E"        # noqa: E731
     emit, alloc = L.emit, L.alloc
 
     def read(loc):
-        return emit(ReadOp(*loc, V, chip=c)).res
+        s_, a_ = loc
+        if isinstance(a_, Ind):
+            return emit(ReadIndOp(s_, a_.base, a_.stride, a_.reg, V, chip=c)).res
+        return emit(ReadOp(s_, a_, V, chip=c)).res
 
     def distinct(locs, sides):
         """同一刚性组里多个读如果落在同一个 slice(读口冲突且必须同拍发出),先把冲突的搬到别的 slice。"""
@@ -106,27 +136,37 @@ def lower_attention(L, n):
         zero[sd] = alloc.alloc(c, sd)
         L.preload(c, *zero[sd], "__zero__", (0, 0), xform="zero")
     # K 与 V 是同一个张量(MLA 吸收形式:KV cache 每个位置只存一份潜向量,所有 head 共享)时只存一份
-    alias = op.k_cache is op.v_cache and op.k_new is op.v_new
+    alias = kc_v is vc_v and kn_v is vn_v
+    cbase = {}
+    if sparse:                          # 压缩 cache:每个 kv 分块的所有行放在同一 slice 的连续地址上(便于间接寻址)
+        S = list(op.ck.type.get_shape())[0]
+        for kt in range(KT):
+            cbase[kt] = alloc.alloc(c, side(kt), n=S)
+            for r in range(S):
+                L.preload(c, cbase[kt][0], cbase[kt][1] + r, L.names[op.ck], (r, kt))
+    avoid = {cbase[kt][0] for kt in cbase}
     for p in range(NL):
-        s, a = alloc.alloc(c, "W")
+        s, a = alloc.alloc(c, "W", avoid=avoid)
         mask_loc[p] = (s, a)
         L.preload(c, s, a, mask_name, (p, 0), xform=f"maskT:{H}")
         used = {s}
         for kt in range(KT):
-            if p < Lc:
+            if p < pre:
+                krow[(p, kt)] = vrow[(p, kt)] = (cbase[kt][0], Ind(cbase[kt][1], 1, (reg0 + p) % t.n_idx_regs))
+            elif p < pre + Lc:
                 s2, a2 = alloc.alloc(c, side(kt), avoid=used)
                 used.add(s2)
                 krow[(p, kt)] = (s2, a2)
-                L.preload(c, s2, a2, kc_name, (p, kt))
+                L.preload(c, s2, a2, kc_name, (p - pre, kt))
                 if alias:
                     vrow[(p, kt)] = (s2, a2)
                     continue
                 s3, a3 = alloc.alloc(c, side(kt))
                 vrow[(p, kt)] = (s3, a3)
-                L.preload(c, s3, a3, vc_name, (p, kt))
+                L.preload(c, s3, a3, vc_name, (p - pre, kt))
             else:
-                krow[(p, kt)] = kn.loc[(c, side(kt), p - Lc, kt)]
-                vrow[(p, kt)] = vn.loc[(c, side(kt), p - Lc, kt)]
+                krow[(p, kt)] = kn.loc[(c, side(kt), p - pre - Lc, kt)]
+                vrow[(p, kt)] = vn.loc[(c, side(kt), p - pre - Lc, kt)]
 
     # ---------- A. 构造 q 权重并装进 MXM ----------
     for kt in range(KT):

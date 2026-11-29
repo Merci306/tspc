@@ -223,7 +223,10 @@ class Simulator:
             elif op == "tsp.vxm":
                 result = self._vxm(ch, a, opnd, who, ins.cycle)
             elif op == "tsp.route":
-                idx, g = nm.route(opnd[0], a["k"], a["n_experts"], a["scale"])
+                logits = opnd[0]
+                if "slot" in a:                        # 分数在 VXM 累加器里(indexer),操作数是有效位掩码
+                    logits = nm.index_key(self.vacc[(ch, a["slot"])], opnd[0])
+                idx, g = nm.route(logits, a["k"], a["n_experts"], a["scale"])
                 for j in range(a["k"]):
                     r = (a["reg0"] + j) % t.n_idx_regs
                     self.idx[(ch, r)], self.g[(ch, r)] = int(idx[j]), g[j]
@@ -314,6 +317,15 @@ class Simulator:
             return nm.conv_apply(opnd[:K], opnd[K:], fs[0], fs[1], fs[2], fs[3] > 0, fa, fo)
         if fn.startswith("gdn_"):
             return self._gdn(ch, fn, a, opnd, who, cycle)
+        if fn == "iacc":                             # indexer:acc += w_h·ReLU(分数)
+            key = (ch, a["slot"])
+            if "first" not in a and key not in self.vacc:
+                raise Hazard(f"{who} @ 第 {cycle} 拍: indexer 累加器 {a['slot']} 未初始化")
+            self.vacc[key] = nm.index_acc(None if "first" in a else self.vacc[key], opnd[0], a.get("ush", 0),
+                                          a["fs"][0], a["fs"][1])
+            return None
+        if fn == "ikey":                             # float32 分数 -> 保序整数键(无效位置最小)
+            return nm.index_key(self.vacc[(ch, a["slot"])], opnd[0])
         if fn == "sum":
             return np.clip(np.sum([np.asarray(v, np.int16) for v in opnd], axis=0), -128, 127).astype(np.int8)
         if fn in ("smax", "ssum", "sprob"):
