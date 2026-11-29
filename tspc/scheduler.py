@@ -4,24 +4,21 @@
 --------
 stream 是每拍移动一格的传送带。值在第 t 拍写在位置 p、方向 d,第 t' 拍就在 p + d·(t'-t)。
 所以 k = p - d·t 沿轨迹不变 —— 一个值就是一条“时空对角线”。
-一个值占用的资源 = (d, stream 号, k, 位置区间[生产者+1 .. 最远消费者])。
-同一 (d, s, k) 上位置区间重叠的两个值互相覆盖 => 冲突。
+一个值占用的资源 = (芯片, d, stream 号, k, 位置区间[生产者+1 .. 最远消费者])。
+同一 (芯片, d, s, k) 上位置区间重叠的两个值互相覆盖 => 冲突。
 
 刚性组(rigid group)
 --------------------
-通过 SSA 相连的指令之间没有缓冲:生产者 P 在 t 发射、延迟 L,位于 q 的消费者必须恰好在
-    t + L + |q - p|
-那一拍取数,早一拍晚一拍都拿不到。因此一个 SSA 连通分量里的所有指令,相对时间是钉死的,
-整组只有一个自由度:组的起始周期。唯一的“解耦点”是 SRAM(写进去以后什么时候读都行)和
-MXM 内部状态(权重装好以后什么时候用都行)。
+SSA 相连的指令之间没有缓冲:生产者 P 在 t 发射、延迟 L,位于 q 的消费者必须恰好在
+    t + L + |q - p|                (同一芯片内,经 stream)
+    t + 串行化拍数 + 链路延迟        (send -> recv,跨芯片)
+那一拍执行。所以一个 SSA 连通分量(可以跨多颗芯片)的相对时间是钉死的,只剩起始周期一个自由度。
+解耦点只有:SRAM、MXM 权重/累加器、VXM 累加器、索引寄存器 —— 它们给出组与组之间的先后约束。
 
-算法
-----
-按程序顺序逐组处理:
-  1. 由延迟和距离算出组内相对时间(不一致 => 需要插入 SRAM 中转,目前报错)
-  2. 由非 SSA 依赖(MXM 双缓冲状态、SRAM 读写顺序)算出起始周期的下界
-  3. 从下界开始逐拍尝试,直到所有指令的发射槽和所有值的 stream 对角线都空闲 —— 然后提交
-这是带资源预约表的贪心表调度(list scheduling)。
+算法:带资源预约表的贪心表调度。按程序顺序逐组处理:
+  1. 由延迟、距离、链路时间算出组内相对时间(不一致 => 需要经 SRAM 中转,报错)
+  2. 由状态依赖(上面那些解耦点)算出起始周期的下界
+  3. 从下界开始逐拍尝试,直到所有发射端口、链路、stream 对角线都空闲,然后提交
 """
 from collections import defaultdict
 from dataclasses import dataclass
@@ -32,8 +29,8 @@ from xdsl.dialects.builtin import ArrayAttr, IntegerAttr, i64
 from xdsl.passes import ModulePass
 
 from .dialect import (
-    ActivateOp, InstallOp, MatvecOp, MatvecOutOp, OutputOp, PreloadOp, ProgramOp,
-    ReadOp, VxmOp, WriteOp,
+    ActivateOp, InstallOp, LinkType, MatvecOp, MatvecOutOp, OutputOp, PreloadOp, ProgramOp,
+    ReadIndOp, ReadOp, RecvOp, RouteOp, SendOp, VxmOp, WriteOp,
 )
 from .target import Target
 
@@ -42,28 +39,45 @@ class ScheduleError(Exception):
     pass
 
 
+def chip_of(op) -> int:
+    c = op.properties.get("chip")
+    return c.value.data if c is not None else 0
+
+
 def unit_of(op) -> str:
-    if isinstance(op, (ReadOp, WriteOp)):
+    if isinstance(op, (ReadOp, ReadIndOp, WriteOp)):
         return op.slice.data
     if isinstance(op, (InstallOp, ActivateOp, MatvecOp, MatvecOutOp)):
         return f"MXM{op.plane.value.data}"
-    if isinstance(op, VxmOp):
+    if isinstance(op, (VxmOp, RouteOp)):
         return "VXM"
+    if isinstance(op, (SendOp, RecvOp)):
+        return f"L{op.link.value.data}"
     raise ScheduleError(f"未知指令 {op.name}")
 
 
+_PORT = {ReadOp: "rd", ReadIndOp: "rd", WriteOp: "wr", InstallOp: "install", ActivateOp: "activate",
+         MatvecOp: "mv", MatvecOutOp: "mv", VxmOp: "alu", RouteOp: "alu", SendOp: "tx", RecvOp: "rx"}
+
+
 def port_of(op) -> str:
-    """同一单元内的发射端口(容量各自独立)。"""
-    return {ReadOp: "rd", WriteOp: "wr", InstallOp: "install", ActivateOp: "activate",
-            MatvecOp: "mv", MatvecOutOp: "mv", VxmOp: "alu"}[type(op)]
+    return _PORT[type(op)]
+
+
+def port_duration(op, t: Target) -> int:
+    """指令占用发射端口的拍数:链路收发要占满一个向量的串行化时间,其余 1 拍。"""
+    return t.c2c_ser if isinstance(op, (SendOp, RecvOp)) else 1
 
 
 def out_latency(op, t: Target) -> int:
-    return {ReadOp: t.lat_mem_read, MatvecOutOp: t.lat_mxm, VxmOp: t.lat_vxm}.get(type(op), 0)
+    return {ReadOp: t.lat_mem_read, ReadIndOp: t.lat_mem_read, MatvecOutOp: t.lat_mxm,
+            VxmOp: t.lat_vxm, RecvOp: t.lat_recv}.get(type(op), 0)
 
 
 def value_width(v) -> int:
-    """一个 vector<320 x iN> 占几条 stream(每条 320 字节)。"""
+    """一个值占几条 stream:vector<320 x iN> 占 N/8 条;链路上的值不占 stream。"""
+    if isinstance(v.type, LinkType):
+        return 0
     return max(1, v.type.element_type.width.data // 8)
 
 
@@ -72,78 +86,124 @@ class ScheduleStats:
     makespan: int
     n_instr: int
     n_groups: int
-    busy: dict          # (unit, port) -> 发射次数
+    busy: dict          # (chip, unit, port) -> 占用拍数
 
     def summary(self, t: Target) -> str:
-        mx = sum(v for (u, p), v in self.busy.items() if p == "mv")
-        inst = sum(v for (u, p), v in self.busy.items() if p == "install")
+        mv = sum(v for (c, u, p), v in self.busy.items() if p == "mv")
+        inst = sum(v for (c, u, p), v in self.busy.items() if p == "install")
+        tx = sum(v for (c, u, p), v in self.busy.items() if p == "tx") // max(1, t.c2c_ser)
         return (f"总周期 {self.makespan} 拍 = {t.cycles_to_us(self.makespan):.3f} us | "
                 f"指令 {self.n_instr} 条 / 刚性组 {self.n_groups} 个 | "
-                f"MXM matvec {mx} 次, 装权重 {inst} 行")
+                f"matvec {mv} 次, 装权重 {inst} 行, 芯片间传输 {tx} 个向量")
 
 
 class _Scheduler:
     def __init__(self, t: Target):
         self.t = t
         self.cap = t.port_capacity()
-        self.slots = defaultdict(int)          # (unit, port, cycle) -> 已占用数
-        self.streams = defaultdict(list)       # (d, s, k) -> [(lo, hi)]
+        self.slots = defaultdict(int)          # (chip, unit, port, cycle) -> 已占用数
+        self.streams = defaultdict(list)       # (chip, d, s, k) -> [(lo, hi)]
         self.plane = defaultdict(lambda: {"activate": -1, "install": -1, "mv": -1})
-        self.mem = defaultdict(lambda: [-1, -1])   # (slice, addr) -> [last_write, last_read]
+        self.mem = defaultdict(lambda: [-1, -1])     # (chip, slice, addr) -> [last_write, last_read]
+        self.regs = defaultdict(lambda: {"route": -1, "use": -1})   # (chip, reg)
+        self.vacc = defaultdict(lambda: -1)          # (chip, slot) -> 最后一次访问
         self.busy = defaultdict(int)
         self.makespan = 0
 
     # ---------- 组内相对时间 ----------
+    def delta(self, prod, cons, pos):
+        if isinstance(cons, RecvOp):
+            return self.t.c2c_ser + self.t.c2c_latency
+        if pos[cons] == pos[prod]:
+            raise ScheduleError(f"{prod.name} 与消费者 {cons.name} 在同一位置,stream 无法传递")
+        return out_latency(prod, self.t) + abs(pos[cons] - pos[prod])
+
     def relative_times(self, group):
-        t = self.t
-        pos = {op: t.unit_pos(unit_of(op)) for op in group}
+        pos = {op: self.t.unit_pos(unit_of(op)) for op in group}
         rel = {group[0]: 0}
         changed = True
-        while changed:                 # 沿 SSA 边双向传播,组很小,直接迭代到不动点
+        while changed:
             changed = False
             for op in group:
                 for res in op.results:
                     for use in res.uses:
                         c = use.operation
-                        if pos[c] == pos[op]:
-                            raise ScheduleError(f"{op.name} 与消费者 {c.name} 在同一位置,stream 无法传递")
-                        delta = out_latency(op, t) + abs(pos[c] - pos[op])
+                        dlt = self.delta(op, c, pos)
                         if op in rel and c not in rel:
-                            rel[c] = rel[op] + delta; changed = True
+                            rel[c] = rel[op] + dlt; changed = True
                         elif c in rel and op not in rel:
-                            rel[op] = rel[c] - delta; changed = True
-                        elif op in rel and c in rel and rel[c] - rel[op] != delta:
+                            rel[op] = rel[c] - dlt; changed = True
+                        elif op in rel and c in rel and rel[c] - rel[op] != dlt:
                             raise ScheduleError(
-                                f"{c.name} 的多个操作数无法同时到达(差 {rel[c] - rel[op] - delta} 拍),"
+                                f"{c.name} 的多个操作数无法同时到达(差 {rel[c] - rel[op] - dlt} 拍),"
                                 "需要经 SRAM 中转 —— 尚未实现")
         base = min(rel.values())
         return {op: r - base for op, r in rel.items()}, pos
 
-    # ---------- 非 SSA 依赖给出的下界 ----------
+    # ---------- 状态依赖给出的下界 ----------
     def lower_bound(self, op) -> int:
+        ch = chip_of(op)
         if isinstance(op, InstallOp):
-            return self.plane[op.plane.value.data]["activate"] + 1
+            return self.plane[(ch, op.plane.value.data)]["activate"] + 1
         if isinstance(op, ActivateOp):
-            s = self.plane[op.plane.value.data]
+            s = self.plane[(ch, op.plane.value.data)]
             return max(s["install"], s["mv"]) + 1
         if isinstance(op, (MatvecOp, MatvecOutOp)):
-            return self.plane[op.plane.value.data]["activate"] + 1
+            return self.plane[(ch, op.plane.value.data)]["activate"] + 1
         if isinstance(op, ReadOp):
-            return self.mem[(op.slice.data, op.addr.value.data)][0] + 1
+            return self.mem[(ch, op.slice.data, op.addr.value.data)][0] + 1
+        if isinstance(op, ReadIndOp):      # 间接读只访问只读的权重区,只需等索引寄存器就绪
+            return self.regs[(ch, op.reg.value.data)]["route"] + 1
         if isinstance(op, WriteOp):
-            w, r = self.mem[(op.slice.data, op.addr.value.data)]
+            w, r = self.mem[(ch, op.slice.data, op.addr.value.data)]
             return max(w, r) + 1
+        if isinstance(op, RouteOp):
+            regs = self.route_regs(op)
+            return max(max(self.regs[(ch, r)]["route"], self.regs[(ch, r)]["use"]) for r in regs) + 1
+        if isinstance(op, VxmOp) and op.fn.data == "gacc":
+            return max(self.vacc[(ch, op.slot.value.data)], self.regs[(ch, op.reg.value.data)]["route"]) + 1
+        if isinstance(op, VxmOp) and op.fn.data == "gout":
+            return self.vacc[(ch, op.slot.value.data)] + 1
         return 0
+
+    def route_regs(self, op):
+        r0, k = op.reg0.value.data, op.k.value.data
+        return [(r0 + j) % self.t.n_idx_regs for j in range(k)]
+
+    def commit_state(self, op, c):
+        ch = chip_of(op)
+        if isinstance(op, InstallOp):
+            s = self.plane[(ch, op.plane.value.data)]; s["install"] = max(s["install"], c)
+        elif isinstance(op, ActivateOp):
+            self.plane[(ch, op.plane.value.data)]["activate"] = c
+        elif isinstance(op, (MatvecOp, MatvecOutOp)):
+            s = self.plane[(ch, op.plane.value.data)]; s["mv"] = max(s["mv"], c)
+        elif isinstance(op, ReadOp):
+            m = self.mem[(ch, op.slice.data, op.addr.value.data)]; m[1] = max(m[1], c)
+        elif isinstance(op, ReadIndOp):
+            r = self.regs[(ch, op.reg.value.data)]; r["use"] = max(r["use"], c)
+        elif isinstance(op, WriteOp):
+            m = self.mem[(ch, op.slice.data, op.addr.value.data)]; m[0] = max(m[0], c)
+        elif isinstance(op, RouteOp):
+            for r in self.route_regs(op):
+                self.regs[(ch, r)]["route"] = c
+        elif isinstance(op, VxmOp) and op.fn.data in ("gacc", "gout"):
+            key = (ch, op.slot.value.data)
+            self.vacc[key] = max(self.vacc[key], c)
+            if op.fn.data == "gacc":
+                r = self.regs[(ch, op.reg.value.data)]; r["use"] = max(r["use"], c)
 
     # ---------- 值在 stream 上的轨迹 ----------
     def value_tracks(self, group, rel, pos):
-        """每个组内生产的值 -> (方向, 相对对角线偏移, 位置区间, 宽度)"""
         tracks = []
         for op in group:
             for res in op.results:
                 users = [u.operation for u in res.uses]
                 if not users:
                     raise ScheduleError(f"{op.name} 的结果没有消费者")
+                w = value_width(res)
+                if w == 0:
+                    continue
                 p = pos[op]
                 dirs = {1 if pos[u] > p else -1 for u in users}
                 if len(dirs) != 1:
@@ -151,36 +211,38 @@ class _Scheduler:
                 d = dirs.pop()
                 far = max(pos[u] for u in users) if d > 0 else min(pos[u] for u in users)
                 lo, hi = (p + 1, far) if d > 0 else (far, p - 1)
-                enter = rel[op] + out_latency(op, self.t)        # 相对“上 stream”时刻
-                tracks.append((op, res, d, p, enter, lo, hi, value_width(res)))
+                tracks.append((res, chip_of(op), d, p, rel[op] + out_latency(op, self.t), lo, hi, w))
         return tracks
 
-    def _free_streams(self, d, k, lo, hi, width, taken):
+    def _free_streams(self, ch, d, k, lo, hi, width, taken):
         free = []
         for s in range(self.t.streams_per_dir):
-            if (d, s, k) in taken:
+            key = (ch, d, s, k)
+            if key in taken:
                 continue
-            if all(hi < a or lo > b for a, b in self.streams.get((d, s, k), ())):
+            if all(hi < a or lo > b for a, b in self.streams.get(key, ())):
                 free.append(s)
                 if len(free) == width:
                     return free
         return None
 
-    def try_place(self, group, rel, pos, tracks, t0):
+    def try_place(self, group, rel, tracks, t0):
         need = defaultdict(int)
         for op in group:
-            need[(unit_of(op), port_of(op), t0 + rel[op])] += 1
-        for (u, p, c), n in need.items():
-            if self.slots[(u, p, c)] + n > self.cap[p]:
+            base = t0 + rel[op]
+            for dc in range(port_duration(op, self.t)):
+                need[(chip_of(op), unit_of(op), port_of(op), base + dc)] += 1
+        for key, n in need.items():
+            if self.slots[key] + n > self.cap[key[2]]:
                 return None
         assign, taken = {}, set()
-        for (op, res, d, p, enter, lo, hi, w) in tracks:
+        for (res, ch, d, p, enter, lo, hi, w) in tracks:
             k = p - d * (t0 + enter)
-            ss = self._free_streams(d, k, lo, hi, w, taken)
+            ss = self._free_streams(ch, d, k, lo, hi, w, taken)
             if ss is None:
                 return None
-            taken.update((d, s, k) for s in ss)
-            assign[res] = (d, k, lo, hi, ss)
+            taken.update((ch, d, s, k) for s in ss)
+            assign[res] = (ch, d, k, lo, hi, ss)
         return need, assign
 
     def schedule_group(self, group):
@@ -188,42 +250,31 @@ class _Scheduler:
         tracks = self.value_tracks(group, rel, pos)
         t0 = max([0] + [self.lower_bound(op) - rel[op] for op in group])
         for t in range(t0, t0 + 200000):
-            placed = self.try_place(group, rel, pos, tracks, t)
+            placed = self.try_place(group, rel, tracks, t)
             if placed is not None:
                 break
         else:
-            raise ScheduleError("20 万拍内找不到可行位置")
+            raise ScheduleError(f"20 万拍内找不到可行位置(组首指令 {group[0].name})")
         need, assign = placed
         for key, n in need.items():
             self.slots[key] += n
-            self.busy[key[:2]] += n
-        for res, (d, k, lo, hi, ss) in assign.items():
+            self.busy[key[:3]] += n
+        for res, (ch, d, k, lo, hi, ss) in assign.items():
             for s in ss:
-                self.streams[(d, s, k)].append((lo, hi))
-            owner = res.owner
-            owner.attributes["dir"] = IntegerAttr(d, i64)
-            owner.attributes["streams"] = ArrayAttr([IntegerAttr(s, i64) for s in ss])
+                self.streams[(ch, d, s, k)].append((lo, hi))
+            res.owner.attributes["dir"] = IntegerAttr(d, i64)
+            res.owner.attributes["streams"] = ArrayAttr([IntegerAttr(s, i64) for s in ss])
         for op in group:
             c = t + rel[op]
             op.attributes["cycle"] = IntegerAttr(c, i64)
             self.commit_state(op, c)
-            self.makespan = max(self.makespan, c + out_latency(op, self.t) + 1)
-
-    def commit_state(self, op, c):
-        if isinstance(op, InstallOp):
-            s = self.plane[op.plane.value.data]; s["install"] = max(s["install"], c)
-        elif isinstance(op, ActivateOp):
-            self.plane[op.plane.value.data]["activate"] = c
-        elif isinstance(op, (MatvecOp, MatvecOutOp)):
-            s = self.plane[op.plane.value.data]; s["mv"] = max(s["mv"], c)
-        elif isinstance(op, ReadOp):
-            m = self.mem[(op.slice.data, op.addr.value.data)]; m[1] = max(m[1], c)
-        elif isinstance(op, WriteOp):
-            m = self.mem[(op.slice.data, op.addr.value.data)]; m[0] = max(m[0], c)
+            has_out = any(value_width(r) > 0 for r in op.results)
+            end = c + out_latency(op, self.t) + 1 if has_out else c + port_duration(op, self.t)
+            self.makespan = max(self.makespan, end)
 
 
 def rigid_groups(ops):
-    """SSA 连通分量,按首条指令的程序顺序排列。"""
+    """SSA 连通分量(可跨芯片),按首条指令的程序顺序排列。"""
     parent = {op: op for op in ops}
 
     def find(x):
@@ -239,9 +290,9 @@ def rigid_groups(ops):
                 if a is not b:
                     parent[b] = a
     groups = defaultdict(list)
-    for op in ops:                        # ops 按程序顺序,组内顺序也是程序顺序
+    for op in ops:
         groups[find(op)].append(op)
-    return list(groups.values())          # dict 保持插入顺序 = 各组首条指令的程序顺序
+    return list(groups.values())
 
 
 def schedule_program(prog: ProgramOp, t: Target) -> ScheduleStats:

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tspc"
+version = "0.2.0"
+description = "Groq 式数据流芯片(TSP)的软件模型 + 基于 MLIR(xDSL)的编译器"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["xdsl>=0.77", "numpy>=1.24"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+torch = ["torch>=2.0"]
+
+[tool.setuptools]
+packages = ["tspc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

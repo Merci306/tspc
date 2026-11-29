@@ -1,26 +1,28 @@
-"""Pass 1: tsp-lower —— 把 func + linalg.matmul + tsp.requant 降到 tsp ISA。
+"""Pass 1: tsp-lower —— 把 func(linalg.matmul + tsp.* 张量算子)降到 tsp ISA。
 
-做三件事:
-  1. 切块:matmul [B,K]x[K,N] 切成 (K/320) x (N/320) 个 320x320 tile,列 tile 轮流分给各 MXM plane
-  2. 静态 SRAM 分配:每个向量(权重一行 / 激活一行)分到具体的 slice + addr,没有 cache,没有运行时分配
-  3. 生成未定时的指令序列(read / install / activate / matvec / vxm / write)
-
-数据摆放策略(启发式,可替换):
-  * 权重只放在使用它的 plane 那一侧;同一 tile 的相邻行轮流放在不同 slice,
-    这样每拍能并行读出 install_rows_per_cycle 行(每个 slice 每拍只有 1 个读口)
-  * 激活向量在每个需要它的那一侧各存一份
+步骤
+  1. 收集张量层节点:matmul(+requant 融合)、add、lut、moe_ffn
+  2. 多芯片切分:带权重的节点按顺序均分到各流水线 stage;每个 stage 有 tp 颗芯片做张量并行
+     (matmul 按输出列 tile 轮流分给 stage 内的芯片)。逐元素节点跟随前一个带权重节点所在的 stage
+  3. 需求分析:每个激活 tile 需要出现在哪些 (芯片, 侧);据此做静态 SRAM 分配
+  4. 生成未定时的指令序列;结果“投递”到所有需要它的位置:
+        本芯片   VXM -> stream -> write
+        别的芯片 VXM -> stream -> send(link) ==链路==> recv -> stream -> write
+维度不是 320 的整数倍时自动 padding:多出的权重行/列由 host 补 0,输出由 host 截掉。
 """
+import math
+from collections import defaultdict
 from dataclasses import dataclass, field
 
 from xdsl.context import Context
-from xdsl.dialects import builtin, func, tensor
-from xdsl.dialects.builtin import i8, i32
+from xdsl.dialects import arith, builtin, func, tensor
+from xdsl.dialects.builtin import ArrayAttr, IntegerAttr, i8, i64
 from xdsl.dialects.linalg.ops import FillOp, MatmulOp
 from xdsl.passes import ModulePass
 
 from .dialect import (
-    ActivateOp, InstallOp, MatvecOp, MatvecOutOp, OutputOp, PreloadOp, ProgramOp,
-    ReadOp, RequantOp, VxmOp, WriteOp, vec,
+    ActivateOp, AddOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, OutputOp, PreloadOp,
+    ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RouteOp, SendOp, VxmOp, WriteOp, vec,
 )
 from .target import Target
 
@@ -29,202 +31,443 @@ class LoweringError(Exception):
     pass
 
 
-class SramAllocator:
-    """每个 slice 一个 bump 指针;每侧轮转选 slice,把访问分散到不同读口。"""
-
-    def __init__(self, t: Target):
-        self.t = t
-        self.next_addr = {s: 0 for side in "WE" for s in t.slices(side)}
-        self.rr = {"W": 0, "E": 0}
-
-    def alloc(self, side: str) -> tuple[str, int]:
-        n = self.t.mem_slices_per_side
-        for _ in range(n):
-            s = f"{side}{self.rr[side] % n}"
-            self.rr[side] += 1
-            if self.next_addr[s] < self.t.mem_words:
-                a = self.next_addr[s]
-                self.next_addr[s] += 1
-                return s, a
-        raise LoweringError(f"{side} 侧 SRAM 已满:模型放不进一颗芯片,需要多芯片切分")
-
-    def used_bytes(self) -> int:
-        return sum(self.next_addr.values()) * self.t.vl
-
-
-@dataclass
-class ActTensor:
-    """一个 [B, N] 的 int8 激活张量在 SRAM 里的位置:loc[side][(b, tile)] = (slice, addr)"""
-    name: str
-    B: int
-    tiles: int
-    loc: dict = field(default_factory=dict)
+def cdiv(a, b):
+    return -(-a // b)
 
 
 def _shape(v):
     return list(v.type.get_shape())
 
 
+class SramAllocator:
+    """每个 (芯片, slice) 一个 bump 指针;每侧轮转选 slice,把访问分散到不同读口。"""
+
+    def __init__(self, t: Target):
+        self.t = t
+        self.next = defaultdict(int)
+        self.rr = defaultdict(int)
+
+    def alloc(self, chip: int, side: str, n: int = 1, avoid=()) -> tuple[str, int]:
+        """在一个 slice 上分配 n 个连续地址(MoE 的 E 个专家共用一个 slice)。"""
+        ns = self.t.mem_slices_per_side
+        for _ in range(ns):
+            s = f"{side}{self.rr[(chip, side)] % ns}"
+            self.rr[(chip, side)] += 1
+            if s in avoid:
+                continue
+            if self.next[(chip, s)] + n <= self.t.mem_words:
+                a = self.next[(chip, s)]
+                self.next[(chip, s)] += n
+                return s, a
+        raise LoweringError(f"芯片 {chip} 的 {side} 侧 SRAM 已满:增加芯片数(--chips)或减小模型")
+
+    def used_bytes(self) -> int:
+        return sum(self.next.values()) * self.t.vl
+
+    def used_by_chip(self) -> dict:
+        out = defaultdict(int)
+        for (c, _), n in self.next.items():
+            out[c] += n * self.t.vl
+        return dict(out)
+
+
+@dataclass
+class Act:
+    """一个 [B, N] int8 激活张量:needs[(b,t)] = {(chip, side)},loc[(chip, side, b, t)] = (slice, addr)"""
+    name: str
+    B: int
+    N: int
+    needs: dict = field(default_factory=lambda: defaultdict(set))
+    loc: dict = field(default_factory=dict)
+    prod: object = None          # tile -> 生产它的芯片;None 表示 host 预置的输入
+
+    @property
+    def T(self):
+        return cdiv(self.N, 320)
+
+
+@dataclass
+class Node:
+    kind: str
+    op: object
+    ins: list
+    res: object
+    mm: object = None
+    chips: list = None
+
+
 @dataclass(frozen=True)
 class LowerToISA(ModulePass):
     name = "tsp-lower"
     target: Target = Target()
+    n_chips: int = 1
+    tp: int = 1
 
     def apply(self, ctx: Context, op: builtin.ModuleOp) -> None:
         funcs = [o for o in op.ops if isinstance(o, func.FuncOp)]
         if len(funcs) != 1:
             raise LoweringError("目前只支持模块里恰好一个 func.func")
-        prog = lower_func(funcs[0], self.target)
+        prog = _Lowerer(self.target, self.n_chips, self.tp).run(funcs[0])
         op.body.block.erase_op(funcs[0])
         op.body.block.add_op(prog)
 
 
-def lower_func(f: func.FuncOp, t: Target) -> ProgramOp:
-    V = t.vl
-    alloc = SramAllocator(t)
-    prog = ProgramOp(f.sym_name.data)
-    blk = prog.body.block
+class _Lowerer:
+    def __init__(self, t: Target, n_chips: int, tp: int):
+        if n_chips % tp:
+            raise LoweringError(f"芯片数 {n_chips} 必须是 tp={tp} 的整数倍")
+        if tp > t.chips_per_node:
+            raise LoweringError(f"tp={tp} 超过一个 node 的芯片数 {t.chips_per_node}")
+        self.t, self.n_chips, self.tp = t, n_chips, tp
+        self.V = t.vl
+        self.alloc = SramAllocator(t)
+        self.preloads, self.outputs = [], []
+        self.vslot = 0
 
-    def emit(op):
-        blk.add_op(op)          # xDSL 的 add_op 返回 None,这里包一层以便链式取 .res
+    # ---------------- 工具 ----------------
+    def emit(self, op):
+        self.blk.add_op(op)          # xDSL 的 add_op 返回 None,包一层以便取 .res
         return op
 
-    arg_names = {a: (a.name_hint or f"arg{i}") for i, a in enumerate(f.body.block.args)}
-    weight_args = {o.inputs[1] for o in f.body.walk() if isinstance(o, MatmulOp)}
+    def preload(self, chip, s, a, name, index):
+        self.preloads.append(PreloadOp(s, a, name, index, chip=chip))
 
-    # ---- 先统计每个张量要被哪些 plane 用到,从而决定放在哪一侧 ----
-    def planes_of(mm: MatmulOp):
-        N = _shape(mm.inputs[1])[1]
-        return sorted({nt % t.n_planes for nt in range(N // V)})
+    def interleave(self, work: dict):
+        keys = sorted(work)
+        for i in range(max((len(v) for v in work.values()), default=0)):
+            for k in keys:
+                if i < len(work[k]):
+                    yield k, work[k][i]
 
-    sides_needed: dict = {}
-    for o in f.body.walk():
-        if isinstance(o, MatmulOp):
-            sides_needed.setdefault(o.inputs[0], set()).update(t.plane_side(p) for p in planes_of(o))
+    def chip_plane(self, node, nt):
+        tp = len(node.chips)
+        return node.chips[nt % tp], (nt // tp) % self.t.n_planes
 
-    acts: dict = {}          # SSA 值 -> ActTensor
-    preload_ops, output_ops = [], []
+    # ---------------- 主流程 ----------------
+    def run(self, f: func.FuncOp) -> ProgramOp:
+        t, V = self.t, self.V
+        self.prog = ProgramOp(f.sym_name.data)
+        self.blk = self.prog.body.block
+        self.names = {a: (a.name_hint or f"arg{i}") for i, a in enumerate(f.body.block.args)}
+        nodes, ret = self.collect(f)
+        self.partition(nodes)
+        weights = {v for n in nodes for v in self.weight_operands(n)}
 
-    def place_input(v):
-        B, K = _shape(v)
-        if K % V:
-            raise LoweringError(f"维度 {K} 不是 {V} 的整数倍(padding 尚未实现)")
-        at = ActTensor(arg_names[v], B, K // V)
-        for side in sorted(sides_needed.get(v, {"W"})):
-            for b in range(B):
-                for kt in range(K // V):
-                    s, a = alloc.alloc(side)
-                    at.loc[(side, b, kt)] = (s, a)
-                    preload_ops.append(PreloadOp(s, a, at.name, (b, kt)))
-        acts[v] = at
+        # 激活张量
+        self.acts = {}
+        for a in f.body.block.args:
+            if a not in weights:
+                B, N = _shape(a)
+                self.acts[a] = Act(self.names[a], B, N)
+        for n in nodes:
+            B, N = _shape(n.res)
+            act = Act("out" if n.res is ret else f"t{len(self.acts)}", B, N)
+            if n.kind == "matmul":
+                act.prod = (lambda node: lambda nt: self.chip_plane(node, nt)[0])(n)
+            elif n.kind == "moe":
+                act.prod = (lambda c: lambda nt: c)(n.chips[0])
+            else:
+                act.prod = (lambda node: lambda tt: node.chips[tt % len(node.chips)])(n)
+            self.acts[n.res] = act
 
-    for a in f.body.block.args:
-        if a not in weight_args:
-            place_input(a)
+        self.analyze_needs(nodes, ret)
+        self.place()
+        for n in nodes:
+            getattr(self, f"lower_{n.kind}")(n)
 
-    pending_mm = {}          # matmul 结果 SSA -> MatmulOp,等待和后面的 requant 融合
-    layer = 0
-    for o in f.body.block.ops:
-        if isinstance(o, (tensor.EmptyOp, builtin.UnrealizedConversionCastOp)):
-            continue
-        if isinstance(o, FillOp):
-            continue        # 累加器清零由 matvec 的 first 标志完成
-        if isinstance(o, MatmulOp):
-            pending_mm[o.results[0]] = o
-            continue
-        if isinstance(o, RequantOp):
-            mm = pending_mm.pop(o.inp, None)
-            if mm is None:
-                raise LoweringError("tsp.requant 的输入必须直接来自 linalg.matmul")
-            fn = "requant_relu" if o.relu is not None else "requant"
-            out_sides = sorted(sides_needed.get(o.res, set()))
-            is_ret = any(isinstance(u.operation, func.ReturnOp) for u in o.res.uses)
-            name = f"layer{layer}" if not is_ret else "out"
-            acts[o.res] = _lower_matmul(mm, fn, o.scale.value.data, acts[mm.inputs[0]],
-                                        arg_names[mm.inputs[1]], out_sides, is_ret, name,
-                                        t, alloc, emit, preload_ops, output_ops)
-            layer += 1
-            continue
-        if isinstance(o, func.ReturnOp):
-            continue
-        if o.name in ("arith.constant",):
-            continue
-        raise LoweringError(f"不支持的 op: {o.name}")
+        out = self.acts[ret]
+        for b in range(out.B):
+            for tt in range(out.T):
+                c = out.prod(tt)
+                s, a = out.loc[(c, "W", b, tt)]
+                self.outputs.append(OutputOp(s, a, "out", (b, tt), chip=c,
+                                             shape=ArrayAttr([IntegerAttr(out.B, i64), IntegerAttr(out.N, i64)])))
+        first = self.blk.first_op
+        for p in self.preloads:
+            self.blk.insert_op_before(p, first) if first is not None else self.blk.add_op(p)
+        for q in self.outputs:
+            self.blk.add_op(q)
+        self.prog.attributes["sram_bytes_used"] = IntegerAttr(self.alloc.used_bytes(), i64)
+        self.prog.attributes["n_chips"] = IntegerAttr(self.n_chips, i64)
+        return self.prog
 
-    if pending_mm:
-        raise LoweringError("linalg.matmul 后面必须跟 tsp.requant(int32 结果目前不能直接写回)")
+    def collect(self, f):
+        nodes, pending, ret = [], {}, None
+        for o in f.body.block.ops:
+            if isinstance(o, (tensor.EmptyOp, FillOp, arith.ConstantOp)):
+                continue
+            if isinstance(o, MatmulOp):
+                pending[o.results[0]] = o
+            elif isinstance(o, RequantOp):
+                mm = pending.pop(o.inp, None)
+                if mm is None:
+                    raise LoweringError("tsp.requant 的输入必须直接来自 linalg.matmul")
+                nodes.append(Node("matmul", o, [mm.inputs[0]], o.res, mm=mm))
+            elif isinstance(o, AddOp):
+                nodes.append(Node("add", o, [o.a, o.b], o.res))
+            elif isinstance(o, LutOp):
+                nodes.append(Node("lut", o, [o.inp], o.res))
+            elif isinstance(o, MoeFfnOp):
+                nodes.append(Node("moe", o, [o.x], o.res))
+            elif isinstance(o, func.ReturnOp):
+                ret = o.arguments[0]
+            else:
+                raise LoweringError(f"不支持的 op: {o.name}")
+        if pending:
+            raise LoweringError("linalg.matmul 后面必须跟 tsp.requant")
+        return nodes, ret
 
-    # preload 放在程序最前面,output 放最后,便于阅读
-    first = blk.first_op
-    for p in preload_ops:
-        if first is None:
-            blk.add_op(p)
-        else:
-            blk.insert_op_before(p, first)
-    for q in output_ops:
-        blk.add_op(q)
-    prog.attributes["sram_bytes_used"] = builtin.IntegerAttr(alloc.used_bytes(), builtin.i64)
-    return prog
+    def weight_operands(self, n):
+        if n.kind == "matmul":
+            return [n.mm.inputs[1]]
+        if n.kind == "moe":
+            return [n.op.wg, n.op.w1, n.op.w2]
+        return []
 
+    def partition(self, nodes):
+        stages = self.n_chips // self.tp
+        n_weighted = sum(n.kind in ("matmul", "moe") for n in nodes)
+        cur, rank = 0, 0
+        for n in nodes:
+            if n.kind in ("matmul", "moe"):
+                cur = rank * stages // max(1, n_weighted)
+                rank += 1
+            n.chips = list(range(cur * self.tp, cur * self.tp + self.tp))
+            if n.kind == "moe" and self.tp > 1:
+                n.chips = n.chips[:1]          # MoE 层目前放在 stage 的第一颗芯片上
 
-def _lower_matmul(mm, fn, scale, x: ActTensor, wname, out_sides, is_ret, out_name,
-                  t: Target, alloc: SramAllocator, emit, preload_ops, output_ops) -> ActTensor:
-    V = t.vl
-    B, K = _shape(mm.inputs[0])
-    K2, N = _shape(mm.inputs[1])
-    if K != K2 or K % V or N % V:
-        raise LoweringError(f"matmul 形状 [{B},{K}]x[{K2},{N}] 需为 {V} 的整数倍")
-    KT, NT = K // V, N // V
-    if is_ret:
-        out_sides = ["W"]
-    out = ActTensor(out_name, B, NT)
-    # 输出向量的位置(每个需要的侧各一份)
-    for side in out_sides:
-        for b in range(B):
-            for nt in range(NT):
-                out.loc[(side, b, nt)] = alloc.alloc(side)
-    if is_ret:
-        for b in range(B):
-            for nt in range(NT):
-                s, a = out.loc[("W", b, nt)]
-                output_ops.append(OutputOp(s, a, out_name, (b, nt)))
+    def analyze_needs(self, nodes, ret):
+        t = self.t
+        for n in nodes:
+            if n.kind == "matmul":
+                x = self.acts[n.ins[0]]
+                N = _shape(n.mm.inputs[1])[1]
+                for nt in range(cdiv(N, self.V)):
+                    c, p = self.chip_plane(n, nt)
+                    for b in range(x.B):
+                        for kt in range(x.T):
+                            x.needs[(b, kt)].add((c, t.plane_side(p)))
+            elif n.kind in ("add", "lut"):
+                for v in n.ins:
+                    a = self.acts[v]
+                    for b in range(a.B):
+                        for tt in range(a.T):
+                            a.needs[(b, tt)].add((n.chips[tt % len(n.chips)], "W"))
+            elif n.kind == "moe":
+                x = self.acts[n.ins[0]]
+                F = _shape(n.op.w1)[2]
+                sides = {t.plane_side(0)} | {t.plane_side(ft % t.n_planes) for ft in range(cdiv(F, self.V))}
+                for b in range(x.B):
+                    for kt in range(x.T):
+                        for s in sides:
+                            x.needs[(b, kt)].add((n.chips[0], s))
+        out = self.acts[ret]
+        for b in range(out.B):
+            for tt in range(out.T):
+                out.needs[(b, tt)].add((out.prod(tt), "W"))
 
-    # 权重行的位置:放在对应 plane 一侧
-    wloc = {}
-    for nt in range(NT):
-        side = t.plane_side(nt % t.n_planes)
+    def place(self):
+        for v, act in self.acts.items():
+            for (b, tt), need in sorted(act.needs.items()):
+                for (c, side) in sorted(need):
+                    s, a = self.alloc.alloc(c, side)
+                    act.loc[(c, side, b, tt)] = (s, a)
+                    if act.prod is None:          # 函数输入:host 预置
+                        self.preload(c, s, a, act.name, (b, tt))
+
+    # ---------------- 投递 ----------------
+    def deliver(self, make_vxm, act: Act, b, tt, p):
+        t = self.t
+        need = act.needs[(b, tt)]
+        by_dir = {-1: [], +1: []}
+        for (c, side) in sorted(need):
+            if c == p:
+                by_dir[+1 if side == "E" else -1].append(("w", side))
+        for c in sorted({c for c, _ in need if c != p}):
+            l = t.find_link(p, c)
+            if l is None:
+                raise LoweringError(f"芯片 {p} 到 {c} 没有直连链路(多跳路由尚未实现)")
+            by_dir[+1 if t.link_pos(l) > t.vxm_pos else -1].append(("s", c, l))
+        for d in (-1, +1):
+            if not by_dir[d]:
+                continue
+            v = make_vxm()
+            for item in by_dir[d]:
+                if item[0] == "w":
+                    s, a = act.loc[(p, item[1], b, tt)]
+                    self.emit(WriteOp(v, s, a, chip=p))
+                    continue
+                _, c, l = item
+                snd = self.emit(SendOp(v, l, chip=p))
+                c2, l2 = t.link_peer(p, l)
+                rcv = self.emit(RecvOp(snd.res, l2, self.V, chip=c2))
+                for side in sorted(s for cc, s in need if cc == c2):
+                    s_, a_ = act.loc[(c2, side, b, tt)]
+                    self.emit(WriteOp(rcv.res, s_, a_, chip=c2))
+
+    def vxm(self, ins, fn, chip, result=True, **kw):
+        op = self.emit(VxmOp(ins, fn, vec(i8, self.V) if result else None, chip=chip, **kw))
+        return op.res if result else None
+
+    # ---------------- 各类节点 ----------------
+    def install_tile(self, chip, plane, rows_loc, reg=None):
+        V = self.V
+        for r in range(V):
+            s, a = rows_loc(r)
+            rd = self.emit(ReadOp(s, a, V, chip=chip) if reg is None else ReadIndOp(s, a, 1, reg, V, chip=chip))
+            self.emit(InstallOp(rd.res, plane, r, chip=chip))
+        self.emit(ActivateOp(plane, chip=chip))
+
+    def lower_matmul(self, n):
+        t, V = self.t, self.V
+        x, out = self.acts[n.ins[0]], self.acts[n.res]
+        K, N = _shape(n.mm.inputs[1])
+        KT, NT = cdiv(K, V), cdiv(N, V)
+        wname = self.names[n.mm.inputs[1]]
+        fn = "requant_relu" if n.op.relu is not None else "requant"
+        scale = n.op.scale.value.data
+        wloc = {}
+        work = defaultdict(list)
+        for nt in range(NT):
+            c, p = self.chip_plane(n, nt)
+            for kt in range(KT):
+                work[(c, p)].append((nt, kt))
+                for r in range(V):
+                    s, a = self.alloc.alloc(c, t.plane_side(p))
+                    wloc[(kt, r, nt)] = (s, a)
+                    self.preload(c, s, a, wname, (kt * V + r, nt))
+        for (c, p), (nt, kt) in self.interleave(work):
+            side = t.plane_side(p)
+            self.install_tile(c, p, lambda r: wloc[(kt, r, nt)])
+            for b in range(x.B):
+                xr = self.emit(ReadOp(*x.loc[(c, side, b, kt)], V, chip=c))
+                if kt < KT - 1:
+                    self.emit(MatvecOp(xr.res, p, b, kt == 0, chip=c))
+                    continue
+                mv = self.emit(MatvecOutOp(xr.res, p, b, kt == 0, V, chip=c))
+                self.deliver(lambda mv=mv, c=c: self.vxm([mv.res], fn, c, scale=scale), out, b, nt, c)
+
+    def read_operands(self, c, b, tt, acts):
+        """读逐元素算子的多个操作数;若两个操作数恰好在同一个 slice(读口冲突且必须同拍到达),
+        先把其中一个搬到别的 slice。"""
+        locs = [a.loc[(c, "W", b, tt)] for a in acts]
+        if len(locs) == 2 and locs[0][0] == locs[1][0]:
+            if locs[0] == locs[1]:
+                rd = self.emit(ReadOp(*locs[0], self.V, chip=c))
+                return [rd.res, rd.res]
+            s2, a2 = self.alloc.alloc(c, "W", avoid={locs[0][0]})
+            rd = self.emit(ReadOp(*locs[1], self.V, chip=c))
+            self.emit(WriteOp(self.vxm([rd.res], "copy", c), s2, a2, chip=c))
+            locs[1] = (s2, a2)
+        return [self.emit(ReadOp(s, a, self.V, chip=c)).res for s, a in locs]
+
+    def lower_add(self, n):
+        a, b_, out = self.acts[n.op.a], self.acts[n.op.b], self.acts[n.res]
+        sa, sb = n.op.scale_a.value.data, n.op.scale_b.value.data
+        for b in range(out.B):
+            for tt in range(out.T):
+                c = out.prod(tt)
+                ra, rb = self.read_operands(c, b, tt, [a, b_])
+                self.deliver(lambda ra=ra, rb=rb, c=c: self.vxm([ra, rb], "add2", c, scale=sa, scale_b=sb),
+                             out, b, tt, c)
+
+    def lower_lut(self, n):
+        x, out = self.acts[n.op.inp], self.acts[n.res]
+        for b in range(out.B):
+            for tt in range(out.T):
+                c = out.prod(tt)
+                (rx,) = self.read_operands(c, b, tt, [x])
+                self.deliver(lambda rx=rx, c=c: self.vxm([rx], "lut", c, table=n.op.table), out, b, tt, c)
+
+    def lower_moe(self, n):
+        t, V = self.t, self.V
+        op, c = n.op, n.chips[0]
+        x, out = self.acts[op.x], self.acts[n.res]
+        D, E = _shape(op.wg)
+        F = _shape(op.w1)[2]
+        k = op.k.value.data
+        if E > V:
+            raise LoweringError(f"专家数 {E} 超过向量长度 {V}")
+        if k > t.n_idx_regs:
+            raise LoweringError("top-k 超过索引寄存器个数")
+        KT, FT, DT = cdiv(D, V), cdiv(F, V), cdiv(D, V)
+        P = t.n_planes
+        wg, w1, w2 = (self.names[v] for v in (op.wg, op.w1, op.w2))
+        fn1 = "requant_relu" if op.relu is not None else "requant"
+        s1, s2, sg = op.scale1.value.data, op.scale2.value.data, op.scale_gate.value.data
+
+        gloc = {}
         for kt in range(KT):
             for r in range(V):
-                s, a = alloc.alloc(side)
-                wloc[(kt, r, nt)] = (s, a)
-                preload_ops.append(PreloadOp(s, a, wname, (kt * V + r, nt)))
+                s, a = self.alloc.alloc(c, t.plane_side(0))
+                gloc[(kt, r)] = (s, a)
+                self.preload(c, s, a, wg, (kt * V + r, 0))
 
-    # 每个 plane 的工作序列;各 plane 按 tile 步交错发出,让调度器公平分配资源
-    per_plane = {p: [nt for nt in range(NT) if nt % t.n_planes == p] for p in range(t.n_planes)}
-    steps = {p: [(nt, kt) for nt in per_plane[p] for kt in range(KT)] for p in per_plane}
-    longest = max(len(s) for s in steps.values())
-    for i in range(longest):
-        for p in range(t.n_planes):
-            if i >= len(steps[p]):
-                continue
-            nt, kt = steps[p][i]
-            side = t.plane_side(p)
-            # 装权重(320 行)+ 激活
-            for r in range(V):
-                s, a = wloc[(kt, r, nt)]
-                rd = emit(ReadOp(s, a, V))
-                emit(InstallOp(rd.res, p, r))
-            emit(ActivateOp(p))
-            # 对 batch 中每个向量做 matvec
-            for b in range(B):
-                s, a = x.loc[(side, b, kt)]
-                xr = emit(ReadOp(s, a, V))
+        def expert_rows(name, KTn, NTn):
+            loc = {}
+            for nt in range(NTn):
+                side = t.plane_side(nt % P)
+                for kt in range(KTn):
+                    for r in range(V):
+                        s, base = self.alloc.alloc(c, side, n=E)     # E 个专家的同一行放在同一个 slice
+                        loc[(kt, r, nt)] = (s, base)
+                        for e in range(E):
+                            self.preload(c, s, base + e, name, (e, kt * V + r, nt))
+            return loc
+        w1loc = expert_rows(w1, KT, FT)
+        w2loc = expert_rows(w2, FT, DT)
+
+        hs = []
+        for j in range(k):                    # 每个专家槽一块中间缓冲 h_j: [B, F]
+            h = Act(f"{out.name}_h{j}", x.B, F)
+            for b in range(x.B):
+                for ft in range(FT):
+                    h.needs[(b, ft)] = {(c, t.plane_side(dt % P)) for dt in range(DT)}
+                    for (_, side) in sorted(h.needs[(b, ft)]):
+                        h.loc[(c, side, b, ft)] = self.alloc.alloc(c, side)
+            hs.append(h)
+
+        vbase = self.vslot
+        self.vslot += x.B * DT
+        for b in range(x.B):
+            reg0 = (b * k) % t.n_idx_regs
+            # ---- gate + 路由 ----
+            for kt in range(KT):
+                self.install_tile(c, 0, lambda r: gloc[(kt, r)])
+                xr = self.emit(ReadOp(*x.loc[(c, t.plane_side(0), b, kt)], V, chip=c))
                 if kt < KT - 1:
-                    emit(MatvecOp(xr.res, p, b, first=(kt == 0)))
-                    continue
-                mv = emit(MatvecOutOp(xr.res, p, b, first=(kt == 0), vl=V))
-                for oside in out_sides:     # 每个需要的侧各重量化一次、各写一份
-                    q = emit(VxmOp([mv.res], fn, vec(i8, V), scale))
-                    s2, a2 = out.loc[(oside, b, nt)]
-                    emit(WriteOp(q.res, s2, a2))
-    return out
+                    self.emit(MatvecOp(xr.res, 0, b, kt == 0, chip=c))
+                else:
+                    mv = self.emit(MatvecOutOp(xr.res, 0, b, kt == 0, V, chip=c))
+                    self.emit(RouteOp(mv.res, k, E, sg, reg0, chip=c))
+            # ---- k 个专家槽:权重地址由索引寄存器决定,时序与选中哪个专家无关 ----
+            for j in range(k):
+                reg = (reg0 + j) % t.n_idx_regs
+                work = defaultdict(list)
+                for ft in range(FT):
+                    for kt in range(KT):
+                        work[ft % P].append((ft, kt))
+                for p, (ft, kt) in self.interleave(work):
+                    self.install_tile(c, p, lambda r: w1loc[(kt, r, ft)], reg=reg)
+                    xr = self.emit(ReadOp(*x.loc[(c, t.plane_side(p), b, kt)], V, chip=c))
+                    if kt < KT - 1:
+                        self.emit(MatvecOp(xr.res, p, b, kt == 0, chip=c))
+                        continue
+                    mv = self.emit(MatvecOutOp(xr.res, p, b, kt == 0, V, chip=c))
+                    self.deliver(lambda mv=mv: self.vxm([mv.res], fn1, c, scale=s1), hs[j], b, ft, c)
+                work = defaultdict(list)
+                for dt in range(DT):
+                    for ft in range(FT):
+                        work[dt % P].append((dt, ft))
+                for p, (dt, ft) in self.interleave(work):
+                    self.install_tile(c, p, lambda r: w2loc[(ft, r, dt)], reg=reg)
+                    hr = self.emit(ReadOp(*hs[j].loc[(c, t.plane_side(p), b, ft)], V, chip=c))
+                    if ft < FT - 1:
+                        self.emit(MatvecOp(hr.res, p, b, ft == 0, chip=c))
+                        continue
+                    mv = self.emit(MatvecOutOp(hr.res, p, b, ft == 0, V, chip=c))
+                    self.vxm([mv.res], "gacc", c, result=False, slot=vbase + b * DT + dt, reg=reg, first=(j == 0))
+            # ---- 合并输出 ----
+            for dt in range(DT):
+                self.deliver(lambda dt=dt: self.vxm([], "gout", c, slot=vbase + b * DT + dt, scale=s2),
+                             out, b, dt, c)

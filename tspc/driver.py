@@ -1,7 +1,7 @@
 """编译流水线 + 运行 + 参考实现。
 
-    MLIR 文本 (func + linalg.matmul + tsp.requant)
-      --tsp-lower-->     tsp.program(未定时 ISA)
+    MLIR 文本 (func + linalg.matmul + tsp.requant/add/lut/moe_ffn)
+      --tsp-lower-->     tsp.program(未定时 ISA,可跨多颗芯片)
       --tsp-schedule-->  tsp.program(每条指令带 cycle / dir / streams)
       --emit-->          扁平指令表(Binary)
       --Simulator-->     结果 + 周期数
@@ -14,10 +14,11 @@ from xdsl.dialects import arith, builtin, func, linalg, tensor
 from xdsl.dialects.linalg.ops import FillOp, MatmulOp
 from xdsl.parser import Parser
 
-from .dialect import TSP, ProgramOp, RequantOp
+from . import numerics as nm
+from .dialect import TSP, AddOp, LutOp, MoeFfnOp, ProgramOp, RequantOp
 from .lowering import LowerToISA
 from .scheduler import ScheduleStats, schedule_program
-from .sim import Binary, Simulator, SimStats, emit, requant
+from .sim import Binary, Simulator, SimStats, emit
 from .target import Target
 
 
@@ -39,6 +40,7 @@ class Compiled:
     program: ProgramOp
     sched: ScheduleStats
     binary: Binary
+    n_chips: int
 
     def isa_text(self, limit: int | None = 40) -> str:
         """调度后的 IR;preload 只显示条数,其余按程序顺序显示前 limit 行。"""
@@ -51,13 +53,25 @@ class Compiled:
         return "\n".join(body[:2] + head + body[2:])
 
 
-def compile_mlir(text: str, target: Target = Target()) -> Compiled:
+def compile_mlir(text: str, target: Target = Target(), n_chips: int = 1, tp: int = 1) -> Compiled:
     ctx = make_context()
     module = Parser(ctx, text).parse_module()
-    LowerToISA(target).apply(ctx, module)
+    LowerToISA(target, n_chips, tp).apply(ctx, module)
     prog = next(o for o in module.ops if isinstance(o, ProgramOp))
     stats = schedule_program(prog, target)
-    return Compiled(target, module, prog, stats, emit(prog))
+    return Compiled(target, module, prog, stats, emit(prog), n_chips)
+
+
+def _row(arr, index, V):
+    """取 arr[index[:-1]] 这一行的第 index[-1] 个 320 宽 tile,越界部分补 0(自动 padding)。"""
+    *lead, tile = index
+    out = np.zeros(V, np.int8)
+    if any(i >= s for i, s in zip(lead, arr.shape)):
+        return out
+    row = arr[tuple(lead)]
+    seg = row[tile * V:(tile + 1) * V]
+    out[:len(seg)] = seg
+    return out
 
 
 def run(c: Compiled, inputs: dict, hw: Target | None = None) -> tuple[dict, SimStats]:
@@ -65,20 +79,17 @@ def run(c: Compiled, inputs: dict, hw: Target | None = None) -> tuple[dict, SimS
     t = hw or c.target
     V = t.vl
     sim = Simulator(t)
-    for s, a, name, (i, j) in c.binary.preloads:
-        sim.preload(s, a, np.asarray(inputs[name])[i, j * V:(j + 1) * V])
+    for chip, s, a, name, index in c.binary.preloads:
+        sim.preload(chip, s, a, _row(np.asarray(inputs[name]), index, V))
     stats = sim.run(c.binary)
-    outs = {}
-    for s, a, name, (b, nt) in c.binary.outputs:
-        outs.setdefault(name, {})[(b, nt)] = sim.peek(s, a)
     result = {}
-    for name, parts in outs.items():
-        B = max(b for b, _ in parts) + 1
-        NT = max(n for _, n in parts) + 1
-        arr = np.zeros((B, NT * V), np.int8)
-        for (b, nt), v in parts.items():
-            arr[b, nt * V:(nt + 1) * V] = v
-        result[name] = arr
+    for chip, s, a, name, (b, tt), shape in c.binary.outputs:
+        if name not in result:
+            B, N = shape
+            result[name] = np.zeros((B, -(-N // V) * V), np.int8)
+        result[name][b, tt * V:(tt + 1) * V] = sim.peek(chip, s, a)
+    for chip, s, a, name, idx, shape in c.binary.outputs:
+        result[name] = result[name][:, :shape[1]]
     return result, stats
 
 
@@ -92,7 +103,15 @@ def reference(text: str, inputs: dict) -> np.ndarray:
             x, w = (env[v].astype(np.int64) for v in o.inputs)
             env[o.results[0]] = x @ w
         elif isinstance(o, RequantOp):
-            env[o.res] = requant(env[o.inp], o.scale.value.data, o.relu is not None)
+            env[o.res] = nm.requant(env[o.inp], o.scale.value.data, o.relu is not None)
+        elif isinstance(o, AddOp):
+            env[o.res] = nm.add2(env[o.a], env[o.b], o.scale_a.value.data, o.scale_b.value.data)
+        elif isinstance(o, LutOp):
+            env[o.res] = nm.lut(env[o.inp], list(o.table.get_values()))
+        elif isinstance(o, MoeFfnOp):
+            env[o.res] = nm.moe_ffn(env[o.x], env[o.wg], env[o.w1], env[o.w2], o.k.value.data,
+                                    o.scale_gate.value.data, o.scale1.value.data, o.scale2.value.data,
+                                    o.relu is not None)
         elif isinstance(o, func.ReturnOp):
             return env[o.arguments[0]]
         elif isinstance(o, (tensor.EmptyOp, FillOp, arith.ConstantOp)):
