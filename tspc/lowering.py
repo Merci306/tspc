@@ -24,8 +24,8 @@ from xdsl.dialects.builtin import DenseArrayBase, i32
 
 from .dialect import (
     ActivateOp, AddOp, AttentionOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, MulOp, OutputOp, PermOp,
-    PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RequantPcOp, RmsNormOp, RopeOp, RouteOp, SendOp,
-    VxmOp, WriteOp, vec,
+    PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RequantPcOp, RmsNormOp, RopeOp, RouteOp, SendOp, ShuffleOp,
+    VxmOp, WriteOp, _i, vec,
 )
 from xdsl.dialects.builtin import Float8E4M3FNType, Float8E5M2Type
 
@@ -107,7 +107,7 @@ class Act:
         return cdiv(self.N, 320)
 
 
-@dataclass
+@dataclass(eq=False)          # 按身份哈希(层模板复用里用作字典键)
 class Node:
     kind: str
     op: object
@@ -115,6 +115,83 @@ class Node:
     res: object
     mm: object = None
     chips: list = None
+
+
+@dataclass
+class Segment:
+    """只降级函数的一部分(层模板复用,见 stack.py)。
+    ops:要降级的节点(Node.op);outputs:值 -> host 取回时的名字;
+    carry:出口值 -> 入口值。出口放在“入口地址 + 本段帧大小”处,即下一层读入口的地方,层间无需搬运;
+    pins:值 -> {(chip, side, b, tt): (slice, addr)},位置已由前一段决定(不预置、不分配);
+    extra_needs:值 -> {(b, tt): {(chip, side)}},段外(下一段)对这个值的额外需求;
+    base:(chip, slice) -> 分配起点;needs_only:只做到需求分析为止(用来查询下一段要把输入放在哪)。"""
+    ops: set
+    outputs: dict
+    carry: dict = field(default_factory=dict)
+    pins: dict = field(default_factory=dict)
+    extra_needs: dict = field(default_factory=dict)
+    base: dict = field(default_factory=dict)
+    needs_only: bool = False
+
+
+_PH = 1 << 30          # 帧出口的占位地址(降级结束、帧大小已知后改成真实地址)
+
+
+def collect_nodes(f):
+    """收集张量层节点:matmul(+requant 融合)、add、lut、mul、attention、moe、rmsnorm、rope。"""
+    nodes, pending, rets = [], {}, []
+    for o in f.body.block.ops:
+        if isinstance(o, (tensor.EmptyOp, FillOp, arith.ConstantOp)):
+            continue
+        if isinstance(o, MatmulOp):
+            pending[o.results[0]] = o
+        elif isinstance(o, (RequantOp, RequantPcOp)):
+            mm = pending.pop(o.inp, None)
+            if mm is None:
+                raise LoweringError("tsp.requant 的输入必须直接来自 linalg.matmul")
+            n = Node("matmul", o, [mm.inputs[0]], o.res, mm=mm)
+            n.bias = o.bias if isinstance(o, RequantOp) else None
+            n.scales = o.scales if isinstance(o, RequantPcOp) else None
+            nodes.append(n)
+        elif isinstance(o, RopeOp):
+            nodes.append(Node("rope", o, [o.x, o.cos, o.sin], o.res))
+        elif isinstance(o, AddOp):
+            nodes.append(Node("add", o, [o.a, o.b], o.res))
+        elif isinstance(o, LutOp):
+            nodes.append(Node("lut", o, [o.inp], o.res))
+        elif isinstance(o, MulOp):
+            nodes.append(Node("mul", o, [o.a, o.b], o.res))
+        elif isinstance(o, AttentionOp):
+            nodes.append(Node("attn", o, [o.q, o.k_new, o.v_new], o.res))
+        elif isinstance(o, MoeFfnOp):
+            nodes.append(Node("moe", o, [o.x], o.res))
+        elif isinstance(o, RmsNormOp):
+            nodes.append(Node("norm", o, [o.x], o.res))
+        elif isinstance(o, ShuffleOp):
+            nodes.append(Node("shuffle", o, list(o.ins), o.res))
+        elif isinstance(o, func.ReturnOp):
+            rets = list(o.arguments)
+        else:
+            raise LoweringError(f"不支持的 op: {o.name}")
+    if pending:
+        raise LoweringError("linalg.matmul 后面必须跟 tsp.requant")
+    produced = {n.res for n in nodes}
+    if any(r not in produced for r in rets):
+        raise LoweringError("返回值必须是某个算子的结果(不能直接返回函数参数)")
+    return nodes, rets
+
+
+def weight_operands(n):
+    """由 host 预置、不是激活的操作数(权重、KV cache、mask 等)。"""
+    if n.kind == "matmul":
+        return [n.mm.inputs[1]] + [v for v in (n.bias, n.scales) if v is not None]
+    if n.kind == "moe":
+        return [n.op.wg, n.op.w1, n.op.w2]
+    if n.kind == "attn":
+        return [n.op.k_cache, n.op.v_cache, n.op.mask]
+    if n.kind == "norm":
+        return [n.op.w]
+    return []
 
 
 @dataclass(frozen=True)
@@ -145,10 +222,16 @@ class _Lowerer:
         self.preloads, self.outputs = [], []
         self.vslot = 0
         self.plane_rr = 0
+        self.tag_src = False         # 给 VXM/route 指令标上来源节点号(层模板复用时据此替换各层的标量立即数)
+        self.cur_src = 0
+        self.ph = {}                 # 占位地址 -> (chip, slice, 入口地址)
+        self.frame = {}              # (chip, slice) -> 本段占用的地址数(帧大小)
 
     # ---------------- 工具 ----------------
     def emit(self, op):
         self.blk.add_op(op)          # xDSL 的 add_op 返回 None,包一层以便取 .res
+        if self.tag_src and isinstance(op, (VxmOp, RouteOp)):
+            op.attributes["src"] = _i(self.cur_src)
         return op
 
     def preload(self, chip, s, a, name, index, byte=None, xform=None):
@@ -168,40 +251,59 @@ class _Lowerer:
         return node.chips[nt % tp], (getattr(node, "plane0", 0) + nt // tp) % self.t.n_planes
 
     # ---------------- 主流程 ----------------
-    def run(self, f: func.FuncOp) -> ProgramOp:
+    def run(self, f: func.FuncOp, seg: Segment | None = None) -> ProgramOp:
         t, V = self.t, self.V
         self.prog = ProgramOp(f.sym_name.data)
         self.blk = self.prog.body.block
         self.names = {a: (a.name_hint or f"arg{i}") for i, a in enumerate(f.body.block.args)}
         nodes, rets = self.collect(f)
+        if seg is not None:
+            nodes = [n for n in nodes if n.op in seg.ops]
+            ret_name = dict(seg.outputs)
+            self.alloc.next.update(seg.base)
+        else:
+            # 返回值命名:第一个叫 out,其余叫 out1、out2 ……
+            ret_name = {}
+            for i, r in enumerate(rets):
+                ret_name.setdefault(r, "out" if i == 0 else f"out{i}")
         self.partition(nodes)
         weights = {v for n in nodes for v in self.weight_operands(n)}
-        # 返回值命名:第一个叫 out,其余叫 out1、out2 ……
-        ret_name = {}
-        for i, r in enumerate(rets):
-            ret_name.setdefault(r, "out" if i == 0 else f"out{i}")
 
-        # 激活张量
+        # 激活张量:函数参数(没被本段用到的参数直接忽略),以及段外产生的输入(段的边界)
         self.acts = {}
+        used = {v for n in nodes for v in n.ins}
         for a in f.body.block.args:
-            if a not in weights and any(True for _ in a.uses):     # 没被用到的参数直接忽略
+            if a not in weights and a in used:
                 B, N = _shape(a)
                 self.acts[a] = Act(self.names[a], B, N)
+        produced = {n.res for n in nodes}
+        for n in nodes:
+            for v in n.ins:
+                if v not in produced and v not in self.acts:
+                    B, N = _shape(v)
+                    self.acts[v] = Act(f"__in{len(self.acts)}", B, N)
         for n in nodes:
             B, N = _shape(n.res)
             act = Act(ret_name.get(n.res, f"t{len(self.acts)}"), B, N)
             if n.kind == "matmul":
                 act.prod = (lambda node: lambda nt: self.chip_plane(node, nt)[0])(n)
-            elif n.kind in ("moe", "attn", "norm", "rope"):
+            elif n.kind in ("moe", "attn", "norm", "rope", "shuffle"):
                 act.prod = (lambda c: lambda nt: c)(n.chips[0])
             else:
                 act.prod = (lambda node: lambda tt: node.chips[tt % len(node.chips)])(n)
             self.acts[n.res] = act
 
-        self.analyze_needs(nodes, rets)
-        self.place()
-        for n in nodes:
+        self.analyze_needs(nodes, list(ret_name))
+        if seg is not None:
+            self.join_carry(seg)
+            if seg.needs_only:
+                return None
+        self.place(seg)
+        for i, n in enumerate(nodes):
+            self.cur_src = i
             getattr(self, f"lower_{n.kind}")(n)
+        if seg is not None and seg.carry:
+            self.patch_carry()
 
         for r, name in ret_name.items():
             out = self.acts[r]
@@ -221,55 +323,10 @@ class _Lowerer:
         return self.prog
 
     def collect(self, f):
-        nodes, pending, rets = [], {}, []
-        for o in f.body.block.ops:
-            if isinstance(o, (tensor.EmptyOp, FillOp, arith.ConstantOp)):
-                continue
-            if isinstance(o, MatmulOp):
-                pending[o.results[0]] = o
-            elif isinstance(o, (RequantOp, RequantPcOp)):
-                mm = pending.pop(o.inp, None)
-                if mm is None:
-                    raise LoweringError("tsp.requant 的输入必须直接来自 linalg.matmul")
-                n = Node("matmul", o, [mm.inputs[0]], o.res, mm=mm)
-                n.bias = o.bias if isinstance(o, RequantOp) else None
-                n.scales = o.scales if isinstance(o, RequantPcOp) else None
-                nodes.append(n)
-            elif isinstance(o, RopeOp):
-                nodes.append(Node("rope", o, [o.x, o.cos, o.sin], o.res))
-            elif isinstance(o, AddOp):
-                nodes.append(Node("add", o, [o.a, o.b], o.res))
-            elif isinstance(o, LutOp):
-                nodes.append(Node("lut", o, [o.inp], o.res))
-            elif isinstance(o, MulOp):
-                nodes.append(Node("mul", o, [o.a, o.b], o.res))
-            elif isinstance(o, AttentionOp):
-                nodes.append(Node("attn", o, [o.q, o.k_new, o.v_new], o.res))
-            elif isinstance(o, MoeFfnOp):
-                nodes.append(Node("moe", o, [o.x], o.res))
-            elif isinstance(o, RmsNormOp):
-                nodes.append(Node("norm", o, [o.x], o.res))
-            elif isinstance(o, func.ReturnOp):
-                rets = list(o.arguments)
-            else:
-                raise LoweringError(f"不支持的 op: {o.name}")
-        if pending:
-            raise LoweringError("linalg.matmul 后面必须跟 tsp.requant")
-        produced = {n.res for n in nodes}
-        if any(r not in produced for r in rets):
-            raise LoweringError("返回值必须是某个算子的结果(不能直接返回函数参数)")
-        return nodes, rets
+        return collect_nodes(f)
 
     def weight_operands(self, n):
-        if n.kind == "matmul":
-            return [n.mm.inputs[1]] + [v for v in (n.bias, n.scales) if v is not None]
-        if n.kind == "moe":
-            return [n.op.wg, n.op.w1, n.op.w2]
-        if n.kind == "attn":
-            return [n.op.k_cache, n.op.v_cache, n.op.mask]      # 由 host 预置,不是激活
-        if n.kind == "norm":
-            return [n.op.w]
-        return []
+        return weight_operands(n)
 
     def partition(self, nodes):
         stages = self.n_chips // self.tp
@@ -294,6 +351,12 @@ class _Lowerer:
                 for b in range(x.B):
                     for tt in range(x.T):
                         x.needs[(b, tt)].add((n.chips[0], "W"))
+            if n.kind == "shuffle":                # 各输入都在西侧,经 SXM_W 置换
+                for v in n.ins:
+                    a = self.acts[v]
+                    for b in range(a.B):
+                        for tt in range(a.T):
+                            a.needs[(b, tt)].add((n.chips[0], "W"))
             if n.kind == "rope":                   # x 在西侧(经 SXM_W 置换 + 直送 VXM),cos/sin 在东侧
                 for v, side in zip(n.ins, ("W", "E", "E")):
                     a = self.acts[v]
@@ -330,14 +393,52 @@ class _Lowerer:
                 for tt in range(out.T):
                     out.needs[(b, tt)].add((out.prod(tt), "W"))
 
-    def place(self):
-        for v, act in self.acts.items():
+    def join_carry(self, seg):
+        """帧出口与入口必须有完全相同的摆放(出口 = 下一层的入口),所以两者的需求取并集,再并上下一段的需求。"""
+        for out_v, in_v in seg.carry.items():
+            o, i = self.acts[out_v], self.acts[in_v]
+            extra = seg.extra_needs.get(out_v, {})
+            for key in set(o.needs) | set(i.needs) | set(extra):
+                s = o.needs[key] | i.needs[key] | set(extra.get(key, ()))
+                o.needs[key], i.needs[key] = set(s), set(s)
+        for v, extra in seg.extra_needs.items():
+            if v not in seg.carry:
+                for key, s in extra.items():
+                    self.acts[v].needs[key] |= set(s)
+
+    def place(self, seg=None):
+        carry = seg.carry if seg is not None else {}
+        pins = seg.pins if seg is not None else {}
+        order = [v for v in self.acts if v not in carry] + [v for v in self.acts if v in carry]
+        for v in order:
+            act = self.acts[v]
             for (b, tt), need in sorted(act.needs.items()):
                 for (c, side) in sorted(need):
-                    s, a = self.alloc.alloc(c, side)
-                    act.loc[(c, side, b, tt)] = (s, a)
-                    if act.prod is None:          # 函数输入:host 预置
-                        self.preload(c, s, a, act.name, (b, tt))
+                    key = (c, side, b, tt)
+                    if v in pins:                 # 前一段已经把它写在这里
+                        act.loc[key] = pins[v][key]
+                    elif v in carry:              # 帧出口:先占位,帧大小确定后改成 入口地址 + 帧大小
+                        s, a = self.acts[carry[v]].loc[key]
+                        ph = _PH + len(self.ph)
+                        self.ph[ph] = (c, s, a)
+                        act.loc[key] = (s, ph)
+                    else:
+                        s, a = self.alloc.alloc(c, side)
+                        act.loc[key] = (s, a)
+                        if act.prod is None:          # 函数输入:host 预置
+                            self.preload(c, s, a, act.name, (b, tt))
+
+    def patch_carry(self):
+        """帧大小 = 本段在每个 slice 上分配的地址数;出口地址 = 入口地址 + 帧大小(落在下一帧的入口上)。"""
+        self.frame = {k: n for k, n in self.alloc.next.items() if n}
+        real = {ph: a + self.frame[(c, s)] for ph, (c, s, a) in self.ph.items()}
+        for act in self.acts.values():
+            for key, (s, a) in act.loc.items():
+                if a in real:
+                    act.loc[key] = (s, real[a])
+        for op in self.blk.ops:
+            if isinstance(op, (ReadOp, WriteOp)) and op.addr.value.data >= _PH:
+                op.properties["addr"] = _i(real[op.addr.value.data])
 
     # ---------------- 投递 ----------------
     def deliver(self, make_vxm, act: Act, b, tt, p):
@@ -560,6 +661,50 @@ class _Lowerer:
                 rw = self.emit(ReadOp(*wloc[tt], V, chip=c)).res
                 self.deliver(lambda rx=rx, rw=rw: self.vxm([rx, rw], "rmsmul", c, slot=vs + b, scale=s_out,
                                                             fa=_f(fa), fo=_f(fo)), out, b, tt, c)
+
+    def lower_shuffle(self, n):
+        """每个输出 tile:来源 tile 各经一次 SXM 置换(互不重叠的 lane),VXM 把它们相加(码字与 0 相加不变)。"""
+        t, V, c = self.t, self.V, n.chips[0]
+        ins, out = [self.acts[v] for v in n.op.ins], self.acts[n.res]
+        perm = [int(x) for x in n.op.perm.get_values()]
+        base = [0]
+        for a in ins:
+            base.append(base[-1] + a.N)
+        for b in range(out.B):
+            for ot in range(out.T):
+                groups = {}                               # (输入号, 来源 tile) -> {输出 lane: 来源 lane}
+                for j in range(ot * V, min(out.N, (ot + 1) * V)):
+                    g = perm[j]
+                    if g < 0:
+                        continue
+                    i = max(k for k in range(len(ins)) if base[k] <= g)
+                    col = g - base[i]
+                    groups.setdefault((i, col // V), {})[j - ot * V] = col % V
+                keys = sorted(groups)
+                if len(keys) > t.sxm_perms_per_cycle:
+                    raise LoweringError(f"tsp.shuffle 的一个输出 tile 需要 {len(keys)} 个来源 tile,超过 SXM 每拍置换数")
+                if not keys:                              # 整个 tile 都是 0
+                    keys, groups = ["zero"], {"zero": {}}
+                    locs = [self.zero_row(c)]
+                else:
+                    locs = self.distinct(c, [ins[i].loc[(c, "W", b, tt)] for i, tt in keys], ["W"] * len(keys))
+                perms = []
+                for k, lc in zip(keys, locs):
+                    pm = [-1] * V
+                    for o, s in groups[k].items():
+                        pm[o] = s
+                    rd = self.emit(ReadOp(*lc, V, chip=c)).res
+                    perms.append(self.emit(PermOp([rd], "SXM_W", DenseArrayBase.from_list(i32, pm), V, chip=c)).res)
+                self.deliver(lambda perms=perms: self.vxm(perms, "sum" if len(perms) > 1 else "copy", c),
+                             out, b, ot, c)
+
+    def zero_row(self, c):
+        if not hasattr(self, "_zero"):
+            self._zero = {}
+        if c not in self._zero:
+            self._zero[c] = self.alloc.alloc(c, "W")
+            self.preload(c, *self._zero[c], "__zero__", (0, 0), xform="zero")
+        return self._zero[c]
 
     def lower_lut(self, n):
         x, out = self.acts[n.op.inp], self.acts[n.res]

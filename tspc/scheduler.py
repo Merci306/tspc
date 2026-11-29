@@ -30,7 +30,7 @@ from xdsl.passes import ModulePass
 
 from .dialect import (
     ActivateOp, InstallOp, LinkType, MatvecOp, MatvecOutOp, OutputOp, PermOp, PreloadOp, ProgramOp,
-    ReadIndOp, ReadOp, RecvOp, RouteOp, SendOp, TEmitOp, TLoadOp, VxmOp, WriteOp,
+    ReadIndOp, ReadOp, RecvOp, RouteOp, SendOp, TEmitOp, TLoadOp, VxmOp, WriteOp, _i, _ints,
 )
 
 _VACC_FNS = ("gacc", "gout", "smax", "ssum", "sprob", "rms", "rmsmul")     # 使用 VXM 累加器 slot 的函数
@@ -106,7 +106,8 @@ class _Scheduler:
     def __init__(self, t: Target):
         self.t = t
         self.cap = t.port_capacity()
-        self.slots = defaultdict(int)          # (chip, unit, port, cycle) -> 已占用数
+        self.slots = {}                        # (chip, unit, port, cycle) -> 已占用数
+        self.full = {}                         # 已占满的 (chip, unit, port, cycle) -> 下一个候选周期(并查集式跳转)
         self.streams = defaultdict(list)       # (chip, d, s, k) -> [(lo, hi)]
         self.plane = defaultdict(lambda: {"activate": -1, "install": -1, "mv": -1})
         self.mem = defaultdict(lambda: [-1, -1])     # (chip, slice, addr) -> [last_write, last_read]
@@ -250,50 +251,83 @@ class _Scheduler:
                     return free
         return None
 
-    def try_place(self, group, rel, tracks, t0):
-        need = defaultdict(int)
-        for op in group:
-            base = t0 + rel[op]
-            for dc in range(port_duration(op, self.t)):
-                need[(chip_of(op), unit_of(op), port_of(op), base + dc)] += 1
-        for key, n in need.items():
-            if self.slots[key] + n > self.cap[key[2]]:
-                return None
+    def _skip_full(self, key3, c):
+        """从第 c 拍起,跳过该端口已占满的周期(带路径压缩)。"""
+        path = []
+        while True:
+            j = self.full.get(key3 + (c,))
+            if j is None:
+                break
+            path.append(key3 + (c,))
+            c = j
+        for k in path:
+            self.full[k] = c
+        return c
+
+    def _next_free(self, key3, c, n):
+        """>= c 的第一个还能再放 n 条指令的周期。"""
+        cap = self.cap[key3[2]]
+        c = self._skip_full(key3, c)
+        while self.slots.get(key3 + (c,), 0) + n > cap:
+            c = self._skip_full(key3, c + 1)
+        return c
+
+    def try_place(self, need_rel, tracks, t0):
+        """在 t0 尝试放置。端口冲突时返回 ("bump", 下一个值得尝试的起点);stream 冲突返回 ("bump", t0+1)。"""
+        bump = t0
+        for (key3, rc), n in need_rel.items():
+            c = self._next_free(key3, t0 + rc, n)
+            if c != t0 + rc:
+                bump = max(bump, c - rc)
+        if bump != t0:
+            return "bump", bump
         assign, taken = {}, set()
         for (res, ch, d, p, enter, lo, hi, w) in tracks:
             k = p - d * (t0 + enter)
             ss = self._free_streams(ch, d, k, lo, hi, w, taken)
             if ss is None:
-                return None
+                return "bump", t0 + 1
             taken.update((ch, d, s, k) for s in ss)
             assign[res] = (ch, d, k, lo, hi, ss)
-        return need, assign
+        return "ok", assign
 
     def schedule_group(self, group):
+        t_ = self.t
         rel, pos = self.relative_times(group)
         tracks = self.value_tracks(group, rel, pos)
+        need_rel = defaultdict(int)               # ((chip, unit, port), 相对周期) -> 条数
+        for op in group:
+            key3 = (chip_of(op), unit_of(op), port_of(op))
+            for dc in range(port_duration(op, t_)):
+                need_rel[(key3, rel[op] + dc)] += 1
         t0 = max([0] + [self.lower_bound(op) - rel[op] for op in group])
-        for t in range(t0, t0 + 200000):
-            placed = self.try_place(group, rel, tracks, t)
-            if placed is not None:
+        t, limit = t0, t0 + 200000
+        while True:
+            kind, val = self.try_place(need_rel, tracks, t)
+            if kind == "ok":
                 break
-        else:
-            raise ScheduleError(f"20 万拍内找不到可行位置(组首指令 {group[0].name})")
-        need, assign = placed
-        for key, n in need.items():
-            self.slots[key] += n
-            self.busy[key[:3]] += n
+            t = val
+            if t > limit:
+                raise ScheduleError(f"20 万拍内找不到可行位置(组首指令 {group[0].name})")
+        assign = val
+        for (key3, rc), n in need_rel.items():
+            key = key3 + (t + rc,)
+            v = self.slots.get(key, 0) + n
+            self.slots[key] = v
+            if v >= self.cap[key3[2]]:
+                self.full[key] = t + rc + 1
+            self.busy[key3] += n
         for res, (ch, d, k, lo, hi, ss) in assign.items():
             for s in ss:
                 self.streams[(ch, d, s, k)].append((lo, hi))
-            res.owner.attributes["dir"] = IntegerAttr(d, i64)
-            res.owner.attributes["streams"] = ArrayAttr([IntegerAttr(s, i64) for s in ss])
+            res.owner.attributes["dir"] = _i(d)
+            res.owner.attributes["streams"] = _ints(tuple(ss))
         for op in group:
             c = t + rel[op]
-            op.attributes["cycle"] = IntegerAttr(c, i64)
+            op.attributes["cycle"] = _i(c)
             self.commit_state(op, c)
             has_out = any(value_width(r) > 0 for r in op.results)
-            end = c + out_latency(op, self.t) + 1 if has_out else c + port_duration(op, self.t)
+            end = c + out_latency(op, t_) + 1 if has_out else c + port_duration(op, t_)
             self.makespan = max(self.makespan, end)
 
 

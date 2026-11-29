@@ -105,6 +105,8 @@ def lower_attention(L, n):
     for sd in "WE":
         zero[sd] = alloc.alloc(c, sd)
         L.preload(c, *zero[sd], "__zero__", (0, 0), xform="zero")
+    # K 与 V 是同一个张量(MLA 吸收形式:KV cache 每个位置只存一份潜向量,所有 head 共享)时只存一份
+    alias = op.k_cache is op.v_cache and op.k_new is op.v_new
     for p in range(NL):
         s, a = alloc.alloc(c, "W")
         mask_loc[p] = (s, a)
@@ -116,6 +118,9 @@ def lower_attention(L, n):
                 used.add(s2)
                 krow[(p, kt)] = (s2, a2)
                 L.preload(c, s2, a2, kc_name, (p, kt))
+                if alias:
+                    vrow[(p, kt)] = (s2, a2)
+                    continue
                 s3, a3 = alloc.alloc(c, side(kt))
                 vrow[(p, kt)] = (s3, a3)
                 L.preload(c, s3, a3, vc_name, (p, kt))

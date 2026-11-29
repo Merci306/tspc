@@ -25,16 +25,36 @@ from xdsl.irdl import (
 from xdsl.traits import NoTerminator
 
 
+from functools import lru_cache
+
+
+# 属性对象不可变,可以共享。xDSL 每构造一个属性都要跑一遍校验,百万条指令时这是编译时间的大头,所以全部缓存。
+@lru_cache(maxsize=None)
 def vec(elem=i8, vl=320):
     return VectorType(elem, [vl])
 
 
+@lru_cache(maxsize=None)
 def _i(v: int) -> IntegerAttr:
     return IntegerAttr(v, i64)
 
 
+@lru_cache(maxsize=None)
 def _f(v: float) -> FloatAttr:
     return FloatAttr(v, Float64Type())
+
+
+@lru_cache(maxsize=None)
+def _s(v: str) -> StringAttr:
+    return StringAttr(v)
+
+
+@lru_cache(maxsize=None)
+def _ints(ss: tuple) -> ArrayAttr:
+    return ArrayAttr([_i(s) for s in ss])
+
+
+_UNIT = UnitAttr()
 
 
 def _props(chip: int, **kw) -> dict:
@@ -44,9 +64,9 @@ def _props(chip: int, **kw) -> dict:
         if v is None or v is False:
             continue
         if v is True:
-            out[k] = UnitAttr()
+            out[k] = _UNIT
         elif isinstance(v, str):
-            out[k] = StringAttr(v)
+            out[k] = _s(v)
         elif isinstance(v, float):
             out[k] = _f(v)
         elif isinstance(v, int):
@@ -165,6 +185,17 @@ class AttentionOp(IRDLOperation):
 
 
 @irdl_op_definition
+class ShuffleOp(IRDLOperation):
+    """列重排 / 拼接 / 切片:y[:, j] = concat(ins, 最后一维)[:, perm[j]],perm[j] = -1 时填 0。
+    纯数据搬运(码字原样移动,SXM 置换),各输入必须是同一种格式、同一个量化 scale。
+    例:MLA 每个 head 的 q = [q_lat | q_pe]、KV cache 一行 = [c_kv | k_pe]。"""
+    name = "tsp.shuffle"
+    ins = var_operand_def(TensorType)
+    res = result_def(TensorType)
+    perm = prop_def(DenseArrayBase)
+
+
+@irdl_op_definition
 class MoeFfnOp(IRDLOperation):
     """MoE FFN(语义见 numerics.moe_ffn):
         logits = x·Wg;取 top-k 个专家;g = softmax(logits_sel · scale_gate)
@@ -205,7 +236,7 @@ class _HostIO(IRDLOperation):
 
     def __init__(self, slice_: str, addr: int, tensor: str, index, chip: int = 0, **extra):
         super().__init__(properties=_props(chip, slice=slice_, addr=addr, tensor=tensor,
-                                           index=ArrayAttr([_i(x) for x in index]), **extra))
+                                           index=_ints(tuple(index)), **extra))
 
 
 @irdl_op_definition
@@ -453,5 +484,5 @@ class RecvOp(_Isa):
 
 ISA_OPS = (ReadOp, ReadIndOp, WriteOp, InstallOp, ActivateOp, MatvecOp, MatvecOutOp, VxmOp,
            RouteOp, SendOp, RecvOp, TLoadOp, TEmitOp, PermOp)
-TSP = Dialect("tsp", [RequantOp, RequantPcOp, RopeOp, AddOp, LutOp, MulOp, RmsNormOp, AttentionOp, MoeFfnOp,
+TSP = Dialect("tsp", [RequantOp, RequantPcOp, RopeOp, AddOp, LutOp, MulOp, RmsNormOp, AttentionOp, ShuffleOp, MoeFfnOp,
                       ProgramOp, PreloadOp, OutputOp, *ISA_OPS], [LinkType])

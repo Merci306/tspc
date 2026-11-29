@@ -40,6 +40,7 @@ class Instr:
     out: tuple | None         # (vid, dir, streams)
     link_in: int | None = None    # recv 等待的链路值 vid
     link_out: int | None = None   # send 发出的链路值 vid
+    src: int | None = None        # 来源张量层节点号(仅层模板用于替换各层的立即数;模拟器不看)
 
 
 @dataclass
@@ -97,8 +98,9 @@ def emit(prog) -> Binary:
             else:
                 out = (vid[r], _iattr(op, "dir"), [s.value.data for s in op.attributes["streams"].data])
         args = {k: _pyval(v) for k, v in op.properties.items() if k != "chip"}
+        src = op.attributes.get("src")
         instrs.append(Instr(_iattr(op, "cycle"), chip_of(op), unit_of(op), port_of(op), op.name,
-                            args, ins, out, link_in, link_out))
+                            args, ins, out, link_in, link_out, src.value.data if src is not None else None))
     instrs.sort(key=lambda i: i.cycle)
     return Binary(instrs, preloads, outputs)
 

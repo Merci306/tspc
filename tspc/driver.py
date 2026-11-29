@@ -17,7 +17,7 @@ from xdsl.parser import Parser
 
 from . import numerics as nm
 from .dialect import (TSP, AddOp, AttentionOp, LutOp, MoeFfnOp, MulOp, ProgramOp, RequantOp, RequantPcOp,
-                      RmsNormOp, RopeOp)
+                      RmsNormOp, RopeOp, ShuffleOp)
 from xdsl.dialects.builtin import Float32Type
 
 from .lowering import LowerToISA, fmt_of
@@ -47,6 +47,7 @@ class Compiled:
     n_chips: int
     sram_bytes: int = 0
     from_cache: bool = False
+    info: dict | None = None      # 层模板复用时的统计(层数、各层起始周期、模板编译耗时等)
 
     def isa_text(self, limit: int | None = 40) -> str:
         """调度后的 IR;preload 只显示条数,其余按程序顺序显示前 limit 行。"""
@@ -71,36 +72,52 @@ def _compiler_fingerprint() -> str:
     return h.hexdigest()[:16]
 
 
-def _cache_path(text, target, n_chips, tp):
+def _cache_path(text, target, n_chips, tp, reuse):
     import dataclasses
     import hashlib
     root = os.environ.get("TSPC_CACHE_DIR", os.path.join(os.path.expanduser("~"), ".cache", "tspc"))
-    key = hashlib.sha256(repr((text, dataclasses.astuple(target), n_chips, tp)).encode()).hexdigest()[:32]
+    key = hashlib.sha256(repr((text, dataclasses.astuple(target), n_chips, tp, reuse)).encode()).hexdigest()[:32]
     return os.path.join(root, _compiler_fingerprint(), key + ".pkl")
 
 
-def compile_mlir(text: str, target: Target = Target(), n_chips: int = 1, tp: int = 1, cache: bool | None = None) -> Compiled:
-    """编译。cache=True 时使用持久化编译缓存(键 = 程序文本 + 硬件参数 + 芯片划分 + 编译器源码哈希);
-    默认由环境变量 TSPC_CACHE=1 打开。缓存命中时不含 IR 对象(module / program 为 None)。"""
+def compile_mlir(text: str, target: Target = Target(), n_chips: int = 1, tp: int = 1, cache: bool | None = None,
+                 reuse_layers: bool | None = None) -> Compiled:
+    """编译。
+    reuse_layers:层模板复用(重复的层只编译一次,见 stack.py),不适用时自动回退到整体编译;
+                  默认开,环境变量 TSPC_REUSE_LAYERS=0 关闭。复用时不含 IR 对象(module / program 为 None)。
+    cache=True 时使用持久化编译缓存(键 = 程序文本 + 硬件参数 + 芯片划分 + 是否复用 + 编译器源码哈希);
+    默认由环境变量 TSPC_CACHE=1 打开。缓存命中时不含 IR 对象。"""
     import pickle
     if cache is None:
         cache = os.environ.get("TSPC_CACHE", "0") == "1"
-    path = _cache_path(text, target, n_chips, tp) if cache else None
+    if reuse_layers is None:
+        reuse_layers = os.environ.get("TSPC_REUSE_LAYERS", "1") == "1"
+    path = _cache_path(text, target, n_chips, tp, reuse_layers) if cache else None
     if path and os.path.exists(path):
         with open(path, "rb") as f:
             d = pickle.load(f)
-        return Compiled(target, None, None, d["sched"], d["binary"], n_chips, d["sram_bytes"], from_cache=True)
-    ctx = make_context()
-    module = Parser(ctx, text).parse_module()
-    LowerToISA(target, n_chips, tp).apply(ctx, module)
-    prog = next(o for o in module.ops if isinstance(o, ProgramOp))
-    stats = schedule_program(prog, target)
-    c = Compiled(target, module, prog, stats, emit(prog), n_chips, prog.attributes["sram_bytes_used"].value.data)
+        return Compiled(target, None, None, d["sched"], d["binary"], n_chips, d["sram_bytes"], from_cache=True,
+                        info=d.get("info"))
+    c = None
+    if reuse_layers:
+        from .stack import NotStackable, compile_stacked
+        try:
+            c = compile_stacked(text, target, n_chips, tp)
+        except NotStackable:
+            c = None
+    if c is None:
+        ctx = make_context()
+        module = Parser(ctx, text).parse_module()
+        LowerToISA(target, n_chips, tp).apply(ctx, module)
+        prog = next(o for o in module.ops if isinstance(o, ProgramOp))
+        stats = schedule_program(prog, target)
+        c = Compiled(target, module, prog, stats, emit(prog), n_chips, prog.attributes["sram_bytes_used"].value.data)
     if path:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "wb") as f:                               # 先写临时文件再原子改名,并发编译也安全
-            pickle.dump({"sched": c.sched, "binary": c.binary, "sram_bytes": c.sram_bytes}, f, protocol=5)
+            pickle.dump({"sched": c.sched, "binary": c.binary, "sram_bytes": c.sram_bytes, "info": c.info},
+                        f, protocol=5)
         os.replace(tmp, path)
     return c
 
@@ -193,6 +210,8 @@ def reference_all(text: str, inputs: dict) -> dict:
                                       env[o.mask], o.heads.value.data, o.kv_heads.value.data,
                                       o.head_dim.value.data, o.scale_qk.value.data, o.scale_out.value.data,
                                       F(o.q), F(o.k_cache), F(o.v_cache), F(o.res))
+        elif isinstance(o, ShuffleOp):
+            env[o.res] = nm.shuffle([env[v] for v in o.ins], list(o.perm.get_values()))
         elif isinstance(o, MoeFfnOp):
             env[o.res] = nm.moe_ffn(env[o.x], env[o.wg], env[o.w1], env[o.w2], o.k.value.data,
                                     o.scale_gate.value.data, o.scale1.value.data, o.scale2.value.data,

@@ -171,6 +171,15 @@ def rope_tables(positions, n_heads: int, hd: int, theta: float = 10000.0):
     return np.tile(c8, (1, n_heads)), np.tile(s8, (1, n_heads))
 
 
+def shuffle(ins, perm) -> np.ndarray:
+    """y[:, j] = concat(ins)[:, perm[j]],perm[j] = -1 填 0(码字原样搬运)。"""
+    x = np.concatenate([np.asarray(v, np.int8) for v in ins], axis=1)
+    p = np.asarray(perm)
+    y = x[:, np.maximum(p, 0)]
+    y[:, p < 0] = 0
+    return y
+
+
 def add2(a, b, scale_a: float, scale_b: float, fa: str = "i8", fb: str = "i8", fo: str = "i8") -> np.ndarray:
     return encode(decode(a, fa) * scale_a + decode(b, fb) * scale_b, fo)
 

@@ -52,8 +52,9 @@ class LM:
         self.reset()
 
     def reset(self):
-        self.kc = [np.zeros((self.m.lmax, self.m.kvd), np.int8) for _ in range(self.L)]
-        self.vc = [np.zeros((self.m.lmax, self.m.kvd), np.int8) for _ in range(self.L)]
+        # 每层的 cache:普通注意力是 kc、vc 两个;MLA 只有一个潜向量 cache(model.caches = ("kc",))
+        self.names = tuple(getattr(self.m, "caches", ("kc", "vc")))
+        self.kv = {n: [np.zeros((self.m.lmax, self.m.kvd), np.int8) for _ in range(self.L)] for n in self.names}
         self.length = 0
         self.cycles = 0
         self.calls = 0
@@ -81,8 +82,9 @@ class LM:
         inputs = dict(self.static)
         inputs.update(self.m.step_inputs(tokens, positions))
         inputs["mask"] = mask
-        for l in range(self.L):
-            inputs[f"kcL{l}"], inputs[f"vcL{l}"] = self.kc[l], self.vc[l]
+        for n in self.names:
+            for l in range(self.L):
+                inputs[f"{n}L{l}"] = self.kv[n][l]
         if self.backend == "ref":
             out, cyc = reference_all(text, inputs), 0
         else:
@@ -94,32 +96,40 @@ class LM:
         if count:
             self.cycles += cyc
             self.calls += 1
-        ks = [out[f"out{1 + 2 * l}"] for l in range(self.L)]
-        vs = [out[f"out{2 + 2 * l}"] for l in range(self.L)]
+        # 返回值顺序:logits,然后每层依次是各个 cache 的新行
+        nc = len(self.names)
+        new = {n: [out[f"out{1 + nc * l + i}"] for l in range(self.L)] for i, n in enumerate(self.names)}
         logits = decode(out["out"], getattr(self.m, "logits_fmt", "i8"))   # 码字 -> 实数,再取 argmax
-        return logits, ks, vs
+        return logits, new
 
-    def append(self, ks, vs, rows):
+    def append(self, new, rows):
+        """把本步第 rows 个 token 的新 cache 行按顺序追加。"""
         for i in rows:
             if self.length >= self.m.lmax:
                 raise RuntimeError("KV cache 容量不够:增大 LMConfig.lmax")
-            for l in range(self.L):
-                self.kc[l][self.length], self.vc[l][self.length] = ks[l][i], vs[l][i]
+            for n in self.names:
+                for l in range(self.L):
+                    self.kv[n][l][self.length] = new[n][l][i]
             self.length += 1
 
-    def append_rows(self, rows_kv):
-        """rows_kv:[(每层 k 行列表, 每层 v 行列表)] 按顺序追加。"""
-        for k_rows, v_rows in rows_kv:
-            for l in range(self.L):
-                self.kc[l][self.length], self.vc[l][self.length] = k_rows[l], v_rows[l]
+    def rows_of(self, new, i):
+        """取出本步第 i 个 token 的各层 cache 行(供之后 append_rows 使用)。"""
+        return {n: [new[n][l][i] for l in range(self.L)] for n in self.names}
+
+    def append_rows(self, rows):
+        """rows:[rows_of(...) 的结果] 按顺序追加。"""
+        for r in rows:
+            for n in self.names:
+                for l in range(self.L):
+                    self.kv[n][l][self.length] = r[n][l]
             self.length += 1
 
     def prefill(self, prompt):
         """整段 prompt 一次前向(因果 mask),返回第一个生成的 token。不计入 decode 周期。"""
         n = len(prompt)
-        logits, ks, vs = self.forward(prompt, [list(range(i + 1)) for i in range(n)], positions=list(range(n)),
-                                      count=False)
-        self.append(ks, vs, range(n))
+        logits, kv = self.forward(prompt, [list(range(i + 1)) for i in range(n)], positions=list(range(n)),
+                                  count=False)
+        self.append(kv, range(n))
         return argmax(logits[-1])
 
 
@@ -146,8 +156,8 @@ def greedy(target: LM, prompt, n_new) -> RunResult:
     out = []
     while len(out) < n_new:
         out.append(nxt)
-        logits, ks, vs = target.forward([nxt], [[0]])
-        target.append(ks, vs, [0])
+        logits, kv = target.forward([nxt], [[0]])
+        target.append(kv, [0])
         nxt = argmax(logits[0])
     return RunResult(out, target.cycles, 0, len(out), [1] * len(out))
 
@@ -163,21 +173,21 @@ def spec_chain(target: LM, drafter: LM, prompt, n_new, k=4) -> RunResult:
         base = drafter.length
         d, tok = [], last
         for _ in range(k):
-            lg, ks, vs = drafter.forward([tok], [[0]])
-            drafter.append(ks, vs, [0])
+            lg, kv = drafter.forward([tok], [[0]])
+            drafter.append(kv, [0])
             tok = argmax(lg[0])
             d.append(tok)
-        lg, ks, vs = target.forward([last] + d, [list(range(i + 1)) for i in range(k + 1)])
+        lg, kv = target.forward([last] + d, [list(range(i + 1)) for i in range(k + 1)])
         preds = [argmax(r) for r in lg]
         n = 0
         while n < k and preds[n] == d[n]:
             n += 1
         new = d[:n] + [preds[n]]
-        target.append(ks, vs, range(n + 1))               # 输入 last, d[0..n-1] 的 k/v 有效
+        target.append(kv, range(n + 1))               # 输入 last, d[0..n-1] 的 k/v 有效
         drafter.length = base + min(n + 1, k)             # drafter 回滚到已接受的部分
         if n == k:                                        # 全部接受:补算最后一个草稿 token 的 drafter k/v
-            _, ks2, vs2 = drafter.forward([d[-1]], [[0]])
-            drafter.append(ks2, vs2, [0])
+            _, kv2 = drafter.forward([d[-1]], [[0]])
+            drafter.append(kv2, [0])
         out += new
         acc.append(len(new))
         last = new[-1]
@@ -194,8 +204,8 @@ def spec_tree(target: LM, drafter: LM, prompt, n_new, depth=4, width=2) -> RunRe
     out, acc = [last], []
     while len(out) < n_new:
         base = drafter.length
-        lg, ks, vs = drafter.forward([last], [[0]])
-        drafter.append(ks, vs, [0])                        # 第 base 行 = last
+        lg, kv = drafter.forward([last], [[0]])
+        drafter.append(kv, [0])                        # 第 base 行 = last
         top = list(np.argsort(-np.asarray(lg[0], np.int16), kind="stable")[:width])
         branches = [[int(c)] for c in top]
         rows = [[] for _ in range(width)]                  # 各分支临时追加的 drafter cache 行
@@ -206,12 +216,12 @@ def spec_tree(target: LM, drafter: LM, prompt, n_new, depth=4, width=2) -> RunRe
                 v = np.arange(drafter.m.lmax) <= base
                 v[rows[b]] = True
                 vis.append(v)
-            lg, ks, vs = drafter.forward([br[-1] for br in branches], [[b] for b in range(width)], visible=vis,
+            lg, kv = drafter.forward([br[-1] for br in branches], [[b] for b in range(width)], visible=vis,
                                          positions=[base + dpt] * width)
             for b in range(width):
-                node_kv[(b, dpt - 1)] = ([k_[b] for k_ in ks], [v_[b] for v_ in vs])
+                node_kv[(b, dpt - 1)] = drafter.rows_of(kv, b)
                 rows[b].append(drafter.length)
-                drafter.append(ks, vs, [b])
+                drafter.append(kv, [b])
                 branches[b].append(argmax(lg[b]))
         # 验证整棵树:节点 0 = last;分支 b 的第 i 个节点下标 = 1 + b·depth + i
         toks, anc, pos = [last], [[0]], [target.length]
@@ -220,7 +230,7 @@ def spec_tree(target: LM, drafter: LM, prompt, n_new, depth=4, width=2) -> RunRe
                 toks.append(branches[b][i])
                 anc.append([0] + [1 + b * depth + j for j in range(i + 1)])
                 pos.append(target.length + 1 + i)
-        lg, ks, vs = target.forward(toks, anc, positions=pos)
+        lg, kv = target.forward(toks, anc, positions=pos)
         preds = [argmax(r) for r in lg]
         best_b, best_n = 0, -1
         for b in range(width):
@@ -233,13 +243,13 @@ def spec_tree(target: LM, drafter: LM, prompt, n_new, depth=4, width=2) -> RunRe
         b, n = best_b, best_n
         prev = 0 if n == 0 else 1 + b * depth + n - 1
         new = branches[b][:n] + [preds[prev]]
-        target.append(ks, vs, [0] + [1 + b * depth + j for j in range(n)])
+        target.append(kv, [0] + [1 + b * depth + j for j in range(n)])
         # drafter cache 重建:保留 last,再按顺序放回被接受节点的 k/v(最后一个节点若被接受需补算)
         drafter.length = base + 1
         drafter.append_rows([node_kv[(b, j)] for j in range(min(n, depth - 1))])
         if n == depth:
-            _, ks2, vs2 = drafter.forward([branches[b][-1]], [[0]])
-            drafter.append(ks2, vs2, [0])
+            _, kv2 = drafter.forward([branches[b][-1]], [[0]])
+            drafter.append(kv2, [0])
         out += new
         acc.append(len(new))
         last = new[-1]
