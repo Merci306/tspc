@@ -40,8 +40,7 @@ def main():
             x = random_inputs(text, seed=B)
             out, st = run(c, x)
             assert np.array_equal(out["out"], reference(text, x)), "结果与参考不一致"
-            mv = sum(v for (u, p), v in st.busy.items() if p == "mv")
-            cells.append(f"{st.cycles:5d} / {st.cycles / B:6.1f} / {mv / (st.cycles * t.n_planes) * 100:4.1f}%")
+            cells.append(f"{st.cycles:5d} / {st.cycles / B:6.1f} / {st.mxm_util(t) * 100:4.1f}%")
         print(f"{rows:>2} 行/拍 (装一个 tile {320 // rows:>3} 拍) | " + " | ".join(cells))
 
 

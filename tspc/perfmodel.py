@@ -1,0 +1,180 @@
+"""解析性能模型:用和编译器 / 模拟器同一份 Target,快速估算大模型(周期级模拟跑不动的规模)。
+
+它复刻调度器的主要行为,而不逐条排指令:
+  * 每个 MXM plane 串行处理分给它的 tile;双缓冲下每个 tile 的稳态时间 = max(装权重 320/r 拍, batch 拍)
+  * 下一层的第一个 tile 可以在上一层计算时提前装好(影子缓冲),之后的 tile 必须等输入到达
+  * 层与层之间的数据延迟 = MXM 流水 + 横穿芯片 + VXM + 写回;跨芯片再加链路串行化 + 链路延迟
+先用 validate() 在周期级模拟能跑的规模上校验误差,再用 decoder_decode() 估 70B 级模型。
+"""
+import math
+from collections import defaultdict
+from dataclasses import dataclass
+
+from .target import Target
+
+
+def cdiv(a, b):
+    return -(-a // b)
+
+
+@dataclass
+class Layer:
+    K: int
+    N: int
+    B: int = 1             # 该层每个 tile 要过几个向量(GQA 的注意力按组内 head 数算)
+    name: str = ""
+
+
+def chain_cycles(layers: list[Layer], t: Target, n_chips: int = 1, tp: int = 1,
+                 stage_of=None, breakdown: dict | None = None) -> int:
+    """一串 matmul 层(前一层输出是后一层输入)在 n_chips 片上、按流水线 x 张量并行切分时的总周期数。
+    stage_of(i) 给出第 i 层所在 stage;默认与编译器一致:均分。"""
+    V = t.vl
+    S = n_chips // tp
+    L = len(layers)
+    stage_of = stage_of or (lambda i: i * S // max(1, L))
+    half = t.mem_slices_per_side / 2 + 2                 # slice 到芯片边缘 / 中心的平均距离
+    x_to_mxm = t.lat_mem_read + half
+    out_lat = t.lat_mxm + (t.mem_slices_per_side + 2) + t.lat_vxm + half + 1
+    link_lat = t.c2c_ser + t.c2c_latency + t.lat_recv + half
+    # 同侧两个 plane 同时装权重时共用该方向的 stream,有效装权重速率被 stream 条数封顶
+    r_eff = min(t.install_rows_per_cycle, t.streams_per_dir // t.mxm_planes_per_side)
+    inst = math.ceil(V / r_eff)
+    plane_free = defaultdict(lambda: x_to_mxm)       # plane 上一个 tile 激活的时刻(影子缓冲从此空闲)
+    ready = 0.0
+    bd = defaultdict(float) if breakdown is None else breakdown
+    for i, ly in enumerate(layers):
+        s = stage_of(i)
+        chips = list(range(s * tp, s * tp + tp))
+        KT, NT = cdiv(ly.K, V), cdiv(ly.N, V)
+        Tt = max(inst, ly.B)
+        count = defaultdict(int)
+        out_tiles = defaultdict(int)
+        for nt in range(NT):
+            c, p = chips[nt % tp], (nt // tp) % t.n_planes
+            count[(c, p)] += KT
+            out_tiles[c] += 1
+        end = 0.0
+        for (c, p), n in count.items():
+            # 第一个 tile 的权重在上一个 tile 激活后即可开始装(读指令提前发出,不额外等路程)
+            start = max(ready + x_to_mxm, plane_free[(c, p)] + inst)
+            last_act = start + (n - 1) * Tt
+            plane_free[(c, p)] = last_act
+            end = max(end, last_act + ly.B)
+        compute = end - ready
+        ready = end + out_lat
+        nxt = stage_of(i + 1) if i + 1 < L else None
+        if nxt is not None and (tp > 1 or nxt != s):     # 最后一层的输出留在本芯片,由 host 取走
+            # 每颗芯片把自己的输出 tile 发给需要它的芯片;不同目的芯片走不同链路,并行
+            n_vec = max(out_tiles.values()) * ly.B
+            span = max(count.values()) * Tt
+            ready += link_lat + max(0.0, n_vec * t.c2c_ser - span)
+            bd["链路"] += link_lat + max(0.0, n_vec * t.c2c_ser - span)
+        bd["计算(装权重/matvec)"] += compute
+        bd["流水延迟(横穿芯片)"] += out_lat
+    return int(round(ready))
+
+
+# ---------------- 校验:与周期级模拟对比 ----------------
+def _mlp_text(B, dims):
+    args = [f"%x: tensor<{B}x{dims[0]}xi8>"] + [f"%w{i}: tensor<{dims[i]}x{dims[i + 1]}xi8>" for i in range(len(dims) - 1)]
+    body, cur = ["  %c0 = arith.constant 0 : i32"], "%x"
+    for i in range(len(dims) - 1):
+        K, N = dims[i], dims[i + 1]
+        body += [f"  %e{i} = tensor.empty() : tensor<{B}x{N}xi32>",
+                 f"  %z{i} = linalg.fill ins(%c0 : i32) outs(%e{i} : tensor<{B}x{N}xi32>) -> tensor<{B}x{N}xi32>",
+                 f"  %a{i} = linalg.matmul ins({cur}, %w{i} : tensor<{B}x{K}xi8>, tensor<{K}x{N}xi8>) "
+                 f"outs(%z{i} : tensor<{B}x{N}xi32>) -> tensor<{B}x{N}xi32>",
+                 f'  %h{i} = "tsp.requant"(%a{i}) <{{scale = 6.0e-04 : f64}}> : (tensor<{B}x{N}xi32>) -> tensor<{B}x{N}xi8>']
+        cur = f"%h{i}"
+    ret = f"tensor<{B}x{dims[-1]}xi8>"
+    return f"func.func @m({', '.join(args)}) -> {ret} {{\n" + "\n".join(body) + f"\n  func.return {cur} : {ret}\n}}\n"
+
+
+VALIDATION_CASES = [
+    # (B, dims, chips, tp, install_rows_per_cycle)
+    (1, [1280, 1280], 1, 1, 8),
+    (1, [640, 960, 320], 1, 1, 8),
+    (8, [1280, 1280], 1, 1, 8),
+    (64, [1280, 1280], 1, 1, 8),
+    (1, [1280, 1280], 1, 1, 32),
+    (1, [2560, 1280], 1, 1, 4),
+    (1, [640, 640, 640, 640, 640], 4, 1, 8),
+    (1, [640, 1280, 640], 4, 4, 8),
+    (1, [1280, 1280, 1280], 2, 2, 8),
+    (4, [320, 640, 640, 640, 640], 8, 2, 8),
+]
+
+
+def validate_against_sim(cases=VALIDATION_CASES, verbose=True):
+    """每个用例:周期级模拟(编译 + 执行)vs 解析模型,返回 [(用例, 模拟, 模型, 误差)]。"""
+    from .driver import compile_mlir, random_inputs, run
+    rows = []
+    for B, dims, chips, tp, r in cases:
+        t = Target().with_(install_rows_per_cycle=r)
+        text = _mlp_text(B, dims)
+        c = compile_mlir(text, t, chips, tp)
+        _, st = run(c, random_inputs(text))
+        model = chain_cycles([Layer(dims[i], dims[i + 1], B) for i in range(len(dims) - 1)], t, chips, tp)
+        err = (model - st.cycles) / st.cycles
+        rows.append(((B, dims, chips, tp, r), st.cycles, model, err))
+        if verbose:
+            print(f"  B={B:<3} dims={str(dims):<28} chips={chips} tp={tp} r={r:<2} | "
+                  f"模拟 {st.cycles:6d} 拍 | 模型 {model:6d} 拍 | 误差 {err * 100:+6.1f}%")
+    return rows
+
+
+# ---------------- decoder-only 大模型的单 token decode ----------------
+@dataclass
+class DecoderConfig:
+    name: str
+    layers: int
+    d: int
+    ffn: int
+    heads: int
+    kv_heads: int
+    head_dim: int
+    vocab: int
+
+    @property
+    def weight_bytes(self) -> int:     # int8
+        kvd = self.kv_heads * self.head_dim
+        per = self.d * (self.d + 2 * kvd) + self.d * self.d + 3 * self.d * self.ffn
+        return self.layers * per + self.vocab * self.d
+
+
+LLAMA2_70B = DecoderConfig("Llama-2-70B", 80, 8192, 28672, 64, 8, 128, 32000)
+LLAMA3_8B = DecoderConfig("Llama-3-8B", 32, 4096, 14336, 32, 8, 128, 128256)
+
+
+def decoder_layers(cfg: DecoderConfig, ctx: int):
+    """一个 transformer 层表示成串行的 matmul 段。注意力近似成两次以 KV cache 为“权重”的 matvec
+    (GQA:一组内的 query head 共用同一份 K/V,相当于 batch = heads/kv_heads);softmax / norm 的延迟忽略。"""
+    kvd = cfg.kv_heads * cfg.head_dim
+    g = cfg.heads // cfg.kv_heads
+    return [Layer(cfg.d, cfg.d + 2 * kvd, 1, "QKV"),
+            Layer(cfg.head_dim * cfg.kv_heads, ctx, g, "QK^T"),
+            Layer(ctx, kvd, g, "AV"),
+            Layer(cfg.d, cfg.d, 1, "O"),
+            Layer(cfg.d, 2 * cfg.ffn, 1, "gate+up"),
+            Layer(cfg.ffn, cfg.d, 1, "down")]
+
+
+def decoder_decode(cfg: DecoderConfig, t: Target, tp: int, layers_per_stage: int, ctx: int = 2048):
+    """batch=1 单 token decode:每个 stage = tp 片、放 layers_per_stage 层。返回 dict。"""
+    stages = math.ceil(cfg.layers / layers_per_stage)
+    chain = []
+    for _ in range(cfg.layers):
+        chain += decoder_layers(cfg, ctx)
+    per_layer = len(decoder_layers(cfg, ctx))
+    chain.append(Layer(cfg.d, cfg.vocab, 1, "lm_head"))
+    stage_of = lambda i: min(i // (per_layer * layers_per_stage), stages - 1)   # noqa: E731
+    bd = defaultdict(float)
+    cyc = chain_cycles(chain, t, stages * tp, tp, stage_of, bd)
+    chips = stages * tp
+    per_chip = cfg.weight_bytes / chips
+    us = t.cycles_to_us(cyc)
+    return {"model": cfg.name, "tp": tp, "layers_per_stage": layers_per_stage, "chips": chips,
+            "weights_per_chip_MB": per_chip / 1e6, "fits": per_chip <= t.sram_bytes * 0.95,
+            "cycles": cyc, "us_per_token": us, "tok_per_s": 1e6 / us,
+            "breakdown_us": {k: t.cycles_to_us(v) for k, v in bd.items()}}
