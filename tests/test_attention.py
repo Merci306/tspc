@@ -52,3 +52,29 @@ def test_transformer_block():
 
 def test_transformer_block_two_chips():
     check(block_text(1, 640, 10, 5, 64, 960, 40), causal_mask(1, 40), n_chips=2)
+
+
+def test_two_pass_softmax_more_accurate_at_long_context():
+    """两遍 softmax 量化的是 exp(z - m) ∈ (0, 1](最大一项恒为 127),归一化放到 AV 之后;
+    旧的三遍做法先除以 l 再量化成 int8,上下文一长、l 一大,大部分权重被舍成 0 或 1。"""
+    from tspc.numerics import attention, decode, encode
+    rng = np.random.default_rng(0)
+    L, hd = 3000, 64
+    q = encode(rng.normal(0, 60, (1, hd)), "e4m3")
+    k = encode(rng.normal(0, 60, (L, hd)), "e4m3")
+    v = encode(rng.normal(0, 60, (L, hd)), "e4m3")
+    mask = np.ones((1, L + 1), np.int8)
+    sqk, sout = 1 / 28800, 1 / 127                              # 分数标准差约 1:注意力分散在很多位置上
+    vv = decode(v, "e4m3")
+    z = (decode(k, "e4m3") @ decode(q, "e4m3")[0]) * sqk
+    p = np.exp(z - z.max()); p /= p.sum()
+    ref = p @ vv
+    e = np.clip(np.rint(127 * np.exp(z - z.max())), 0, 127)    # 新做法:先量化未归一化的权重,AV 之后再除以 Σe
+    new = e @ vv / e.sum()
+    p3 = np.clip(np.rint(p * 127), 0, 127)                     # 旧做法:先归一化再量化
+    old = p3 @ vv / 127
+    err_new, err_old = np.abs(new - ref).max(), np.abs(old - ref).max()
+    # 芯片的输出就是 new 再按输出格式编码
+    out = attention(q, k[:-1], v[:-1], k[-1:], v[-1:], mask, 1, 1, hd, sqk, sout, "e4m3", "e4m3", "e4m3", "e4m3")
+    assert np.array_equal(out[0], encode(new * 127 * sout, "e4m3"))
+    assert err_new < 0.5 * err_old, (err_new, err_old)

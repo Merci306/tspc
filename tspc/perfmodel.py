@@ -27,13 +27,15 @@ class Layer:
     groups: int = 1              # 块对角:groups 个独立的 (K/groups)×(N/groups) 矩阵(每个 head / 每个专家一块)
 
 
-def attn_cycles(t: Target, NL: int, J: int) -> float:
+def attn_cycles(t: Target, NL: int, J: int, kvd: int = 0) -> float:
     """一颗芯片上注意力核心(tsp.attention 的实现)的周期数,对周期级模拟拟合(误差约 2%):
-    softmax 三遍,每遍 K 的每一行占 1 拍 -> 3·NL;AV 每个 320 位置块装一次 V、过 J 个 query;
-    其余(构造 q 权重、转置、拼回输出、流水延迟)约 450 拍。J = 该芯片上的 query 数 = token 数 × head 数。"""
+    softmax 两遍,每遍 K 的每一行占 1 拍 -> 2·NL;AV 每个 320 位置块装一次 V、过 J 个 query(Σe 在另一个 plane 上同时求);
+    其余(构造 q 权重、转置、拼回输出、流水延迟)约 450 拍。J = 该芯片上的 query 数 = token 数 × head 数。
+    kvd(kv 维)占满 4 个 plane 时,Σe 没有空闲 plane,只能在 AV 之前单独做,多 J·⌈NL/320⌉ 拍。"""
     inst = math.ceil(t.vl / min(t.install_rows_per_cycle, t.streams_per_dir // t.mxm_planes_per_side))
     qtiles = cdiv(J, t.vl)                     # query 超过 320 个时要多块 q 权重,K 要多流几遍
-    return 3 * NL * qtiles + cdiv(NL, t.vl) * max(inst, J) + 450
+    extra = cdiv(NL, t.vl) * J + inst if cdiv(kvd, t.vl) >= t.n_planes else 0
+    return 2 * NL * qtiles + cdiv(NL, t.vl) * max(inst, J) + 450 + extra
 
 
 def chain_cycles(layers: list[Layer], t: Target, n_chips: int = 1, tp: int = 1,
@@ -176,7 +178,7 @@ def decoder_layers(cfg: DecoderConfig, ctx: int, batch: int = 1, t: Target = Tar
     kvd = cfg.kv_heads * cfg.head_dim
     J = batch * max(1, cfg.heads // tp)
     return [Layer(cfg.d, cfg.d + 2 * kvd, batch, "QKV"),
-            Layer(0, cfg.heads * cfg.head_dim, batch, "attn", fixed=attn_cycles(t, ctx + batch, J)),
+            Layer(0, cfg.heads * cfg.head_dim, batch, "attn", fixed=attn_cycles(t, ctx + batch, J, cfg.kv_heads * cfg.head_dim)),
             Layer(cfg.d, cfg.d, batch, "O"),
             Layer(cfg.d, 2 * cfg.ffn, batch, "gate+up"),
             Layer(cfg.ffn, cfg.d, batch, "down")]

@@ -35,8 +35,8 @@ PATCH = {
     "mul": {"mul2": {"scale": "scale"}},
     "lut": {"lut": {"table": "table"}},
     "norm": {"rms": {"scale": "scale_in", "scale_b": "eps"}, "rmsmul": {"scale": "scale_out"}},
-    "attn": {"smax": {"scale": "scale_qk"}, "ssum": {"scale": "scale_qk"}, "sprob": {"scale": "scale_qk"},
-             "requant": {"scale": "scale_out"}},
+    "attn": {"smax": {"scale": "scale_qk"}, "sexp": {"scale": "scale_qk"}, "anorm": {"scale": "scale_out"}},
+    "sattn": {"smax": {"scale": "scale_qk"}, "sexp": {"scale": "scale_qk"}, "anorm": {"scale": "scale_out"}},
     "moe": {"route": {"scale": "scale_gate"}, "requant": {"scale": "scale1"}, "requant_relu": {"scale": "scale1"},
             "gout": {"scale": "scale2"}},
 }

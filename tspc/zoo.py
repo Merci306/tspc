@@ -218,7 +218,7 @@ def layer_chain(m: ModelSpec, t: Target, tp: int, ctx: int, batch: int = 1, expe
         else:
             NL = a.attended(ctx) + batch
             J = batch * max(1, a.q_heads // tp)
-            cyc = attn_cycles(t, NL, J)
+            cyc = attn_cycles(t, NL, J, a.kv_heads * a.head_dim)
             if a.indexer_positions is not None:                 # indexer:每个 token 扫一遍候选位置
                 cyc += a.indexer_positions(ctx) * cdiv(batch * 64, t.vl) + 200
             chain.append(Layer(0, a.q_heads * a.head_dim, batch, "attn", fixed=cyc))

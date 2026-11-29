@@ -283,7 +283,10 @@ def perm_apply(ins, perm) -> np.ndarray:
     return out
 
 
-# ---- 注意力 softmax 的三遍(逐 lane、float32;沿位置 n 顺序累加)----
+# ---- 注意力 softmax(两遍,逐 lane、float32;沿位置 n 顺序处理)----
+#   第 1 遍 smax 求最大值;第 2 遍 sexp 直接产出未归一化的权重 e = rint(127·exp(z - m))(最大的一项恒为 127);
+#   AV 之后再除以 l = Σe(整数,经 MXM 全 1 矩阵求和):输出 = requant(127·Σe·v / Σe, scale_out)。
+#   旧的三遍做法先除以 l 再量化,l 一大绝大多数权重都被舍成 0 或 1;两遍做法量化的是 (0, 1] 里的值,更准
 def score_z(parts, scale: float) -> np.ndarray:
     """parts:各 kv 分块的部分和(实数;都是 2 的负幂次的整数倍,float64 下精确)。"""
     s = np.sum([np.asarray(p, np.float64) for p in parts], axis=0)
@@ -299,6 +302,22 @@ def ssum(l, z, m, mask):
     with np.errstate(invalid="ignore"):
         e = np.where(np.asarray(mask) != 0, np.exp(z - m), np.float32(0)).astype(np.float32)
     return e if l is None else (l + e).astype(np.float32)
+
+
+def sexp(z, m, mask) -> np.ndarray:
+    """第 2 遍:未归一化的权重 e = rint(127·exp(z - m)),int8,被 mask 的位置为 0。"""
+    with np.errstate(invalid="ignore"):
+        e = np.where(np.asarray(mask) != 0, np.exp(z - m), np.float32(0)).astype(np.float32)
+    return np.clip(np.rint(e * np.float32(127)), 0, 127).astype(np.int8)
+
+
+def anorm(o_units, ush: int, l_units, scale_out: float, fo: str = "i8") -> np.ndarray:
+    """AV 之后归一化:y = requant(127 · o / l, scale_out);l = Σe(整数,所有 lane 相同);l = 0(全被 mask)时输出 0。"""
+    o = np.asarray(o_units, np.float64) * 2.0 ** -ush
+    l = np.asarray(l_units, np.float64)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        y = np.where(l > 0, 127.0 * o / np.where(l > 0, l, 1.0), 0.0)
+    return requant(y, scale_out, fo=fo)
 
 
 def sprob(z, m, l, mask) -> np.ndarray:
@@ -326,19 +345,17 @@ def attention(q, kc, vc, kn, vn, mask, H, KVH, hd, scale_qk, scale_out,
             j = b * H + h
             s[:, j] = (K[:, g * hd:(g + 1) * hd] @ qu[b, h * hd:(h + 1) * hd]).astype(np.float64) * sh_qk
             msk[:, j] = mask[b, :L]
-    m = l = None
+    m = None
     zs = [score_z([s[n]], scale_qk) for n in range(L)]
     for n in range(L):
         m = smax(m, zs[n], msk[n])
-    for n in range(L):
-        l = ssum(l, zs[n], m, msk[n])
-    P = np.stack([sprob(zs[n], m, l, msk[n]) for n in range(L)])      # [L, J]
+    E = np.stack([sexp(zs[n], m, msk[n]) for n in range(L)]).astype(np.int64)      # [L, J]
     out = np.zeros((B, H * hd), np.int8)
     for b in range(B):
         for h in range(H):
             g, j = h // grp, b * H + h
-            o = (P[:, j].astype(np.int64) @ Vv[:, g * hd:(g + 1) * hd]).astype(np.float64) * sh_v
-            out[b, h * hd:(h + 1) * hd] = requant(o, scale_out, fo=fo)
+            o = E[:, j] @ Vv[:, g * hd:(g + 1) * hd]
+            out[b, h * hd:(h + 1) * hd] = anorm(o, UNIT_SHIFT[fv], E[:, j].sum(), scale_out, fo)
     return out
 
 

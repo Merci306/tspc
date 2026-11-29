@@ -190,39 +190,60 @@ def lower_attention(L, n):
             emit(InstallOp(col.res, kt, r, chip=c, fmt=fq))
         emit(ActivateOp(kt, chip=c))
 
-    # ---------- B. softmax 三遍 ----------
+    # ---------- B. softmax 两遍:smax 求最大值;sexp 产出未归一化的权重 e = rint(127·exp(z - m)) ----------
     slot = L.vslot
     L.vslot += 1
     pt_loc = {}
     blocs = {p: distinct([krow[(p, kt)] for kt in range(KT)] + [mask_loc[p]],
                          [side(kt) for kt in range(KT)] + ["W"]) for p in range(NL)}
-    for fn in ("smax", "ssum", "sprob"):
+    for fn in ("smax", "sexp"):
         for p in range(NL):
             locs = blocs[p]
             parts = [emit(MatvecOutOp(read(locs[kt]), kt, 0, True, V, chip=c, fmt=fk)).res for kt in range(KT)]
             ins = parts + [read(locs[-1])]
             kw = dict(scale=sqk, slot=slot, nparts=KT, masked=True, ush=ush_qk or None)
-            if fn == "sprob":
-                v = L.vxm(ins, "sprob", c, **kw)
+            if fn == "sexp":
+                v = L.vxm(ins, "sexp", c, **kw)
                 pt_loc[p] = alloc.alloc(c, "W")
                 emit(WriteOp(v, *pt_loc[p], chip=c))
             else:
                 L.vxm(ins, fn, c, result=False, first=(p == 0), **kw)
 
-    # ---------- C. 转置概率 + AV ----------
+    # ---------- C. 转置权重 + AV;l = Σe 由全 1 矩阵求和,AV 之后归一化 ----------
     def chunks_of(j):
         g = (j % H) // grp
         return [vt for vt in range(KT) if g * hd < (vt + 1) * V and (g + 1) * hd > vt * V]
 
+    P1 = KT if KT < t.n_planes else 0           # 全 1 矩阵用空闲的 plane;kv 占满 4 个 plane 时先借用 plane 0
     pj_loc = {}
     for nb in range(NB):
         for p in range(nb * V, min(NL, (nb + 1) * V)):
             emit(TLoadOp([read(pt_loc[p])], "SXM_W", p - nb * V, None, p == nb * V, chip=c))
         for j in range(J):
             col = emit(TEmitOp("SXM_W", j, V, chip=c))
-            for sd in sorted({side(vt) for vt in chunks_of(j)}):
+            for sd in sorted({side(vt) for vt in chunks_of(j)} | {side(P1)}):
                 pj_loc[(j, nb, sd)] = alloc.alloc(c, sd)
                 emit(WriteOp(col.res, *pj_loc[(j, nb, sd)], chip=c))
+    # l_j = Σ_p e_j[p]:每个 query 的权重向量乘全 1 矩阵,每个 lane 都得到这个和(精确整数),存进 VXM slot
+    ones, used1 = [], set()
+    for _ in range(min(8, t.install_rows_per_cycle)):
+        s1, a1 = alloc.alloc(c, side(P1), avoid=used1)
+        used1.add(s1)
+        ones.append((s1, a1))
+        L.preload(c, s1, a1, "__ones__", (0, 0), xform="ones")
+    for r in range(V):
+        emit(InstallOp(read(ones[r % len(ones)]), P1, r, chip=c))
+    emit(ActivateOp(P1, chip=c))
+    lbase = L.vslot
+    L.vslot += J
+    for j in range(J):
+        for nb in range(NB):
+            x = read(pj_loc[(j, nb, side(P1))])
+            if nb < NB - 1:
+                emit(MatvecOp(x, P1, j, nb == 0, chip=c))
+                continue
+            ls = emit(MatvecOutOp(x, P1, j, nb == 0, V, chip=c)).res
+            L.vxm([ls], "lsum", c, result=False, slot=lbase + j)
     oj_loc = {}
     for vt in range(KT):
         js = [j for j in range(J) if vt in chunks_of(j)]
@@ -239,7 +260,7 @@ def lower_attention(L, n):
                     continue
                 mv = emit(MatvecOutOp(x, vt, j, nb == 0, V, chip=c))
                 oj_loc[(j, vt)] = alloc.alloc(c, "W")
-                emit(WriteOp(L.vxm([mv.res], "requant", c, scale=sout, fo=_f(fo), ush=ush_v or None),
+                emit(WriteOp(L.vxm([mv.res], "anorm", c, slot=lbase + j, scale=sout, fo=_f(fo), ush=ush_v or None),
                              *oj_loc[(j, vt)], chip=c))
 
     # ---------- D. 拼回自然布局 [B, H·hd] ----------

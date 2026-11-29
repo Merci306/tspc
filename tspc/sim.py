@@ -331,7 +331,15 @@ class Simulator:
             return nm.index_key(self.vacc[(ch, a["slot"])], opnd[0])
         if fn == "sum":
             return np.clip(np.sum([np.asarray(v, np.int16) for v in opnd], axis=0), -128, 127).astype(np.int8)
-        if fn in ("smax", "ssum", "sprob"):
+        if fn == "lsum":                             # l = Σe(全 1 矩阵求和后每个 lane 相同)
+            self.attn[(ch, a["slot"])] = {"l": np.asarray(opnd[0], np.int64)}
+            return None
+        if fn == "anorm":                            # AV 之后归一化
+            st = self.attn.get((ch, a["slot"]))
+            if st is None or "l" not in st:
+                raise Hazard(f"{who} @ 第 {cycle} 拍: 注意力归一化因子 slot {a['slot']} 未初始化")
+            return nm.anorm(opnd[0], a.get("ush", 0), st["l"], a["scale"], fo)
+        if fn in ("smax", "ssum", "sprob", "sexp"):
             k = a["nparts"]
             z = nm.score_z([p.astype(np.float64) * sh for p in opnd[:k]], a["scale"])
             mask = opnd[k] if "masked" in a else np.ones_like(z, np.int8)
@@ -342,6 +350,8 @@ class Simulator:
             if fn == "smax":
                 st["m"] = nm.smax(None if "first" in a else st["m"], z, mask)
                 return None
+            if fn == "sexp":
+                return nm.sexp(z, st["m"], mask)
             if fn == "ssum":
                 st["l"] = nm.ssum(None if "first" in a else st["l"], z, st["m"], mask)
                 return None

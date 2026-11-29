@@ -15,13 +15,13 @@ def test_attention_formula_tracks_cycle_sim():
     from tspc import compile_mlir, random_inputs, run
     from tspc.models import attn_text, causal_mask
     from tspc.perfmodel import attn_cycles
-    for B, H, KVH, hd, Lc in [(1, 8, 8, 40, 300), (1, 8, 2, 128, 700), (16, 8, 8, 40, 300)]:
+    for B, H, KVH, hd, Lc in [(1, 8, 8, 40, 300), (1, 8, 2, 128, 700), (16, 8, 8, 40, 300), (1, 32, 8, 128, 2000)]:
         text = attn_text(B, H, KVH, hd, Lc)
         c = compile_mlir(text)
         x = random_inputs(text)
         x["mask"] = causal_mask(B, Lc)
         _, st = run(c, x)
-        model = attn_cycles(Target(), Lc + B, B * H)
+        model = attn_cycles(Target(), Lc + B, B * H, KVH * hd)
         assert abs(model - st.cycles) / st.cycles < 0.05, (B, H, Lc, model, st.cycles)
 
 
