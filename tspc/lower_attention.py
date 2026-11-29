@@ -76,6 +76,10 @@ def lower_attention(L, n):
         raise AttentionLoweringError(f"kv 维度 {kvd} 超过 {t.n_planes}×{V}")
     kc_name, vc_name, mask_name = (L.names[v] for v in (op.k_cache, op.v_cache, op.mask))
     sqk, sout = op.scale_qk.value.data, op.scale_out.value.data
+    from .lowering import fmt_of, _f
+    from .numerics import UNIT_SHIFT
+    fq, fk, fv, fo = fmt_of(op.q), fmt_of(op.k_cache), fmt_of(op.v_cache), fmt_of(n.res)
+    ush_qk, ush_v = UNIT_SHIFT[fq] + UNIT_SHIFT[fk], UNIT_SHIFT[fv]
     side = t.plane_side
     sxm = lambda p: "SXM_W" if side(p) == "W" else "SXM_E"        # noqa: E731
     emit, alloc = L.emit, L.alloc
@@ -138,7 +142,7 @@ def lower_attention(L, n):
             first = False
         for r in range(V):                               # 转置器的第 r 列 = 权重第 r 行
             col = emit(TEmitOp(u, r, V, chip=c))
-            emit(InstallOp(col.res, kt, r, chip=c))
+            emit(InstallOp(col.res, kt, r, chip=c, fmt=fq))
         emit(ActivateOp(kt, chip=c))
 
     # ---------- B. softmax 三遍 ----------
@@ -150,9 +154,9 @@ def lower_attention(L, n):
     for fn in ("smax", "ssum", "sprob"):
         for p in range(NL):
             locs = blocs[p]
-            parts = [emit(MatvecOutOp(read(locs[kt]), kt, 0, True, V, chip=c)).res for kt in range(KT)]
+            parts = [emit(MatvecOutOp(read(locs[kt]), kt, 0, True, V, chip=c, fmt=fk)).res for kt in range(KT)]
             ins = parts + [read(locs[-1])]
-            kw = dict(scale=sqk, slot=slot, nparts=KT, masked=True)
+            kw = dict(scale=sqk, slot=slot, nparts=KT, masked=True, ush=ush_qk or None)
             if fn == "sprob":
                 v = L.vxm(ins, "sprob", c, **kw)
                 pt_loc[p] = alloc.alloc(c, "W")
@@ -181,7 +185,7 @@ def lower_attention(L, n):
             for r in range(V):
                 p = nb * V + r
                 rd = read(vrow[(p, vt)] if p < NL else zero[side(vt)])
-                emit(InstallOp(rd, vt, r, chip=c))
+                emit(InstallOp(rd, vt, r, chip=c, fmt=fv))
             emit(ActivateOp(vt, chip=c))
             for j in js:
                 x = read(pj_loc[(j, nb, side(vt))])
@@ -190,7 +194,8 @@ def lower_attention(L, n):
                     continue
                 mv = emit(MatvecOutOp(x, vt, j, nb == 0, V, chip=c))
                 oj_loc[(j, vt)] = alloc.alloc(c, "W")
-                emit(WriteOp(L.vxm([mv.res], "requant", c, scale=sout), *oj_loc[(j, vt)], chip=c))
+                emit(WriteOp(L.vxm([mv.res], "requant", c, scale=sout, fo=_f(fo), ush=ush_v or None),
+                             *oj_loc[(j, vt)], chip=c))
 
     # ---------- D. 拼回自然布局 [B, H·hd] ----------
     for b in range(B):

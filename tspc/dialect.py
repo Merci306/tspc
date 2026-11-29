@@ -275,9 +275,11 @@ class InstallOp(_Isa):
     val = operand_def(VectorType)
     plane = prop_def(IntegerAttr)
     row = prop_def(IntegerAttr)
+    fmt = opt_prop_def(StringAttr)       # 权重码字的格式(省略 = i8)
 
-    def __init__(self, val, plane, row, chip=0):
-        super().__init__(operands=[val], properties=_props(chip, plane=plane, row=row))
+    def __init__(self, val, plane, row, chip=0, fmt=None):
+        super().__init__(operands=[val], properties=_props(chip, plane=plane, row=row,
+                                                           fmt=None if fmt in (None, "i8") else fmt))
 
 
 @irdl_op_definition
@@ -298,9 +300,11 @@ class MatvecOp(_Isa):
     plane = prop_def(IntegerAttr)
     slot = prop_def(IntegerAttr)
     first = opt_prop_def(UnitAttr)
+    fmt = opt_prop_def(StringAttr)       # 输入向量码字的格式(省略 = i8)
 
-    def __init__(self, x, plane, slot, first, chip=0):
-        super().__init__(operands=[x], properties=_props(chip, plane=plane, slot=slot, first=first))
+    def __init__(self, x, plane, slot, first, chip=0, fmt=None):
+        super().__init__(operands=[x], properties=_props(chip, plane=plane, slot=slot, first=first,
+                                                         fmt=None if fmt in (None, "i8") else fmt))
 
 
 @irdl_op_definition
@@ -311,10 +315,12 @@ class MatvecOutOp(_Isa):
     plane = prop_def(IntegerAttr)
     slot = prop_def(IntegerAttr)
     first = opt_prop_def(UnitAttr)
+    fmt = opt_prop_def(StringAttr)
     res = result_def(VectorType)
 
-    def __init__(self, x, plane, slot, first, vl=320, chip=0):
-        super().__init__(operands=[x], properties=_props(chip, plane=plane, slot=slot, first=first),
+    def __init__(self, x, plane, slot, first, vl=320, chip=0, fmt=None):
+        super().__init__(operands=[x], properties=_props(chip, plane=plane, slot=slot, first=first,
+                                                         fmt=None if fmt in (None, "i8") else fmt),
                          result_types=[vec(i32, vl)])
 
 
@@ -352,6 +358,10 @@ class VxmOp(_Isa):
     dim = opt_prop_def(IntegerAttr)
     lanes = opt_prop_def(IntegerAttr)
     pc = opt_prop_def(UnitAttr)
+    fa = opt_prop_def(StringAttr)        # 第一个码字类操作数的格式(省略 = i8)
+    fb = opt_prop_def(StringAttr)        # 第二个码字类操作数的格式
+    fo = opt_prop_def(StringAttr)        # 输出格式
+    ush = opt_prop_def(IntegerAttr)      # 来自 MXM 的整数单位累加值:实数 = 整数 × 2^-ush
     res = opt_result_def(VectorType)
 
     def __init__(self, ins, fn, result_type=None, chip=0, **kw):

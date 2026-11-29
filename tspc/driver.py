@@ -17,7 +17,9 @@ from xdsl.parser import Parser
 from . import numerics as nm
 from .dialect import (TSP, AddOp, AttentionOp, LutOp, MoeFfnOp, MulOp, ProgramOp, RequantOp, RequantPcOp,
                       RmsNormOp, RopeOp)
-from .lowering import LowerToISA
+from xdsl.dialects.builtin import Float32Type
+
+from .lowering import LowerToISA, fmt_of
 from .scheduler import ScheduleStats, schedule_program
 from .sim import Binary, Simulator, SimStats, emit
 from .target import Target
@@ -122,32 +124,35 @@ def reference_all(text: str, inputs: dict) -> dict:
     m = parse(text)
     f = next(o for o in m.ops if isinstance(o, func.FuncOp))
     env = {a: np.asarray(inputs[a.name_hint]) for a in f.body.block.args}
+    F = fmt_of
     for o in f.body.block.ops:
         if isinstance(o, MatmulOp):
-            x, w = (env[v].astype(np.int64) for v in o.inputs)
-            env[o.results[0]] = x @ w
+            x, w = o.inputs
+            env[o.results[0]] = nm.matmul_real(env[x], F(x), env[w], F(w))      # 实数累加值(精确)
         elif isinstance(o, RequantOp):
-            acc = env[o.inp].astype(np.int64)
+            acc = env[o.inp]
             if o.bias is not None:
                 acc = acc + env[o.bias].astype(np.int64)
-            env[o.res] = nm.requant(acc, o.scale.value.data, o.relu is not None)
+            env[o.res] = nm.requant(acc, o.scale.value.data, o.relu is not None, F(o.res))
         elif isinstance(o, AddOp):
-            env[o.res] = nm.add2(env[o.a], env[o.b], o.scale_a.value.data, o.scale_b.value.data)
+            env[o.res] = nm.add2(env[o.a], env[o.b], o.scale_a.value.data, o.scale_b.value.data,
+                                 F(o.a), F(o.b), F(o.res))
         elif isinstance(o, LutOp):
             env[o.res] = nm.lut(env[o.inp], list(o.table.get_values()))
         elif isinstance(o, MulOp):
-            env[o.res] = nm.mul2(env[o.a], env[o.b], o.scale.value.data)
+            env[o.res] = nm.mul2(env[o.a], env[o.b], o.scale.value.data, F(o.a), F(o.b), F(o.res))
         elif isinstance(o, RequantPcOp):
-            env[o.res] = nm.requant_pc(env[o.inp], env[o.scales], o.relu is not None)
+            env[o.res] = nm.requant_pc(env[o.inp], env[o.scales], o.relu is not None, F(o.res))
         elif isinstance(o, RopeOp):
-            env[o.res] = nm.rope(env[o.x], env[o.cos], env[o.sin], o.head_dim.value.data)
+            env[o.res] = nm.rope(env[o.x], env[o.cos], env[o.sin], o.head_dim.value.data, F(o.x), F(o.res))
         elif isinstance(o, RmsNormOp):
             env[o.res] = nm.rmsnorm(env[o.x], env[o.w], o.scale_in.value.data, o.scale_out.value.data,
-                                    o.eps.value.data)
+                                    o.eps.value.data, F(o.x), F(o.res))
         elif isinstance(o, AttentionOp):
             env[o.res] = nm.attention(env[o.q], env[o.k_cache], env[o.v_cache], env[o.k_new], env[o.v_new],
                                       env[o.mask], o.heads.value.data, o.kv_heads.value.data,
-                                      o.head_dim.value.data, o.scale_qk.value.data, o.scale_out.value.data)
+                                      o.head_dim.value.data, o.scale_qk.value.data, o.scale_out.value.data,
+                                      F(o.q), F(o.k_cache), F(o.v_cache), F(o.res))
         elif isinstance(o, MoeFfnOp):
             env[o.res] = nm.moe_ffn(env[o.x], env[o.wg], env[o.w1], env[o.w2], o.k.value.data,
                                     o.scale_gate.value.data, o.scale1.value.data, o.scale2.value.data,
@@ -172,8 +177,10 @@ def random_inputs(text: str, seed: int = 0) -> dict:
     for a in f.body.block.args:
         shape = list(a.type.get_shape())
         el = a.type.element_type
-        if not hasattr(el, "signedness"):                 # float32:逐通道 scale
+        if isinstance(el, Float32Type):                   # float32:逐通道 scale
             out[a.name_hint] = rng.uniform(2e-4, 1e-3, size=shape).astype(np.float32)
+        elif fmt_of(a) != "i8":                           # FP8:随机实数编码成码字
+            out[a.name_hint] = nm.encode(rng.normal(0, 40, size=shape), fmt_of(a))
         elif el.width.data == 32:                         # bias
             out[a.name_hint] = rng.integers(-2 ** 18, 2 ** 18, size=shape, dtype=np.int32)
         else:

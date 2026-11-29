@@ -198,13 +198,13 @@ class Simulator:
             elif op == "tsp.write":
                 self.sram[(ch, a["slice"], a["addr"])] = np.asarray(opnd[0], np.int8)
             elif op == "tsp.install":
-                self.planes[(ch, a["plane"])]["shadow"][a["row"]] = opnd[0]
+                self.planes[(ch, a["plane"])]["shadow"][a["row"]] = nm.units(opnd[0], a.get("fmt", "i8"))
             elif op == "tsp.activate":
                 pl = self.planes[(ch, a["plane"])]
                 pl["active"], pl["shadow"] = pl["shadow"], pl["active"].copy()
             elif op in ("tsp.matvec", "tsp.matvec_out"):
                 pl = self.planes[(ch, a["plane"])]
-                y = opnd[0].astype(np.int64) @ pl["active"]
+                y = nm.units(opnd[0], a.get("fmt", "i8")) @ pl["active"]       # 整数单位精确累加
                 if "first" in a:
                     pl["acc"][a["slot"]] = y
                 elif a["slot"] not in pl["acc"]:
@@ -212,7 +212,7 @@ class Simulator:
                 else:
                     pl["acc"][a["slot"]] = pl["acc"][a["slot"]] + y
                 if op == "tsp.matvec_out":
-                    result = pl["acc"][a["slot"]].astype(np.int32)
+                    result = pl["acc"][a["slot"]].copy()     # 精确的整数单位累加值(FP8 时可超过 32 位)
             elif op == "tsp.vxm":
                 result = self._vxm(ch, a, opnd, who, ins.cycle)
             elif op == "tsp.route":
@@ -254,6 +254,8 @@ class Simulator:
 
     def _vxm(self, ch, a, opnd, who, cycle):
         fn = a["fn"]
+        fa, fb, fo = a.get("fa", "i8"), a.get("fb", "i8"), a.get("fo", "i8")
+        sh = 2.0 ** -a.get("ush", 0)                 # MXM 整数单位 -> 实数
         if fn in ("requant", "requant_relu"):
             acc, rest = opnd[0].astype(np.int64), list(opnd[1:])
             scales = None
@@ -261,13 +263,16 @@ class Simulator:
                 scales, rest = nm.float32_from_planes(rest[-4:]), rest[:-4]
             if len(rest) == 4:                       # 带 bias:4 个字节平面拼回 int32
                 acc = acc + nm.int32_from_planes(rest)
+            acc = acc.astype(np.float64) * sh
             if scales is not None:
-                return nm.requant_pc(acc, scales, fn == "requant_relu")
-            return nm.requant(acc, a["scale"], fn == "requant_relu")
+                return nm.requant_pc(acc, scales, fn == "requant_relu", fo)
+            return nm.requant(acc, a["scale"], fn == "requant_relu", fo)
         if fn == "rope":
-            return nm.rope_apply(*opnd)
+            return nm.rope_apply(*opnd, fa=fa, fo=fo)
+        if fn == "sqf":
+            return nm.sq_fp(opnd[0], fa)
         if fn == "add2":
-            return nm.add2(opnd[0], opnd[1], a["scale"], a["scale_b"])
+            return nm.add2(opnd[0], opnd[1], a["scale"], a["scale_b"], fa, fb, fo)
         if fn == "lut":
             return nm.lut(opnd[0], a["table"])
         if fn == "copy":
@@ -281,23 +286,26 @@ class Simulator:
         if fn == "gout":
             return nm.requant(self.vacc[(ch, a["slot"])], a["scale"])
         if fn == "mul2":
-            return nm.mul2(opnd[0], opnd[1], a["scale"])
+            return nm.mul2(opnd[0], opnd[1], a["scale"], fa, fb, fo)
         if fn in ("sqhi", "sqlo"):
             return nm.sq_split(opnd[0])[0 if fn == "sqhi" else 1]
         if fn == "rms":
-            ms = nm.ms_from_parts(opnd[0], opnd[1], a["lanes"])
+            if "fa" in a:                            # FP8 输入:Σ(x²/SQ_SCALE 的 E4M3 码字)× SQ_SCALE
+                ms = opnd[0].astype(np.float64) * sh * nm.SQ_SCALE
+            else:
+                ms = nm.ms_from_parts(opnd[0], opnd[1], a["lanes"])
             self.attn[(ch, a["slot"])] = {"r": nm.rms_r(ms, a["dim"], a["scale"], a["scale_b"])}
             return None
         if fn == "rmsmul":
             st = self.attn.get((ch, a["slot"]))
             if st is None or "r" not in st:
                 raise Hazard(f"{who} @ 第 {cycle} 拍: RMSNorm 状态 {a['slot']} 未初始化")
-            return nm.rms_apply(opnd[0], opnd[1], st["r"], a["scale"])
+            return nm.rms_apply(opnd[0], opnd[1], st["r"], a["scale"], fa, fo)
         if fn == "sum":
             return np.clip(np.sum([np.asarray(v, np.int16) for v in opnd], axis=0), -128, 127).astype(np.int8)
         if fn in ("smax", "ssum", "sprob"):
             k = a["nparts"]
-            z = nm.score_z(opnd[:k], a["scale"])
+            z = nm.score_z([p.astype(np.float64) * sh for p in opnd[:k]], a["scale"])
             mask = opnd[k] if "masked" in a else np.ones_like(z, np.int8)
             key = (ch, a["slot"])
             st = self.attn.setdefault(key, {})

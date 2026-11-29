@@ -27,7 +27,23 @@ from .dialect import (
     PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RequantPcOp, RmsNormOp, RopeOp, RouteOp, SendOp,
     VxmOp, WriteOp, vec,
 )
-from .numerics import rope_partner
+from xdsl.dialects.builtin import Float8E4M3FNType, Float8E5M2Type
+
+from .numerics import SQ_FMT, UNIT_SHIFT, rope_partner
+
+
+def fmt_of(v) -> str:
+    """张量的元素类型决定码字格式。"""
+    el = v.type.element_type
+    if isinstance(el, Float8E4M3FNType):
+        return "e4m3"
+    if isinstance(el, Float8E5M2Type):
+        return "e5m2"
+    return "i8"
+
+
+def _f(fmt):
+    return None if fmt == "i8" else fmt
 from .lower_attention import attn_needs, lower_attention
 from .target import Target
 
@@ -165,7 +181,7 @@ class _Lowerer:
         # 激活张量
         self.acts = {}
         for a in f.body.block.args:
-            if a not in weights:
+            if a not in weights and any(True for _ in a.uses):     # 没被用到的参数直接忽略
                 B, N = _shape(a)
                 self.acts[a] = Act(self.names[a], B, N)
         for n in nodes:
@@ -352,12 +368,12 @@ class _Lowerer:
         return op.res if result else None
 
     # ---------------- 各类节点 ----------------
-    def install_tile(self, chip, plane, rows_loc, reg=None):
+    def install_tile(self, chip, plane, rows_loc, reg=None, fmt=None):
         V = self.V
         for r in range(V):
             s, a = rows_loc(r)
             rd = self.emit(ReadOp(s, a, V, chip=chip) if reg is None else ReadIndOp(s, a, 1, reg, V, chip=chip))
-            self.emit(InstallOp(rd.res, plane, r, chip=chip))
+            self.emit(InstallOp(rd.res, plane, r, chip=chip, fmt=fmt))
         self.emit(ActivateOp(plane, chip=chip))
 
     def lower_matmul(self, n):
@@ -396,18 +412,20 @@ class _Lowerer:
                     self.preload(c, s, a, self.names[v], (nt,), byte=byte)
                 planes[(nt, key)] = locs
         pc = getattr(n, "scales", None) is not None
+        xf, wf, fo = fmt_of(n.mm.inputs[0]), fmt_of(n.mm.inputs[1]), fmt_of(n.res)
+        ush = UNIT_SHIFT[xf] + UNIT_SHIFT[wf]
         for (c, p), (nt, kt) in self.interleave(work):
             side = t.plane_side(p)
-            self.install_tile(c, p, lambda r: wloc[(kt, r, nt)])
+            self.install_tile(c, p, lambda r: wloc[(kt, r, nt)], fmt=wf)
             for b in range(x.B):
                 xr = self.emit(ReadOp(*x.loc[(c, side, b, kt)], V, chip=c))
                 if kt < KT - 1:
-                    self.emit(MatvecOp(xr.res, p, b, kt == 0, chip=c))
+                    self.emit(MatvecOp(xr.res, p, b, kt == 0, chip=c, fmt=xf))
                     continue
-                mv = self.emit(MatvecOutOp(xr.res, p, b, kt == 0, V, chip=c))
+                mv = self.emit(MatvecOutOp(xr.res, p, b, kt == 0, V, chip=c, fmt=xf))
                 extra = [self.emit(ReadOp(*loc, V, chip=c)).res for key, _ in extras for loc in planes[(nt, key)]]
-                self.deliver(lambda mv=mv, c=c, extra=extra: self.vxm([mv.res, *extra], fn, c, scale=scale, pc=pc),
-                             out, b, nt, c)
+                self.deliver(lambda mv=mv, c=c, extra=extra: self.vxm(
+                    [mv.res, *extra], fn, c, scale=scale, pc=pc, fo=_f(fo), ush=ush or None), out, b, nt, c)
 
     def read_operands(self, c, b, tt, acts):
         """读逐元素算子的多个操作数;若两个操作数恰好在同一个 slice(读口冲突且必须同拍到达),
@@ -426,21 +444,23 @@ class _Lowerer:
     def lower_add(self, n):
         a, b_, out = self.acts[n.op.a], self.acts[n.op.b], self.acts[n.res]
         sa, sb = n.op.scale_a.value.data, n.op.scale_b.value.data
+        fk = dict(fa=_f(fmt_of(n.op.a)), fb=_f(fmt_of(n.op.b)), fo=_f(fmt_of(n.res)))
         for b in range(out.B):
             for tt in range(out.T):
                 c = out.prod(tt)
                 ra, rb = self.read_operands(c, b, tt, [a, b_])
-                self.deliver(lambda ra=ra, rb=rb, c=c: self.vxm([ra, rb], "add2", c, scale=sa, scale_b=sb),
+                self.deliver(lambda ra=ra, rb=rb, c=c: self.vxm([ra, rb], "add2", c, scale=sa, scale_b=sb, **fk),
                              out, b, tt, c)
 
     def lower_mul(self, n):
         a, b_, out = self.acts[n.op.a], self.acts[n.op.b], self.acts[n.res]
         sc = n.op.scale.value.data
+        fk = dict(fa=_f(fmt_of(n.op.a)), fb=_f(fmt_of(n.op.b)), fo=_f(fmt_of(n.res)))
         for b in range(out.B):
             for tt in range(out.T):
                 c = out.prod(tt)
                 ra, rb = self.read_operands(c, b, tt, [a, b_])
-                self.deliver(lambda ra=ra, rb=rb, c=c: self.vxm([ra, rb], "mul2", c, scale=sc), out, b, tt, c)
+                self.deliver(lambda ra=ra, rb=rb, c=c: self.vxm([ra, rb], "mul2", c, scale=sc, **fk), out, b, tt, c)
 
     def lower_attn(self, n):
         lower_attention(self, n)
@@ -478,7 +498,8 @@ class _Lowerer:
                 lc, ls = self.distinct(c, [cs.loc[(c, "E", b, tt)], sn.loc[(c, "E", b, tt)]], ["E", "E"])
                 rc = self.emit(ReadOp(*lc, V, chip=c)).res
                 rs = self.emit(ReadOp(*ls, V, chip=c)).res
-                self.deliver(lambda rx=rx, xs=xs, rc=rc, rs=rs: self.vxm([rx, xs, rc, rs], "rope", c), out, b, tt, c)
+                self.deliver(lambda rx=rx, xs=xs, rc=rc, rs=rs: self.vxm(
+                    [rx, xs, rc, rs], "rope", c, fa=_f(fmt_of(n.op.x)), fo=_f(fmt_of(n.res))), out, b, tt, c)
 
     def lower_norm(self, n):
         """RMSNorm:Σx² 用 MXM 的全 1 矩阵求和(结果自动广播到所有 lane)。x² 超出 int8,拆成高低两个字节,
@@ -506,9 +527,20 @@ class _Lowerer:
             self.preload(c, *wloc[tt], wname, (tt,))
         vs = self.vslot
         self.vslot += x.B
+        fa, fo = fmt_of(n.op.x), fmt_of(n.res)
         for b in range(x.B):
             for tt in range(T):
                 rx = self.emit(ReadOp(*x.loc[(c, "W", b, tt)], V, chip=c)).res
+                if fa != "i8":
+                    # FP8:x² / SQ_SCALE 编码成 E4M3,经全 1 矩阵(plane 0)求和
+                    sq = self.vxm([rx], "sqf", c, fa=fa)
+                    if tt < T - 1:
+                        self.emit(MatvecOp(sq, 0, b, tt == 0, chip=c, fmt=SQ_FMT))
+                        continue
+                    ms = self.emit(MatvecOutOp(sq, 0, b, tt == 0, V, chip=c, fmt=SQ_FMT)).res
+                    self.vxm([ms], "rms", c, result=False, slot=vs + b, scale=s_in, scale_b=eps, dim=D,
+                             lanes=T * V, fa=fa, ush=UNIT_SHIFT[SQ_FMT])
+                    continue
                 hi, lo = self.vxm([rx], "sqhi", c), self.vxm([rx], "sqlo", c)
                 if tt < T - 1:
                     self.emit(MatvecOp(hi, 0, b, tt == 0, chip=c))
@@ -520,8 +552,8 @@ class _Lowerer:
             for tt in range(T):
                 rx = self.emit(ReadOp(*x.loc[(c, "W", b, tt)], V, chip=c)).res
                 rw = self.emit(ReadOp(*wloc[tt], V, chip=c)).res
-                self.deliver(lambda rx=rx, rw=rw: self.vxm([rx, rw], "rmsmul", c, slot=vs + b, scale=s_out),
-                             out, b, tt, c)
+                self.deliver(lambda rx=rx, rw=rw: self.vxm([rx, rw], "rmsmul", c, slot=vs + b, scale=s_out,
+                                                            fa=_f(fa), fo=_f(fo)), out, b, tt, c)
 
     def lower_lut(self, n):
         x, out = self.acts[n.op.inp], self.acts[n.res]

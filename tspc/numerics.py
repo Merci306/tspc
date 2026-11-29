@@ -8,11 +8,14 @@
 import numpy as np
 
 
-def requant(x, scale: float, relu: bool = False) -> np.ndarray:
-    y = np.rint(np.asarray(x, dtype=np.float64) * scale)
+def requant(x, scale: float, relu: bool = False, fo: str = "i8") -> np.ndarray:
+    """y = encode(x · scale);x 为实数累加值(整数格式时就是整数)。"""
+    y = np.asarray(x, dtype=np.float64) * scale
+    if fo == "i8":
+        y = np.rint(y)
     if relu:
         y = np.maximum(y, 0)
-    return np.clip(y, -128, 127).astype(np.int8)
+    return encode(y, fo)
 
 
 def int32_byte_plane(x, byte: int) -> np.ndarray:
@@ -46,6 +49,65 @@ def fp_round(x, fmt: str) -> np.ndarray:
     return np.sign(x) * r
 
 
+# ---- 8 位编码:张量在 stream / SRAM 上一律是 8 位码字(以 int8 存放),格式决定码字的含义 ----
+#   "i8"   码字就是有符号整数
+#   "e4m3" / "e5m2"  码字是 FP8 的位模式
+# 矩阵单元把码字换成“整数单位”精确累加:e4m3 的值都是 2^-9 的整数倍,e5m2 都是 2^-16 的整数倍
+UNIT_SHIFT = {"i8": 0, "e4m3": 9, "e5m2": 16}
+
+
+def _fp8_table(fmt):
+    mbits = FORMATS[fmt][0]
+    ebits = 7 - mbits
+    bias = 2 ** (ebits - 1) - 1
+    vals = np.zeros(256)
+    for code in range(256):
+        s, e, m = code >> 7, (code >> mbits) & (2 ** ebits - 1), code & (2 ** mbits - 1)
+        v = (m / 2 ** mbits) * 2.0 ** (1 - bias) if e == 0 else (1 + m / 2 ** mbits) * 2.0 ** (e - bias)
+        if v > FORMATS[fmt][2]:                       # NaN / inf 码字:不会被编码器产生,按 0 处理
+            v = 0.0
+        vals[code] = -v if s else v
+    return vals
+
+
+_DEC = {f: _fp8_table(f) for f in ("e4m3", "e5m2")}
+_POS = {f: (np.unique(_DEC[f][:128]), None) for f in _DEC}
+_POS = {f: (v, np.array([int(np.where(_DEC[f][:128] == x)[0][0]) for x in v])) for f, (v, _) in _POS.items()}
+
+
+def decode(codes, fmt: str) -> np.ndarray:
+    """码字 -> 实数(float64)。"""
+    c = np.asarray(codes)
+    if fmt == "i8":
+        return c.astype(np.float64)
+    return _DEC[fmt][c.astype(np.int8).view(np.uint8)]
+
+
+def units(codes, fmt: str) -> np.ndarray:
+    """码字 -> 整数单位(int64):值 × 2^UNIT_SHIFT[fmt],对 FP8 也是精确整数。"""
+    if fmt == "i8":
+        return np.asarray(codes).astype(np.int64)
+    return np.rint(decode(codes, fmt) * 2.0 ** UNIT_SHIFT[fmt]).astype(np.int64)
+
+
+def encode(x, fmt: str) -> np.ndarray:
+    """实数 -> 码字(int8 存放):i8 就近取偶并饱和;FP8 就近取偶、带次正规数、饱和。"""
+    x = np.asarray(x, np.float64)
+    if fmt == "i8":
+        return np.clip(np.rint(x), -128, 127).astype(np.int8)
+    r = fp_round(x, fmt)
+    vals, codes = _POS[fmt]
+    c = codes[np.searchsorted(vals, np.abs(r))]
+    c = np.where((r < 0) & (c != 0), c | 0x80, c)
+    return c.astype(np.uint8).view(np.int8)
+
+
+def matmul_real(x, fx: str, w, fw: str) -> np.ndarray:
+    """x·w 的精确实数结果(按整数单位相乘累加,再乘回 2 的幂;用于参考实现)。"""
+    acc = units(x, fx) @ units(w, fw)
+    return acc.astype(np.float64) * 2.0 ** -(UNIT_SHIFT[fx] + UNIT_SHIFT[fw])
+
+
 def quant_fp(x, fmt: str, scale: float) -> np.ndarray:
     """按张量缩放的低精度浮点量化:返回量化后再反量化的值。"""
     return fp_round(np.asarray(x, np.float64) / scale, fmt) * scale
@@ -70,12 +132,14 @@ def float32_from_planes(planes) -> np.ndarray:
     return int32_from_planes(planes).view(np.float32)
 
 
-def requant_pc(acc, scales, relu: bool = False) -> np.ndarray:
-    """逐通道重量化:y[j] = clip(rint(acc[j] · scales[j]))。"""
-    y = np.rint(np.asarray(acc, np.float64) * np.asarray(scales, np.float32).astype(np.float64))
+def requant_pc(acc, scales, relu: bool = False, fo: str = "i8") -> np.ndarray:
+    """逐通道重量化:y[j] = encode(acc[j] · scales[j])。acc 为实数累加值。"""
+    y = np.asarray(acc, np.float64) * np.asarray(scales, np.float32).astype(np.float64)
+    if fo == "i8":
+        y = np.rint(y)
     if relu:
         y = np.maximum(y, 0)
-    return np.clip(y, -128, 127).astype(np.int8)
+    return encode(y, fo)
 
 
 def rope_partner(D: int, hd: int) -> np.ndarray:
@@ -85,16 +149,15 @@ def rope_partner(D: int, hd: int) -> np.ndarray:
     return g - j + np.where(j < hd // 2, j + hd // 2, j - hd // 2)
 
 
-def rope_apply(x, xs, cos8, sin8) -> np.ndarray:
-    """y = clip(rint((x·cos8 + xs·sin8) / 127));xs = 配对 lane 的值,sin8 已带符号(前半为 -sin)。"""
-    y = np.rint((np.asarray(x, np.float64) * np.asarray(cos8, np.float64)
-                 + np.asarray(xs, np.float64) * np.asarray(sin8, np.float64)) / 127.0)
-    return np.clip(y, -128, 127).astype(np.int8)
+def rope_apply(x, xs, cos8, sin8, fa: str = "i8", fo: str = "i8") -> np.ndarray:
+    """y = encode((x·cos8 + xs·sin8) / 127);xs = 配对 lane 的值,sin8 已带符号(前半为 -sin)。"""
+    y = (decode(x, fa) * np.asarray(cos8, np.float64) + decode(xs, fa) * np.asarray(sin8, np.float64)) / 127.0
+    return encode(y, fo)
 
 
-def rope(x, cos8, sin8, hd: int) -> np.ndarray:
+def rope(x, cos8, sin8, hd: int, fa: str = "i8", fo: str = "i8") -> np.ndarray:
     x = np.asarray(x)
-    return rope_apply(x, x[:, rope_partner(x.shape[1], hd)], cos8, sin8)
+    return rope_apply(x, x[:, rope_partner(x.shape[1], hd)], cos8, sin8, fa, fo)
 
 
 def rope_tables(positions, n_heads: int, hd: int, theta: float = 10000.0):
@@ -108,9 +171,8 @@ def rope_tables(positions, n_heads: int, hd: int, theta: float = 10000.0):
     return np.tile(c8, (1, n_heads)), np.tile(s8, (1, n_heads))
 
 
-def add2(a, b, scale_a: float, scale_b: float) -> np.ndarray:
-    y = np.rint(np.asarray(a, np.float64) * scale_a + np.asarray(b, np.float64) * scale_b)
-    return np.clip(y, -128, 127).astype(np.int8)
+def add2(a, b, scale_a: float, scale_b: float, fa: str = "i8", fb: str = "i8", fo: str = "i8") -> np.ndarray:
+    return encode(decode(a, fa) * scale_a + decode(b, fb) * scale_b, fo)
 
 
 def lut(x, table) -> np.ndarray:
@@ -140,9 +202,8 @@ def gacc(acc, g: np.float32, x_int32):
     return term if acc is None else (acc + term).astype(np.float32)
 
 
-def mul2(a, b, scale: float) -> np.ndarray:
-    y = np.rint(np.asarray(a, np.float64) * np.asarray(b, np.float64) * scale)
-    return np.clip(y, -128, 127).astype(np.int8)
+def mul2(a, b, scale: float, fa: str = "i8", fb: str = "i8", fo: str = "i8") -> np.ndarray:
+    return encode(decode(a, fa) * decode(b, fb) * scale, fo)
 
 
 def perm_apply(ins, perm) -> np.ndarray:
@@ -157,7 +218,8 @@ def perm_apply(ins, perm) -> np.ndarray:
 
 # ---- 注意力 softmax 的三遍(逐 lane、float32;沿位置 n 顺序累加)----
 def score_z(parts, scale: float) -> np.ndarray:
-    s = np.sum([np.asarray(p, np.int64) for p in parts], axis=0)
+    """parts:各 kv 分块的部分和(实数;都是 2 的负幂次的整数倍,float64 下精确)。"""
+    s = np.sum([np.asarray(p, np.float64) for p in parts], axis=0)
     return s.astype(np.float32) * np.float32(scale)
 
 
@@ -178,21 +240,24 @@ def sprob(z, m, l, mask) -> np.ndarray:
         return np.clip(np.rint(p * np.float32(127)), 0, 127).astype(np.int8)
 
 
-def attention(q, kc, vc, kn, vn, mask, H, KVH, hd, scale_qk, scale_out) -> np.ndarray:
-    """注意力参考实现。q [B, H·hd];K = concat(kc, kn) [L, KVH·hd];mask [B, L]。"""
+def attention(q, kc, vc, kn, vn, mask, H, KVH, hd, scale_qk, scale_out,
+              fq: str = "i8", fk: str = "i8", fv: str = "i8", fo: str = "i8") -> np.ndarray:
+    """注意力参考实现。q [B, H·hd];K = concat(kc, kn) [L, KVH·hd];mask [B, L]。张量都是码字,f* 是格式。"""
     B = q.shape[0]
-    K = np.concatenate([kc, kn]).astype(np.int64)
-    Vv = np.concatenate([vc, vn]).astype(np.int64)
+    K = units(np.concatenate([kc, kn]), fk)
+    Vv = units(np.concatenate([vc, vn]), fv)
+    qu = units(q, fq)
+    sh_qk, sh_v = 2.0 ** -(UNIT_SHIFT[fq] + UNIT_SHIFT[fk]), 2.0 ** -UNIT_SHIFT[fv]
     L = K.shape[0]
     grp = H // KVH
     J = B * H
-    s = np.zeros((L, J), np.int64)                 # 分数的转置布局:每个位置一行,lane = (b, h)
+    s = np.zeros((L, J), np.float64)               # 分数的转置布局:每个位置一行,lane = (b, h)
     msk = np.zeros((L, J), np.int8)
     for b in range(B):
         for h in range(H):
             g = h // grp
             j = b * H + h
-            s[:, j] = K[:, g * hd:(g + 1) * hd] @ q[b, h * hd:(h + 1) * hd].astype(np.int64)
+            s[:, j] = (K[:, g * hd:(g + 1) * hd] @ qu[b, h * hd:(h + 1) * hd]).astype(np.float64) * sh_qk
             msk[:, j] = mask[b, :L]
     m = l = None
     zs = [score_z([s[n]], scale_qk) for n in range(L)]
@@ -205,8 +270,8 @@ def attention(q, kc, vc, kn, vn, mask, H, KVH, hd, scale_qk, scale_out) -> np.nd
     for b in range(B):
         for h in range(H):
             g, j = h // grp, b * H + h
-            o = (P[:, j].astype(np.int64) @ Vv[:, g * hd:(g + 1) * hd]).astype(np.int32)
-            out[b, h * hd:(h + 1) * hd] = requant(o, scale_out)
+            o = (P[:, j].astype(np.int64) @ Vv[:, g * hd:(g + 1) * hd]).astype(np.float64) * sh_v
+            out[b, h * hd:(h + 1) * hd] = requant(o, scale_out, fo=fo)
     return out
 
 
@@ -226,16 +291,27 @@ def rms_r(ms, dim: int, scale_in: float, eps: float):
     return (1.0 / np.sqrt(np.asarray(ms, np.float64) / dim * scale_in * scale_in + eps)).astype(np.float32)
 
 
-def rms_apply(x, w, r, scale_out: float) -> np.ndarray:
-    y = np.rint(np.asarray(x, np.float64) * np.asarray(w, np.float64) * (np.asarray(r, np.float64) * scale_out))
-    return np.clip(y, -128, 127).astype(np.int8)
+def rms_apply(x, w, r, scale_out: float, fa: str = "i8", fo: str = "i8") -> np.ndarray:
+    return encode(decode(x, fa) * np.asarray(w, np.float64) * (np.asarray(r, np.float64) * scale_out), fo)
 
 
-def rmsnorm(x, w, scale_in, scale_out, eps) -> np.ndarray:
+# FP8 输入的 RMSNorm:x² 先编码成 E4M3(除以 SQ_SCALE 防溢出),再用全 1 矩阵求和
+SQ_FMT, SQ_SCALE = "e4m3", 448.0
+
+
+def sq_fp(x, fa: str) -> np.ndarray:
+    v = decode(x, fa)
+    return encode(v * v / SQ_SCALE, SQ_FMT)
+
+
+def rmsnorm(x, w, scale_in, scale_out, eps, fa: str = "i8", fo: str = "i8") -> np.ndarray:
     D = x.shape[1]
-    ms = (np.asarray(x, np.int64) ** 2).sum(axis=1)
+    if fa == "i8":
+        ms = (np.asarray(x, np.int64) ** 2).sum(axis=1)
+    else:
+        ms = decode(sq_fp(x, fa), SQ_FMT).sum(axis=1) * SQ_SCALE
     r = rms_r(ms, D, scale_in, eps)
-    return rms_apply(x, w[None, :], r[:, None], scale_out)
+    return rms_apply(x, w[None, :], r[:, None], scale_out, fa, fo)
 
 
 def moe_ffn(x, wg, w1, w2, k, scale_gate, scale1, scale2, relu):
