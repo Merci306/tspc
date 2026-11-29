@@ -22,7 +22,7 @@ from xdsl.passes import ModulePass
 
 from .dialect import (
     ActivateOp, AddOp, AttentionOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, MulOp, OutputOp,
-    PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RouteOp, SendOp, VxmOp, WriteOp, vec,
+    PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RmsNormOp, RouteOp, SendOp, VxmOp, WriteOp, vec,
 )
 from .lower_attention import attn_needs, lower_attention
 from .target import Target
@@ -150,9 +150,13 @@ class _Lowerer:
         self.prog = ProgramOp(f.sym_name.data)
         self.blk = self.prog.body.block
         self.names = {a: (a.name_hint or f"arg{i}") for i, a in enumerate(f.body.block.args)}
-        nodes, ret = self.collect(f)
+        nodes, rets = self.collect(f)
         self.partition(nodes)
         weights = {v for n in nodes for v in self.weight_operands(n)}
+        # 返回值命名:第一个叫 out,其余叫 out1、out2 ……
+        ret_name = {}
+        for i, r in enumerate(rets):
+            ret_name.setdefault(r, "out" if i == 0 else f"out{i}")
 
         # 激活张量
         self.acts = {}
@@ -162,27 +166,28 @@ class _Lowerer:
                 self.acts[a] = Act(self.names[a], B, N)
         for n in nodes:
             B, N = _shape(n.res)
-            act = Act("out" if n.res is ret else f"t{len(self.acts)}", B, N)
+            act = Act(ret_name.get(n.res, f"t{len(self.acts)}"), B, N)
             if n.kind == "matmul":
                 act.prod = (lambda node: lambda nt: self.chip_plane(node, nt)[0])(n)
-            elif n.kind in ("moe", "attn"):
+            elif n.kind in ("moe", "attn", "norm"):
                 act.prod = (lambda c: lambda nt: c)(n.chips[0])
             else:
                 act.prod = (lambda node: lambda tt: node.chips[tt % len(node.chips)])(n)
             self.acts[n.res] = act
 
-        self.analyze_needs(nodes, ret)
+        self.analyze_needs(nodes, rets)
         self.place()
         for n in nodes:
             getattr(self, f"lower_{n.kind}")(n)
 
-        out = self.acts[ret]
-        for b in range(out.B):
-            for tt in range(out.T):
-                c = out.prod(tt)
-                s, a = out.loc[(c, "W", b, tt)]
-                self.outputs.append(OutputOp(s, a, "out", (b, tt), chip=c,
-                                             shape=ArrayAttr([IntegerAttr(out.B, i64), IntegerAttr(out.N, i64)])))
+        for r, name in ret_name.items():
+            out = self.acts[r]
+            for b in range(out.B):
+                for tt in range(out.T):
+                    c = out.prod(tt)
+                    s, a = out.loc[(c, "W", b, tt)]
+                    self.outputs.append(OutputOp(s, a, name, (b, tt), chip=c,
+                                                 shape=ArrayAttr([IntegerAttr(out.B, i64), IntegerAttr(out.N, i64)])))
         first = self.blk.first_op
         for p in self.preloads:
             self.blk.insert_op_before(p, first) if first is not None else self.blk.add_op(p)
@@ -193,7 +198,7 @@ class _Lowerer:
         return self.prog
 
     def collect(self, f):
-        nodes, pending, ret = [], {}, None
+        nodes, pending, rets = [], {}, []
         for o in f.body.block.ops:
             if isinstance(o, (tensor.EmptyOp, FillOp, arith.ConstantOp)):
                 continue
@@ -216,13 +221,18 @@ class _Lowerer:
                 nodes.append(Node("attn", o, [o.q, o.k_new, o.v_new], o.res))
             elif isinstance(o, MoeFfnOp):
                 nodes.append(Node("moe", o, [o.x], o.res))
+            elif isinstance(o, RmsNormOp):
+                nodes.append(Node("norm", o, [o.x], o.res))
             elif isinstance(o, func.ReturnOp):
-                ret = o.arguments[0]
+                rets = list(o.arguments)
             else:
                 raise LoweringError(f"不支持的 op: {o.name}")
         if pending:
             raise LoweringError("linalg.matmul 后面必须跟 tsp.requant")
-        return nodes, ret
+        produced = {n.res for n in nodes}
+        if any(r not in produced for r in rets):
+            raise LoweringError("返回值必须是某个算子的结果(不能直接返回函数参数)")
+        return nodes, rets
 
     def weight_operands(self, n):
         if n.kind == "matmul":
@@ -231,6 +241,8 @@ class _Lowerer:
             return [n.op.wg, n.op.w1, n.op.w2]
         if n.kind == "attn":
             return [n.op.k_cache, n.op.v_cache, n.op.mask]      # 由 host 预置,不是激活
+        if n.kind == "norm":
+            return [n.op.w]
         return []
 
     def partition(self, nodes):
@@ -245,9 +257,14 @@ class _Lowerer:
             if n.kind == "moe" and self.tp > 1:
                 n.chips = n.chips[:1]          # MoE 层目前放在 stage 的第一颗芯片上
 
-    def analyze_needs(self, nodes, ret):
+    def analyze_needs(self, nodes, rets):
         t = self.t
         for n in nodes:
+            if n.kind == "norm":                   # 一个 token 的所有 tile 都要在同一颗芯片的西侧
+                x = self.acts[n.ins[0]]
+                for b in range(x.B):
+                    for tt in range(x.T):
+                        x.needs[(b, tt)].add((n.chips[0], "W"))
             if n.kind == "matmul":
                 x = self.acts[n.ins[0]]
                 N = _shape(n.mm.inputs[1])[1]
@@ -272,10 +289,11 @@ class _Lowerer:
                     for kt in range(x.T):
                         for s in sides:
                             x.needs[(b, kt)].add((n.chips[0], s))
-        out = self.acts[ret]
-        for b in range(out.B):
-            for tt in range(out.T):
-                out.needs[(b, tt)].add((out.prod(tt), "W"))
+        for r in rets:
+            out = self.acts[r]
+            for b in range(out.B):
+                for tt in range(out.T):
+                    out.needs[(b, tt)].add((out.prod(tt), "W"))
 
     def place(self):
         for v, act in self.acts.items():
@@ -409,6 +427,49 @@ class _Lowerer:
 
     def lower_attn(self, n):
         lower_attention(self, n)
+
+    def lower_norm(self, n):
+        """RMSNorm:Σx² 用 MXM 的全 1 矩阵求和(结果自动广播到所有 lane)。x² 超出 int8,拆成高低两个字节,
+        分别走 plane 0 / plane 1 同拍求和,VXM 精确拼回;1/rms 存在 VXM slot 里,再逐 tile 乘 x 和 w。"""
+        t, V = self.t, self.V
+        c = n.chips[0]
+        x, out = self.acts[n.op.x], self.acts[n.res]
+        D = _shape(n.op.x)[1]
+        T = x.T
+        wname = self.names[n.op.w]
+        s_in, s_out, eps = (getattr(n.op, k).value.data for k in ("scale_in", "scale_out", "eps"))
+        # 全 1 矩阵:准备 8 行全 1 向量放在不同 slice 上,装权重时轮流读,避免抢同一个读口
+        ones, used = [], set()
+        for _ in range(min(8, t.install_rows_per_cycle)):
+            s, a = self.alloc.alloc(c, "W", avoid=used)
+            used.add(s)
+            ones.append((s, a))
+            self.preload(c, s, a, "__ones__", (0, 0), xform="ones")
+        for p in (0, 1):
+            self.install_tile(c, p, lambda r: ones[r % len(ones)])
+        # w 放在东侧,和西侧的 x 不会抢读口
+        wloc = {}
+        for tt in range(T):
+            wloc[tt] = self.alloc.alloc(c, "E")
+            self.preload(c, *wloc[tt], wname, (tt,))
+        vs = self.vslot
+        self.vslot += x.B
+        for b in range(x.B):
+            for tt in range(T):
+                rx = self.emit(ReadOp(*x.loc[(c, "W", b, tt)], V, chip=c)).res
+                hi, lo = self.vxm([rx], "sqhi", c), self.vxm([rx], "sqlo", c)
+                if tt < T - 1:
+                    self.emit(MatvecOp(hi, 0, b, tt == 0, chip=c))
+                    self.emit(MatvecOp(lo, 1, b, tt == 0, chip=c))
+                    continue
+                mh = self.emit(MatvecOutOp(hi, 0, b, tt == 0, V, chip=c)).res
+                ml = self.emit(MatvecOutOp(lo, 1, b, tt == 0, V, chip=c)).res
+                self.vxm([mh, ml], "rms", c, result=False, slot=vs + b, scale=s_in, scale_b=eps, dim=D, lanes=T * V)
+            for tt in range(T):
+                rx = self.emit(ReadOp(*x.loc[(c, "W", b, tt)], V, chip=c)).res
+                rw = self.emit(ReadOp(*wloc[tt], V, chip=c)).res
+                self.deliver(lambda rx=rx, rw=rw: self.vxm([rx, rw], "rmsmul", c, slot=vs + b, scale=s_out),
+                             out, b, tt, c)
 
     def lower_lut(self, n):
         x, out = self.acts[n.op.inp], self.acts[n.res]

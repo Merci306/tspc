@@ -107,6 +107,19 @@ class MulOp(IRDLOperation):
 
 
 @irdl_op_definition
+class RmsNormOp(IRDLOperation):
+    """RMSNorm(语义见 numerics.rmsnorm):r = 1/sqrt(mean((x·scale_in)²) + eps);
+    y = clip(rint(x · w · r · scale_out)),w 是 int8 [D](scale_out 已含 s_x·s_w/s_y)。"""
+    name = "tsp.rmsnorm"
+    x = operand_def(TensorType)
+    w = operand_def(TensorType)
+    res = result_def(TensorType)
+    scale_in = prop_def(FloatAttr)
+    scale_out = prop_def(FloatAttr)
+    eps = prop_def(FloatAttr)
+
+
+@irdl_op_definition
 class AttentionOp(IRDLOperation):
     """decode / 验证阶段的注意力(语义见 numerics.attention):
         q [B, H·hd];k_cache / v_cache [Lc, KVH·hd];k_new / v_new [B, KVH·hd](本步新 token,追加在 cache 之后)
@@ -296,6 +309,10 @@ class VxmOp(_Isa):
         sum    (若干个 lane 互不重叠的 int8 向量相加,用于把各 head 的输出拼回自然布局)
         smax / ssum / sprob  (注意力 softmax 的三遍:前 nparts 个操作数是 int32 部分和,
                               可选最后一个是 mask 行;状态存在 VXM 累加器 slot 里)
+        sqhi / sqlo  (x² 拆成两个 int8 字节:hi = x²>>8,lo = (x² & 255) - 128)
+        rms    (两个 int32 操作数 = Σhi、Σlo(经全 1 矩阵求和并广播)-> 1/rms 存进 slot;
+                scale = scale_in,scale_b = eps,dim = 真实维度,lanes = 含 padding 的 lane 数)
+        rmsmul (x、w 两个 int8 操作数 × slot 里的 1/rms × scale -> int8)
     """
     name = "tsp.vxm"
     ins = var_operand_def(VectorType)
@@ -308,6 +325,8 @@ class VxmOp(_Isa):
     first = opt_prop_def(UnitAttr)
     nparts = opt_prop_def(IntegerAttr)
     masked = opt_prop_def(UnitAttr)
+    dim = opt_prop_def(IntegerAttr)
+    lanes = opt_prop_def(IntegerAttr)
     res = opt_result_def(VectorType)
 
     def __init__(self, ins, fn, result_type=None, chip=0, **kw):
@@ -399,5 +418,5 @@ class RecvOp(_Isa):
 
 ISA_OPS = (ReadOp, ReadIndOp, WriteOp, InstallOp, ActivateOp, MatvecOp, MatvecOutOp, VxmOp,
            RouteOp, SendOp, RecvOp, TLoadOp, TEmitOp, PermOp)
-TSP = Dialect("tsp", [RequantOp, AddOp, LutOp, MulOp, AttentionOp, MoeFfnOp, ProgramOp, PreloadOp, OutputOp,
-                      *ISA_OPS], [LinkType])
+TSP = Dialect("tsp", [RequantOp, AddOp, LutOp, MulOp, RmsNormOp, AttentionOp, MoeFfnOp, ProgramOp, PreloadOp,
+                      OutputOp, *ISA_OPS], [LinkType])

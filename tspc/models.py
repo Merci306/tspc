@@ -1,4 +1,6 @@
 """常用模型结构的 MLIR 生成器(测试和示例共用)。"""
+from dataclasses import dataclass
+
 import numpy as np
 
 from .numerics import make_lut
@@ -37,6 +39,111 @@ def tree_mask(parents, Lc):
             m[b, Lc + a] = 1
             a = parents[a]
     return m
+
+
+def rmsnorm_text(B, D, scale_in=0.05, scale_out=0.02, eps=1e-5):
+    T = f"tensor<{B}x{D}xi8>"
+    return f"""
+func.func @norm(%x: {T}, %w: tensor<{D}xi8>) -> {T} {{
+  %y = "tsp.rmsnorm"(%x, %w) <{{scale_in = {scale_in:.6e} : f64, scale_out = {scale_out:.6e} : f64, eps = {eps:.6e} : f64}}> : ({T}, tensor<{D}xi8>) -> {T}
+  func.return %y : {T}
+}}
+"""
+
+
+@dataclass
+class LMConfig:
+    """一个小型 decoder-only 语言模型(无位置编码;仅用于在模拟芯片上演示完整的推理流程)。"""
+    n_layers: int = 3
+    d: int = 320
+    heads: int = 4
+    kv_heads: int = 2
+    head_dim: int = 80
+    ffn: int = 640
+    vocab: int = 640
+    lmax: int = 48               # KV cache 的静态容量(多余的行用 mask 屏蔽)
+    res_scale: tuple = (1.0, 0.5, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25)   # 各层残差分支的权重
+
+    @property
+    def kvd(self):
+        return self.kv_heads * self.head_dim
+
+
+def lm_text(cfg: LMConfig, N: int, n_layers: int | None = None) -> str:
+    """N 个新 token 的一次前向。参数:x [N,d](embedding 由 host 查表)、各层权重与 KV cache、mask、末层 norm、lm_head。
+    返回:logits [N, vocab],以及每层新 token 的 k、v(host 用来更新 KV cache)。
+    n_layers 小于 cfg.n_layers 时只用前几层(早退式 drafter:与目标模型共享前几层、末层 norm 和 lm_head)。"""
+    L = cfg.n_layers if n_layers is None else n_layers
+    d, H, KVH, hd, ffn, V, kvd, Lm = cfg.d, cfg.heads, cfg.kv_heads, cfg.head_dim, cfg.ffn, cfg.vocab, cfg.kvd, cfg.lmax
+    silu = ", ".join(map(str, make_lut(lambda v: v / (1 + np.exp(-v)), 0.05, 0.05)))
+    T = lambda n, e="i8": f"tensor<{N}x{n}x{e}>"          # noqa: E731
+    body, cnt = ["  %c0 = arith.constant 0 : i32"], [0]
+    args = [f"%x: {T(d)}", f"%mask: tensor<{N}x{Lm + N}xi8>"]
+
+    def fresh(p):
+        cnt[0] += 1
+        return f"%{p}{cnt[0]}"
+
+    def mm(x, K, w, Nn, scale=6e-4):
+        e, z, a, y = fresh("e"), fresh("z"), fresh("a"), fresh("y")
+        body.extend([
+            f"  {e} = tensor.empty() : {T(Nn, 'i32')}",
+            f"  {z} = linalg.fill ins(%c0 : i32) outs({e} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",
+            f"  {a} = linalg.matmul ins({x}, {w} : {T(K)}, tensor<{K}x{Nn}xi8>) outs({z} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",
+            f'  {y} = "tsp.requant"({a}) <{{scale = {scale:.6e} : f64}}> : ({T(Nn, "i32")}) -> {T(Nn)}'])
+        return y
+
+    def norm(x, w):
+        y = fresh("n")
+        body.append(f'  {y} = "tsp.rmsnorm"({x}, {w}) <{{scale_in = 5.0e-02 : f64, scale_out = 2.0e-02 : f64, '
+                    f'eps = 1.0e-05 : f64}}> : ({T(d)}, tensor<{d}xi8>) -> {T(d)}')
+        return y
+
+    def add(a, b, sb):
+        y = fresh("r")
+        body.append(f'  {y} = "tsp.add"({a}, {b}) <{{scale_a = 1.0 : f64, scale_b = {sb:.4e} : f64}}> : ({T(d)}, {T(d)}) -> {T(d)}')
+        return y
+
+    h, kv_out = "%x", []
+    for l in range(L):
+        P = f"L{l}"
+        args += [f"%n1{P}: tensor<{d}xi8>", f"%wq{P}: tensor<{d}x{H * hd}xi8>", f"%wk{P}: tensor<{d}x{kvd}xi8>",
+                 f"%wv{P}: tensor<{d}x{kvd}xi8>", f"%kc{P}: tensor<{Lm}x{kvd}xi8>", f"%vc{P}: tensor<{Lm}x{kvd}xi8>",
+                 f"%wo{P}: tensor<{H * hd}x{d}xi8>", f"%n2{P}: tensor<{d}xi8>", f"%wg{P}: tensor<{d}x{ffn}xi8>",
+                 f"%wu{P}: tensor<{d}x{ffn}xi8>", f"%wd{P}: tensor<{ffn}x{d}xi8>"]
+        a = norm(h, f"%n1{P}")
+        q, k, v = mm(a, d, f"%wq{P}", H * hd), mm(a, d, f"%wk{P}", kvd), mm(a, d, f"%wv{P}", kvd)
+        att = fresh("att")
+        body.append(f'  {att} = "tsp.attention"({q}, %kc{P}, %vc{P}, {k}, {v}, %mask) <{{heads = {H} : i64, '
+                    f'kv_heads = {KVH} : i64, head_dim = {hd} : i64, scale_qk = 5.0e-05 : f64, scale_out = 7.874e-03 : f64}}> : '
+                    f'({T(H * hd)}, tensor<{Lm}x{kvd}xi8>, tensor<{Lm}x{kvd}xi8>, {T(kvd)}, {T(kvd)}, tensor<{N}x{Lm + N}xi8>) -> {T(H * hd)}')
+        h = add(h, mm(att, H * hd, f"%wo{P}", d), cfg.res_scale[l])
+        f2 = norm(h, f"%n2{P}")
+        g, u = mm(f2, d, f"%wg{P}", ffn), mm(f2, d, f"%wu{P}", ffn)
+        sg, gu = fresh("sg"), fresh("gu")
+        body.append(f'  {sg} = "tsp.lut"({g}) <{{table = array<i8: {silu}>}}> : ({T(ffn)}) -> {T(ffn)}')
+        body.append(f'  {gu} = "tsp.mul"({sg}, {u}) <{{scale = 1.0e-02 : f64}}> : ({T(ffn)}, {T(ffn)}) -> {T(ffn)}')
+        h = add(h, mm(gu, ffn, f"%wd{P}", d), cfg.res_scale[l])
+        kv_out += [(k, kvd), (v, kvd)]
+    args += [f"%nf: tensor<{d}xi8>", f"%wl: tensor<{d}x{V}xi8>"]
+    logits = mm(norm(h, "%nf"), d, "%wl", V, 3e-4)
+    rets = [(logits, V)] + kv_out
+    body.append(f"  func.return {', '.join(r for r, _ in rets)} : {', '.join(T(n) for _, n in rets)}")
+    return (f"func.func @lm({', '.join(args)}) -> ({', '.join(T(n) for _, n in rets)}) {{\n"
+            + "\n".join(body) + "\n}\n")
+
+
+def lm_weights(cfg: LMConfig, seed: int = 0) -> dict:
+    rng = np.random.default_rng(seed)
+    r8 = lambda *s: rng.integers(-128, 128, size=s, dtype=np.int8)       # noqa: E731
+    w = {"emb": r8(cfg.vocab, cfg.d), "nf": rng.integers(32, 96, size=cfg.d, dtype=np.int8), "wl": r8(cfg.d, cfg.vocab)}
+    for l in range(cfg.n_layers):
+        P = f"L{l}"
+        w.update({f"n1{P}": rng.integers(32, 96, size=cfg.d, dtype=np.int8), f"wq{P}": r8(cfg.d, cfg.heads * cfg.head_dim),
+                  f"wk{P}": r8(cfg.d, cfg.kvd), f"wv{P}": r8(cfg.d, cfg.kvd), f"wo{P}": r8(cfg.heads * cfg.head_dim, cfg.d),
+                  f"n2{P}": rng.integers(32, 96, size=cfg.d, dtype=np.int8), f"wg{P}": r8(cfg.d, cfg.ffn),
+                  f"wu{P}": r8(cfg.d, cfg.ffn), f"wd{P}": r8(cfg.ffn, cfg.d)})
+    return w
 
 
 def block_text(B, d, H, KVH, hd, ffn, Lc):

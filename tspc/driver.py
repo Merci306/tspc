@@ -15,7 +15,7 @@ from xdsl.dialects.linalg.ops import FillOp, MatmulOp
 from xdsl.parser import Parser
 
 from . import numerics as nm
-from .dialect import TSP, AddOp, AttentionOp, LutOp, MoeFfnOp, MulOp, ProgramOp, RequantOp
+from .dialect import TSP, AddOp, AttentionOp, LutOp, MoeFfnOp, MulOp, ProgramOp, RequantOp, RmsNormOp
 from .lowering import LowerToISA
 from .scheduler import ScheduleStats, schedule_program
 from .sim import Binary, Simulator, SimStats, emit
@@ -90,6 +90,8 @@ def run(c: Compiled, inputs: dict, hw: Target | None = None) -> tuple[dict, SimS
     for chip, s, a, name, index, byte, xform in c.binary.preloads:
         if xform == "zero":
             row = np.zeros(V, np.int8)
+        elif xform == "ones":
+            row = np.ones(V, np.int8)
         elif xform is not None and xform.startswith("maskT:"):
             row = _mask_row(np.asarray(inputs[name]), index[0], int(xform.split(":")[1]), V)
         else:
@@ -108,7 +110,12 @@ def run(c: Compiled, inputs: dict, hw: Target | None = None) -> tuple[dict, SimS
 
 
 def reference(text: str, inputs: dict) -> np.ndarray:
-    """直接在 tensor 层 IR 上用 numpy 解释执行,作为对拍基准。"""
+    """直接在 tensor 层 IR 上用 numpy 解释执行,作为对拍基准。返回第一个返回值。"""
+    return reference_all(text, inputs)["out"]
+
+
+def reference_all(text: str, inputs: dict) -> dict:
+    """同上,返回所有返回值:{"out": ..., "out1": ..., ...}(与模拟器输出的命名一致)。"""
     m = parse(text)
     f = next(o for o in m.ops if isinstance(o, func.FuncOp))
     env = {a: np.asarray(inputs[a.name_hint]) for a in f.body.block.args}
@@ -127,6 +134,9 @@ def reference(text: str, inputs: dict) -> np.ndarray:
             env[o.res] = nm.lut(env[o.inp], list(o.table.get_values()))
         elif isinstance(o, MulOp):
             env[o.res] = nm.mul2(env[o.a], env[o.b], o.scale.value.data)
+        elif isinstance(o, RmsNormOp):
+            env[o.res] = nm.rmsnorm(env[o.x], env[o.w], o.scale_in.value.data, o.scale_out.value.data,
+                                    o.eps.value.data)
         elif isinstance(o, AttentionOp):
             env[o.res] = nm.attention(env[o.q], env[o.k_cache], env[o.v_cache], env[o.k_new], env[o.v_new],
                                       env[o.mask], o.heads.value.data, o.kv_heads.value.data,
@@ -136,7 +146,10 @@ def reference(text: str, inputs: dict) -> np.ndarray:
                                     o.scale_gate.value.data, o.scale1.value.data, o.scale2.value.data,
                                     o.relu is not None)
         elif isinstance(o, func.ReturnOp):
-            return env[o.arguments[0]]
+            out = {}
+            for i, v in enumerate(o.arguments):
+                out.setdefault("out" if i == 0 else f"out{i}", env[v])
+            return out
         elif isinstance(o, (tensor.EmptyOp, FillOp, arith.ConstantOp)):
             continue
         else:

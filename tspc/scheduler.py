@@ -33,7 +33,7 @@ from .dialect import (
     ReadIndOp, ReadOp, RecvOp, RouteOp, SendOp, TEmitOp, TLoadOp, VxmOp, WriteOp,
 )
 
-_VACC_FNS = ("gacc", "gout", "smax", "ssum", "sprob")     # 使用 VXM 累加器 slot 的函数
+_VACC_FNS = ("gacc", "gout", "smax", "ssum", "sprob", "rms", "rmsmul")     # 使用 VXM 累加器 slot 的函数
 from .target import Target
 
 

@@ -7,7 +7,8 @@
 **能做什么**
 - 从 **MLIR**(`linalg.matmul` + `tsp.*`)或 **PyTorch**(torch.fx 导出 + int8 量化)输入模型
 - 支持算子:矩阵乘(含 int32 bias)、ReLU 融合、残差加、逐元素乘(SwiGLU)、查表激活(GELU / SiLU / Tanh / Sigmoid)、
-  **注意力**(GQA、KV cache、因果 / 树注意力 mask)、**MoE FFN(top-k 路由)** —— 完整 decoder 块可以在模拟芯片上跑通
+  **RMSNorm**、**注意力**(GQA、KV cache、因果 / 树注意力 mask)、**MoE FFN(top-k 路由)** —— 完整的多层语言模型可以在模拟芯片上跑通
+- **投机解码真跑**:链式与树式(DDTree 风格)投机解码在模拟芯片上完整运行,输出与目标模型贪心解码逐 token 一致
 - **多芯片**:C2C 链路建模,流水线并行 × 张量并行,跨 node
 - 周期级模拟器**独立核对**编译器的每一个时序承诺;结果与 numpy 参考**逐字节对拍**
 - **解析性能模型**:先与周期级模拟对拍(平均误差 5%),再用来估算 70B 级模型
@@ -45,6 +46,7 @@ python -m tspc examples/mlp.mlir --chips 2                   # 两级流水线
 python -m tspc examples/mlp.mlir --set install_rows_per_cycle=16 --set lat_mxm=40
 python examples/torch_model.py      # PyTorch(FFN + 残差 + GELU + MoE)-> 2 颗芯片
 python examples/transformer_block.py   # 完整 decoder 块:decode 1 个 token vs 验证 4 节点草稿树
+python examples/specdec_sim.py      # 投机解码在模拟芯片上真跑:贪心 vs 链式 vs 树式
 python examples/dse_sweep.py        # 扫“每拍装几行权重 × batch”
 python examples/perf_70b.py         # 校验性能模型,并估算 Llama-2-70B / Llama-3-8B
 python examples/specdec_70b.py      # 投机解码各方法(EAGLE-3 / DFlash / DDTree / DSpark / Medusa)的代价
@@ -61,7 +63,8 @@ pytest -q
 | `tspc/target.py` | 硬件描述 `Target`:版图、延迟、端口容量、C2C 链路与拓扑 |
 | `tspc/dialect.py` | `tsp` 方言:tensor 层 `requant/add/mul/lut/attention/moe_ffn`;ISA 层 `read/read_ind/write/install/activate/matvec/matvec_out/vxm/route/send/recv/tload/temit/perm`;host 接口 `preload/output` |
 | `tspc/lower_attention.py` | 注意力的降级:q 权重构造、三遍 softmax、概率转置 + AV、拼回输出 |
-| `tspc/models.py` | 常用结构的 MLIR 生成器(注意力、decoder 块、mask) |
+| `tspc/models.py` | 常用结构的 MLIR 生成器(注意力、decoder 块、RMSNorm、多层语言模型、mask) |
+| `tspc/specrun.py` | host 端推理循环:贪心 decode、链式 / 树式投机解码(在模拟芯片上执行) |
 | `tspc/lowering.py` | Pass `tsp-lower`:多芯片切分、需求分析、SRAM 分配、结果投递、MoE 展开 |
 | `tspc/scheduler.py` | Pass `tsp-schedule`:时空调度(编译器核心) |
 | `tspc/sim.py` | 发射 + 事件驱动的多芯片功能/周期级模拟器 + Chrome trace |
@@ -128,6 +131,16 @@ SXM:lane 置换(`tsp.perm`)+ 320×320 转置器(`tsp.tload` 写行、`tsp.temit`
 - **mask** 支持因果 mask 和树注意力,按转置布局预置进 SRAM。
 - **代价**:一颗芯片上约 `3·L + ⌈L/320⌉·max(40, J) + 450` 拍(L = 位置数,J = token 数 × head 数),与周期级模拟的误差约 2%。其中 **3·L 来自三遍 softmax,不会因为 TP 而减少**。
 
+### RMSNorm:用全 1 矩阵做跨 lane 求和
+- Σx² 是跨 lane 的和。做法是在 MXM 里装一个**全 1 矩阵**:任何向量乘它,每个 lane 都得到全部 lane 的和,求和的同时就广播好了,不需要新增硬件。
+- x² 最大为 16384,超出 int8,所以拆成两个字节:`hi = x²>>8`、`lo = (x²&255)−128`。两部分走两个 plane,同一拍完成求和,VXM 再按 `256·Σhi + Σlo + 128·lanes` 精确拼回(padding 的 lane 由最后一项抵消)。
+- 1/rms 存在 VXM 的 slot 里,再逐 tile 计算 x·w·(1/rms)。
+
+### 投机解码的 host 循环
+- 每种“新 token 数 N”只编译一次程序,反复执行。这对应静态芯片上的做法:按 N 分档预编译,由 host 选择执行哪一段。
+- KV cache 容量固定,没用到的行用 mask 屏蔽。每步的新 k/v 作为程序的返回值,由 host 决定是否追加进 cache。
+- 正确性:贪心验证下,投机解码的输出必须与目标模型逐 token 贪心解码**完全相同**。这一点成立,依赖两个性质:每一步都逐字节精确;被 mask 屏蔽的位置在 softmax 求和里贡献的是精确的 0,所以非零项的累加顺序与逐 token 解码时一致。
+
 ### 模拟器
 - 事件驱动:stream 按对角线存储,只在有指令的周期做计算。
 - 独立核对:每个消费者拿到的值编号必须与约定一致;recv 必须恰好在数据到达那一拍执行;端口容量与链路独占不得违反;同一时空点不得写两次。
@@ -136,7 +149,9 @@ SXM:lane 置换(`tsp.perm`)+ 320×320 转置器(`tsp.tload` 写行、`tsp.temit`
 ## 实测结果
 
 ### 测试
-`pytest -q`:**38 个全部通过**,包括:
+`pytest -q`:**45 个全部通过**,包括:
+- RMSNorm(含 padding);多层语言模型前向的全部返回值(logits + 每层 k/v)逐字节一致;
+- **投机解码端到端**:链式、树式的输出与目标模型贪心解码逐 token 一致;
 - 单芯片 / 多芯片(4 级流水线、4 片 TP、4 级 × 2 片 TP、跨 node 的 10 级流水线)的逐字节对拍;
 - padding、残差 + GELU 查表、MoE(含 padding);
 - 注意力:decode、GQA、head 跨 tile 边界、上下文超过 320、kv 分 3 块、树注意力 mask(并验证换 mask 结果会变);
@@ -164,6 +179,24 @@ SXM:lane 置换(`tsp.perm`)+ 320×320 转置器(`tsp.tload` 写行、`tsp.temit`
 验证 4 个 token 的耗时 = decode 1 个的 1.04 倍
 ```
 这是周期级模拟直接测出来的,不是估算:用树注意力一次验证 4 个候选 token,只比 decode 1 个 token 多 4%。
+
+### 投机解码在模拟芯片上真跑
+`python examples/specdec_sim.py`:目标模型是 3 层小语言模型(d=320,4 个 query head / 2 个 kv head,FFN 640,词表 640,含 RMSNorm);drafter 是它的第 1 层,与目标模型共享末层 norm 和 lm_head(早退式)。生成 24 个 token,统计 decode 阶段的总周期数(含 drafter)。
+
+| 方法 | 与贪心一致 | 轮数 | τ | 目标模型拍数 | drafter 拍数 | 总拍数 | 加速比 |
+|---|---|---|---|---|---|---|---|
+| 普通贪心 decode | — | 24 | 1.00 | 126024 | 0 | 126024 | 1.00× |
+| 链式 k=2 | 是 | 9 | 2.56 | 49635 | 47775 | 97410 | 1.29× |
+| 链式 k=4 | 是 | 6 | 3.83 | 32958 | 53508 | 86466 | 1.46× |
+| **树式 深 3 × 宽 2** | 是 | 6 | 3.83 | 34902 | 45837 | 80739 | **1.56×** |
+| 树式 深 4 × 宽 2 | 是 | 6 | 4.50 | 34236 | 58245 | 92481 | 1.36× |
+
+目标模型单次前向的周期数:N=1 时 5251 拍,N=9 时 5706 拍。
+
+- **验证几乎免费,这一点在周期级上得到确认。** 一次验证 9 个 token 只比 1 个多 9%。
+- **瓶颈在 drafter。** drafter 只有目标模型 1/3 的层数,但每次前向都有大量固定延迟:流水线填充、横穿芯片、注意力三遍。链式 k=4 时,drafter 的总拍数甚至超过了目标模型。
+- **树式比同等 τ 的链式快。** 两条分支在 drafter 上批量起草,每次前向产出 2 个 token,摊薄了固定延迟。这也说明 DFlash / DDTree / DSpark 这类**一次前向出一整块草稿**的 drafter,特别契合这种芯片。
+- 注意:模型权重是随机的,τ 不代表真实模型。表中展示的是完整流程,以及芯片侧代价的真实测量。
 
 ### 设计空间扫描(单芯片)
 `python examples/dse_sweep.py`:一层 `[B,1280]×[1280,1280]` int8。单元格依次为:总周期 / 每个 batch 向量的平均周期 / MXM 占用率。
@@ -245,8 +278,11 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 332 tok/s;8 → 51
 - [x] 解析性能模型:经周期级模拟校验,用于 70B 级 DSE
 - [x] 投机解码代价模型:EAGLE-3 / DFlash / DDTree / DSpark / Medusa,盈亏平衡 τ*
 - [x] **注意力**:GQA、KV cache 追加、因果 / 树注意力 mask;SXM 置换 + 转置器;完整 decoder 块跑通
-- [ ] 投机解码在周期级模拟器上完整跑一轮(drafter → 树验证 → host 接受 → 下一轮):注意力和树 mask 已具备,还差 host 侧循环和 drafter 模型
-- [ ] **norm(RMSNorm / LayerNorm)**:需要跨 lane 求和(可以用转置器或 SXM 规约实现)
+- [x] **RMSNorm**:全 1 矩阵做跨 lane 求和 + 双字节拆分,精确
+- [x] **投机解码在模拟芯片上完整运行**:链式、树式;输出与贪心解码逐 token 一致
+- [ ] 一次前向出整块草稿的 drafter(DFlash / DSpark 式):需要训练好的 drafter 权重,随机权重下接受率没有意义
+- [ ] LayerNorm(在 RMSNorm 基础上再减均值,同样可以用全 1 矩阵求 Σx)
+- [ ] 位置编码(RoPE):需要按位置做 lane 内旋转,可以用 SXM 置换 + VXM 实现
 - [ ] 注意力优化:两遍 softmax;序列并行(位置切到多颗芯片);B·H > 320 时按 query 分块
 - [ ] 多跳路由:目前只支持直连链路,包括 node 内全互联,以及 node 间相邻芯片之间的链路
 - [ ] 多操作数到达时间不一致时自动经 SRAM 中转(当前降级策略下层间都经 SRAM,尚未遇到)

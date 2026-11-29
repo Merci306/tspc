@@ -128,6 +128,34 @@ def attention(q, kc, vc, kn, vn, mask, H, KVH, hd, scale_qk, scale_out) -> np.nd
     return out
 
 
+# ---- RMSNorm ----
+def sq_split(x):
+    """x² 拆成两个 int8:hi = x²>>8 ∈ [0,64],lo = (x² & 255) - 128 ∈ [-128,127]。"""
+    q = np.asarray(x, np.int32) ** 2
+    return (q >> 8).astype(np.int8), ((q & 255) - 128).astype(np.int8)
+
+
+def ms_from_parts(hi_sum, lo_sum, lanes: int):
+    """Σx² = 256·Σhi + Σlo + 128·lanes(padding 的 lane 上 x=0,lo=-128,由 128·lanes 抵消)。"""
+    return 256 * np.asarray(hi_sum, np.int64) + np.asarray(lo_sum, np.int64) + 128 * lanes
+
+
+def rms_r(ms, dim: int, scale_in: float, eps: float):
+    return (1.0 / np.sqrt(np.asarray(ms, np.float64) / dim * scale_in * scale_in + eps)).astype(np.float32)
+
+
+def rms_apply(x, w, r, scale_out: float) -> np.ndarray:
+    y = np.rint(np.asarray(x, np.float64) * np.asarray(w, np.float64) * (np.asarray(r, np.float64) * scale_out))
+    return np.clip(y, -128, 127).astype(np.int8)
+
+
+def rmsnorm(x, w, scale_in, scale_out, eps) -> np.ndarray:
+    D = x.shape[1]
+    ms = (np.asarray(x, np.int64) ** 2).sum(axis=1)
+    r = rms_r(ms, D, scale_in, eps)
+    return rms_apply(x, w[None, :], r[:, None], scale_out)
+
+
 def moe_ffn(x, wg, w1, w2, k, scale_gate, scale1, scale2, relu):
     """MoE FFN 参考实现,x: [B, D] int8。每个 token 独立路由。"""
     B = x.shape[0]

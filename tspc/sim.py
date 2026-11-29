@@ -275,6 +275,17 @@ class Simulator:
             return nm.requant(self.vacc[(ch, a["slot"])], a["scale"])
         if fn == "mul2":
             return nm.mul2(opnd[0], opnd[1], a["scale"])
+        if fn in ("sqhi", "sqlo"):
+            return nm.sq_split(opnd[0])[0 if fn == "sqhi" else 1]
+        if fn == "rms":
+            ms = nm.ms_from_parts(opnd[0], opnd[1], a["lanes"])
+            self.attn[(ch, a["slot"])] = {"r": nm.rms_r(ms, a["dim"], a["scale"], a["scale_b"])}
+            return None
+        if fn == "rmsmul":
+            st = self.attn.get((ch, a["slot"]))
+            if st is None or "r" not in st:
+                raise Hazard(f"{who} @ 第 {cycle} 拍: RMSNorm 状态 {a['slot']} 未初始化")
+            return nm.rms_apply(opnd[0], opnd[1], st["r"], a["scale"])
         if fn == "sum":
             return np.clip(np.sum([np.asarray(v, np.int16) for v in opnd], axis=0), -128, 127).astype(np.int8)
         if fn in ("smax", "ssum", "sprob"):
