@@ -10,14 +10,14 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from tspc.models import LMConfig, lm_weights  # noqa: E402
-from tspc.specrun import LM, greedy, spec_chain, spec_tree  # noqa: E402
+from tspc.specrun import LM, ToyModel, greedy, spec_chain, spec_tree  # noqa: E402
 
 
 def main(n_new=24):
     cfg = LMConfig(n_layers=3)
-    w = lm_weights(cfg, seed=0)
+    model = ToyModel(cfg, lm_weights(cfg, seed=0))
     cache = {}
-    target, drafter = LM(cfg, w, cache=cache), LM(cfg, w, n_layers=1, cache=cache)
+    target, drafter = LM(model, cache=cache), LM(model, n_layers=1, cache=cache)
     prompt = [5, 77, 301, 12]
     t0 = time.time()
     g = greedy(target, prompt, n_new)
@@ -36,7 +36,8 @@ def main(n_new=24):
               f"{r.cycles:>9}{g.cycles / r.cycles:>7.2f}x")
     n1 = target.program(1)[1].sched.makespan
     print(f"\n  单次前向周期(目标模型):N=1 {n1} 拍;"
-          + ";".join(f"N={n} {target.program(n)[1].sched.makespan} 拍" for n in (3, 5, 7, 9) if (3, n) in cache))
+          + ";".join(f"N={n} {target.program(n)[1].sched.makespan} 拍" for n in (3, 5, 7, 9)
+                     if (id(model), 3, n) in cache))
     print(f"  (编译 + 模拟总耗时 {time.time() - t0:.0f}s)")
 
 

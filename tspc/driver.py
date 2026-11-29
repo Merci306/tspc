@@ -15,7 +15,8 @@ from xdsl.dialects.linalg.ops import FillOp, MatmulOp
 from xdsl.parser import Parser
 
 from . import numerics as nm
-from .dialect import TSP, AddOp, AttentionOp, LutOp, MoeFfnOp, MulOp, ProgramOp, RequantOp, RmsNormOp
+from .dialect import (TSP, AddOp, AttentionOp, LutOp, MoeFfnOp, MulOp, ProgramOp, RequantOp, RequantPcOp,
+                      RmsNormOp, RopeOp)
 from .lowering import LowerToISA
 from .scheduler import ScheduleStats, schedule_program
 from .sim import Binary, Simulator, SimStats, emit
@@ -66,6 +67,8 @@ def _row(arr, index, V, byte=None):
     """取 arr[index[:-1]] 这一行的第 index[-1] 个 320 宽 tile,越界部分补 0(自动 padding)。
     byte 不为 None 时,arr 是 int32,取该 tile 的第 byte 个字节平面。"""
     *lead, tile = index
+    if arr.dtype == np.float32:                 # float32(逐通道 scale)按位当作 int32 存
+        arr = arr.view(np.int32)
     out = np.zeros(V, np.int32 if byte is not None else np.int8)
     if not any(i >= s for i, s in zip(lead, arr.shape)):
         seg = arr[tuple(lead)][tile * V:(tile + 1) * V]
@@ -134,6 +137,10 @@ def reference_all(text: str, inputs: dict) -> dict:
             env[o.res] = nm.lut(env[o.inp], list(o.table.get_values()))
         elif isinstance(o, MulOp):
             env[o.res] = nm.mul2(env[o.a], env[o.b], o.scale.value.data)
+        elif isinstance(o, RequantPcOp):
+            env[o.res] = nm.requant_pc(env[o.inp], env[o.scales], o.relu is not None)
+        elif isinstance(o, RopeOp):
+            env[o.res] = nm.rope(env[o.x], env[o.cos], env[o.sin], o.head_dim.value.data)
         elif isinstance(o, RmsNormOp):
             env[o.res] = nm.rmsnorm(env[o.x], env[o.w], o.scale_in.value.data, o.scale_out.value.data,
                                     o.eps.value.data)
@@ -164,7 +171,10 @@ def random_inputs(text: str, seed: int = 0) -> dict:
     out = {}
     for a in f.body.block.args:
         shape = list(a.type.get_shape())
-        if a.type.element_type.width.data == 32:          # bias
+        el = a.type.element_type
+        if not hasattr(el, "signedness"):                 # float32:逐通道 scale
+            out[a.name_hint] = rng.uniform(2e-4, 1e-3, size=shape).astype(np.float32)
+        elif el.width.data == 32:                         # bias
             out[a.name_hint] = rng.integers(-2 ** 18, 2 ** 18, size=shape, dtype=np.int32)
         else:
             out[a.name_hint] = rng.integers(-128, 128, size=shape, dtype=np.int8)

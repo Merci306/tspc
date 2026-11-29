@@ -255,10 +255,17 @@ class Simulator:
     def _vxm(self, ch, a, opnd, who, cycle):
         fn = a["fn"]
         if fn in ("requant", "requant_relu"):
-            acc = opnd[0].astype(np.int64)
-            if len(opnd) == 5:                       # 带 bias:4 个字节平面拼回 int32
-                acc = acc + nm.int32_from_planes(opnd[1:5])
+            acc, rest = opnd[0].astype(np.int64), list(opnd[1:])
+            scales = None
+            if "pc" in a:                            # 逐通道 scale:最后 4 个字节平面拼回 float32
+                scales, rest = nm.float32_from_planes(rest[-4:]), rest[:-4]
+            if len(rest) == 4:                       # 带 bias:4 个字节平面拼回 int32
+                acc = acc + nm.int32_from_planes(rest)
+            if scales is not None:
+                return nm.requant_pc(acc, scales, fn == "requant_relu")
             return nm.requant(acc, a["scale"], fn == "requant_relu")
+        if fn == "rope":
+            return nm.rope_apply(*opnd)
         if fn == "add2":
             return nm.add2(opnd[0], opnd[1], a["scale"], a["scale_b"])
         if fn == "lut":

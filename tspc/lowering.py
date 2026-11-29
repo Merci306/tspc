@@ -20,10 +20,14 @@ from xdsl.dialects.builtin import ArrayAttr, IntegerAttr, i8, i64
 from xdsl.dialects.linalg.ops import FillOp, MatmulOp
 from xdsl.passes import ModulePass
 
+from xdsl.dialects.builtin import DenseArrayBase, i32
+
 from .dialect import (
-    ActivateOp, AddOp, AttentionOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, MulOp, OutputOp,
-    PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RmsNormOp, RouteOp, SendOp, VxmOp, WriteOp, vec,
+    ActivateOp, AddOp, AttentionOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, MulOp, OutputOp, PermOp,
+    PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RequantPcOp, RmsNormOp, RopeOp, RouteOp, SendOp,
+    VxmOp, WriteOp, vec,
 )
+from .numerics import rope_partner
 from .lower_attention import attn_needs, lower_attention
 from .target import Target
 
@@ -169,7 +173,7 @@ class _Lowerer:
             act = Act(ret_name.get(n.res, f"t{len(self.acts)}"), B, N)
             if n.kind == "matmul":
                 act.prod = (lambda node: lambda nt: self.chip_plane(node, nt)[0])(n)
-            elif n.kind in ("moe", "attn", "norm"):
+            elif n.kind in ("moe", "attn", "norm", "rope"):
                 act.prod = (lambda c: lambda nt: c)(n.chips[0])
             else:
                 act.prod = (lambda node: lambda tt: node.chips[tt % len(node.chips)])(n)
@@ -204,13 +208,16 @@ class _Lowerer:
                 continue
             if isinstance(o, MatmulOp):
                 pending[o.results[0]] = o
-            elif isinstance(o, RequantOp):
+            elif isinstance(o, (RequantOp, RequantPcOp)):
                 mm = pending.pop(o.inp, None)
                 if mm is None:
                     raise LoweringError("tsp.requant 的输入必须直接来自 linalg.matmul")
                 n = Node("matmul", o, [mm.inputs[0]], o.res, mm=mm)
-                n.bias = o.bias
+                n.bias = o.bias if isinstance(o, RequantOp) else None
+                n.scales = o.scales if isinstance(o, RequantPcOp) else None
                 nodes.append(n)
+            elif isinstance(o, RopeOp):
+                nodes.append(Node("rope", o, [o.x, o.cos, o.sin], o.res))
             elif isinstance(o, AddOp):
                 nodes.append(Node("add", o, [o.a, o.b], o.res))
             elif isinstance(o, LutOp):
@@ -236,7 +243,7 @@ class _Lowerer:
 
     def weight_operands(self, n):
         if n.kind == "matmul":
-            return [n.mm.inputs[1]] + ([n.bias] if n.bias is not None else [])
+            return [n.mm.inputs[1]] + [v for v in (n.bias, n.scales) if v is not None]
         if n.kind == "moe":
             return [n.op.wg, n.op.w1, n.op.w2]
         if n.kind == "attn":
@@ -265,6 +272,12 @@ class _Lowerer:
                 for b in range(x.B):
                     for tt in range(x.T):
                         x.needs[(b, tt)].add((n.chips[0], "W"))
+            if n.kind == "rope":                   # x 在西侧(经 SXM_W 置换 + 直送 VXM),cos/sin 在东侧
+                for v, side in zip(n.ins, ("W", "E", "E")):
+                    a = self.acts[v]
+                    for b in range(a.B):
+                        for tt in range(a.T):
+                            a.needs[(b, tt)].add((n.chips[0], side))
             if n.kind == "matmul":
                 x = self.acts[n.ins[0]]
                 N = _shape(n.mm.inputs[1])[1]
@@ -354,7 +367,7 @@ class _Lowerer:
         KT, NT = cdiv(K, V), cdiv(N, V)
         wname = self.names[n.mm.inputs[1]]
         fn = "requant_relu" if n.op.relu is not None else "requant"
-        scale = n.op.scale.value.data
+        scale = n.op.scale.value.data if isinstance(n.op, RequantOp) else 1.0
         wloc = {}
         work = defaultdict(list)
         for nt in range(NT):
@@ -367,18 +380,22 @@ class _Lowerer:
                     self.preload(c, s, a, wname, (kt * V + r, nt))
         # bias:int32 拆成 4 个字节平面,放在 plane 对侧的 4 个不同 slice 上(同拍读出、互不抢读口,
         # 也不会和本组里读 x 的那个 slice 冲突)
-        bloc = {}
-        if n.bias is not None:
-            bname = self.names[n.bias]
-            for nt in range(NT):
-                c, p = self.chip_plane(n, nt)
-                other = "E" if t.plane_side(p) == "W" else "W"
-                used = set()
+        # bias(int32)和逐通道 scale(float32)都拆成 4 个字节平面,放在 plane 对侧、互不相同的 slice 上
+        planes = {}                                  # (nt, 名字) -> [4 个位置]
+        extras = [(nm_, v) for nm_, v in (("bias", n.bias), ("scales", getattr(n, "scales", None))) if v is not None]
+        for nt in range(NT):
+            c, p = self.chip_plane(n, nt)
+            other = "E" if t.plane_side(p) == "W" else "W"
+            used = set()
+            for key, v in extras:
+                locs = []
                 for byte in range(4):
                     s, a = self.alloc.alloc(c, other, avoid=used)
                     used.add(s)
-                    bloc[(nt, byte)] = (s, a)
-                    self.preload(c, s, a, bname, (nt,), byte=byte)
+                    locs.append((s, a))
+                    self.preload(c, s, a, self.names[v], (nt,), byte=byte)
+                planes[(nt, key)] = locs
+        pc = getattr(n, "scales", None) is not None
         for (c, p), (nt, kt) in self.interleave(work):
             side = t.plane_side(p)
             self.install_tile(c, p, lambda r: wloc[(kt, r, nt)])
@@ -388,8 +405,8 @@ class _Lowerer:
                     self.emit(MatvecOp(xr.res, p, b, kt == 0, chip=c))
                     continue
                 mv = self.emit(MatvecOutOp(xr.res, p, b, kt == 0, V, chip=c))
-                extra = [self.emit(ReadOp(*bloc[(nt, byte)], V, chip=c)).res for byte in range(4)] if bloc else []
-                self.deliver(lambda mv=mv, c=c, extra=extra: self.vxm([mv.res, *extra], fn, c, scale=scale),
+                extra = [self.emit(ReadOp(*loc, V, chip=c)).res for key, _ in extras for loc in planes[(nt, key)]]
+                self.deliver(lambda mv=mv, c=c, extra=extra: self.vxm([mv.res, *extra], fn, c, scale=scale, pc=pc),
                              out, b, nt, c)
 
     def read_operands(self, c, b, tt, acts):
@@ -427,6 +444,41 @@ class _Lowerer:
 
     def lower_attn(self, n):
         lower_attention(self, n)
+
+    def distinct(self, c, locs, sides):
+        """同一刚性组里的多个读如果落在同一个 slice 上(读口冲突且必须同拍发出),先把冲突的搬到别的 slice。"""
+        used, out = set(), []
+        for loc, sd in zip(locs, sides):
+            if loc[0] in used:
+                s2, a2 = self.alloc.alloc(c, sd, avoid=used)
+                rd = self.emit(ReadOp(*loc, self.V, chip=c)).res
+                self.emit(WriteOp(self.vxm([rd], "copy", c), s2, a2, chip=c))
+                loc = (s2, a2)
+            used.add(loc[0])
+            out.append(loc)
+        return out
+
+    def lower_rope(self, n):
+        """RoPE:配对 lane 的值由 SXM 置换得到(可来自相邻 tile),与 x、cos、sin 同拍到达 VXM。"""
+        V, c = self.V, n.chips[0]
+        x, cs, sn, out = (self.acts[v] for v in (n.op.x, n.op.cos, n.op.sin, n.res))
+        D, hd = x.N, n.op.head_dim.value.data
+        partner = rope_partner(D, hd)
+        for b in range(x.B):
+            for tt in range(x.T):
+                lanes = range(tt * V, min(D, (tt + 1) * V))
+                srcs = sorted({int(partner[g]) // V for g in lanes})
+                perm = [-1] * V
+                for g in lanes:
+                    perm[g - tt * V] = srcs.index(int(partner[g]) // V) * V + int(partner[g]) % V
+                src_locs = self.distinct(c, [x.loc[(c, "W", b, s)] for s in srcs], ["W"] * len(srcs))
+                xs = self.emit(PermOp([self.emit(ReadOp(*l, V, chip=c)).res for l in src_locs], "SXM_W",
+                                      DenseArrayBase.from_list(i32, perm), V, chip=c)).res
+                rx = self.emit(ReadOp(*x.loc[(c, "W", b, tt)], V, chip=c)).res
+                lc, ls = self.distinct(c, [cs.loc[(c, "E", b, tt)], sn.loc[(c, "E", b, tt)]], ["E", "E"])
+                rc = self.emit(ReadOp(*lc, V, chip=c)).res
+                rs = self.emit(ReadOp(*ls, V, chip=c)).res
+                self.deliver(lambda rx=rx, xs=xs, rc=rc, rs=rs: self.vxm([rx, xs, rc, rs], "rope", c), out, b, tt, c)
 
     def lower_norm(self, n):
         """RMSNorm:Σx² 用 MXM 的全 1 矩阵求和(结果自动广播到所有 lane)。x² 超出 int8,拆成高低两个字节,

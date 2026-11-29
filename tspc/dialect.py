@@ -77,6 +77,28 @@ class RequantOp(IRDLOperation):
 
 
 @irdl_op_definition
+class RequantPcOp(IRDLOperation):
+    """逐通道重量化:y[j] = clip(rint(x[j] · scales[j]));scales 是 float32 [N](真实模型的 per-channel 权重 scale)。"""
+    name = "tsp.requant_pc"
+    inp = operand_def(TensorType)
+    scales = operand_def(TensorType)
+    res = result_def(TensorType)
+    relu = opt_prop_def(UnitAttr)
+
+
+@irdl_op_definition
+class RopeOp(IRDLOperation):
+    """RoPE(rotate_half 形式):y = clip(rint((x·cos + x[配对 lane]·sin) / 127));
+    cos / sin 是 host 按 token 位置生成的 int8 表 [B, D](sin 已带符号)。"""
+    name = "tsp.rope"
+    x = operand_def(TensorType)
+    cos = operand_def(TensorType)
+    sin = operand_def(TensorType)
+    res = result_def(TensorType)
+    head_dim = prop_def(IntegerAttr)
+
+
+@irdl_op_definition
 class AddOp(IRDLOperation):
     """y = clip(rint(a * scale_a + b * scale_b), -128, 127)。"""
     name = "tsp.add"
@@ -313,6 +335,8 @@ class VxmOp(_Isa):
         rms    (两个 int32 操作数 = Σhi、Σlo(经全 1 矩阵求和并广播)-> 1/rms 存进 slot;
                 scale = scale_in,scale_b = eps,dim = 真实维度,lanes = 含 padding 的 lane 数)
         rmsmul (x、w 两个 int8 操作数 × slot 里的 1/rms × scale -> int8)
+        rope   (x、配对 lane 的 x、cos、sin -> int8)
+        带 pc 标志的 requant:最后 4 个操作数是逐通道 float32 scale 的字节平面
     """
     name = "tsp.vxm"
     ins = var_operand_def(VectorType)
@@ -327,6 +351,7 @@ class VxmOp(_Isa):
     masked = opt_prop_def(UnitAttr)
     dim = opt_prop_def(IntegerAttr)
     lanes = opt_prop_def(IntegerAttr)
+    pc = opt_prop_def(UnitAttr)
     res = opt_result_def(VectorType)
 
     def __init__(self, ins, fn, result_type=None, chip=0, **kw):
@@ -418,5 +443,5 @@ class RecvOp(_Isa):
 
 ISA_OPS = (ReadOp, ReadIndOp, WriteOp, InstallOp, ActivateOp, MatvecOp, MatvecOutOp, VxmOp,
            RouteOp, SendOp, RecvOp, TLoadOp, TEmitOp, PermOp)
-TSP = Dialect("tsp", [RequantOp, AddOp, LutOp, MulOp, RmsNormOp, AttentionOp, MoeFfnOp, ProgramOp, PreloadOp,
-                      OutputOp, *ISA_OPS], [LinkType])
+TSP = Dialect("tsp", [RequantOp, RequantPcOp, RopeOp, AddOp, LutOp, MulOp, RmsNormOp, AttentionOp, MoeFfnOp,
+                      ProgramOp, PreloadOp, OutputOp, *ISA_OPS], [LinkType])

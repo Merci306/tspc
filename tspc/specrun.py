@@ -19,51 +19,79 @@ def argmax(v) -> int:
     return int(np.argmax(np.asarray(v, np.int16)))          # 并列取下标小的
 
 
-class LM:
-    """一个(可能截断层数的)语言模型实例 + 它自己的 KV cache。"""
+class ToyModel:
+    """models.lm_text 的小模型(随机权重,无位置编码)。"""
 
-    def __init__(self, cfg: LMConfig, weights: dict, n_layers: int | None = None,
-                 target: Target = Target(), check: bool = False, cache=None):
-        self.cfg, self.w, self.t = cfg, weights, target
-        self.L = cfg.n_layers if n_layers is None else n_layers
-        self.check = check
-        self.cache = cache if cache is not None else {}          # N -> (text, Compiled),可在实例之间共享
+    def __init__(self, cfg: LMConfig, weights: dict):
+        self.cfg, self.w = cfg, weights
+        self.n_layers, self.lmax, self.kvd = cfg.n_layers, cfg.lmax, cfg.kvd
+
+    def mlir(self, N, n_layers=None):
+        return lm_text(self.cfg, N, n_layers)
+
+    def step_inputs(self, tokens, positions):
+        return {"x": self.w["emb"][list(tokens)]}
+
+    def weights_for(self, n_layers):
+        return {k: v for k, v in self.w.items() if k != "emb"}
+
+
+class LM:
+    """一个(可能截断层数的)语言模型实例 + 它自己的 KV cache。
+    model 需要提供:mlir(N, n_layers)、step_inputs(tokens, positions)、weights_for(n_layers)、n_layers、lmax、kvd。
+    backend = "sim" 在模拟芯片上执行;"ref" 只用 numpy 参考实现(不编译,用于快速评估量化精度)。"""
+
+    def __init__(self, model, n_layers: int | None = None, target: Target = Target(), check: bool = False,
+                 cache=None, backend: str = "sim"):
+        self.m, self.t = model, target
+        self.L = model.n_layers if n_layers is None else n_layers
+        self.check, self.backend = check, backend
+        self.cache = cache if cache is not None else {}          # (模型, 层数, N) -> (text, Compiled)
+        self.static = model.weights_for(self.L)
         self.reset()
 
     def reset(self):
-        self.kc = [np.zeros((self.cfg.lmax, self.cfg.kvd), np.int8) for _ in range(self.L)]
-        self.vc = [np.zeros((self.cfg.lmax, self.cfg.kvd), np.int8) for _ in range(self.L)]
+        self.kc = [np.zeros((self.m.lmax, self.m.kvd), np.int8) for _ in range(self.L)]
+        self.vc = [np.zeros((self.m.lmax, self.m.kvd), np.int8) for _ in range(self.L)]
         self.length = 0
         self.cycles = 0
         self.calls = 0
 
     def program(self, N):
-        key = (self.L, N)
+        key = (id(self.m), self.L, N)
         if key not in self.cache:
-            text = lm_text(self.cfg, N, self.L)
-            self.cache[key] = (text, compile_mlir(text, self.t))
+            text = self.m.mlir(N, self.L)
+            self.cache[key] = (text, compile_mlir(text, self.t) if self.backend == "sim" else None)
         return self.cache[key]
 
-    def forward(self, tokens, anc, visible=None, count=True):
+    def forward(self, tokens, anc, visible=None, positions=None, count=True):
         """tokens:N 个新 token;anc[i]:token i 能看到的新 token 下标(含自己);
-        visible[i]:token i 能看到的 cache 行(布尔数组),默认是前 length 行。"""
-        cfg, N = self.cfg, len(tokens)
+        visible[i]:token i 能看到的 cache 行(布尔数组),默认是前 length 行;
+        positions:各 token 的位置(RoPE 用),默认 length, length+1, ……"""
+        N, Lm = len(tokens), self.m.lmax
         text, c = self.program(N)
-        mask = np.zeros((N, cfg.lmax + N), np.int8)
+        mask = np.zeros((N, Lm + N), np.int8)
         for i in range(N):
-            mask[i, :cfg.lmax] = (np.arange(cfg.lmax) < self.length) if visible is None else visible[i]
+            mask[i, :Lm] = (np.arange(Lm) < self.length) if visible is None else visible[i]
             for a in anc[i]:
-                mask[i, cfg.lmax + a] = 1
-        inputs = {k: v for k, v in self.w.items() if k != "emb"}
-        inputs.update({"x": self.w["emb"][list(tokens)], "mask": mask})
+                mask[i, Lm + a] = 1
+        if positions is None:
+            positions = [self.length + i for i in range(N)]
+        inputs = dict(self.static)
+        inputs.update(self.m.step_inputs(tokens, positions))
+        inputs["mask"] = mask
         for l in range(self.L):
             inputs[f"kcL{l}"], inputs[f"vcL{l}"] = self.kc[l], self.vc[l]
-        out, st = run(c, inputs)
-        if self.check:
-            ref = reference_all(text, inputs)
-            assert all(np.array_equal(out[k], ref[k]) for k in ref), "模拟芯片与参考实现不一致"
+        if self.backend == "ref":
+            out, cyc = reference_all(text, inputs), 0
+        else:
+            out, st = run(c, inputs)
+            cyc = st.cycles
+            if self.check:
+                ref = reference_all(text, inputs)
+                assert all(np.array_equal(out[k], ref[k]) for k in ref), "模拟芯片与参考实现不一致"
         if count:
-            self.cycles += st.cycles
+            self.cycles += cyc
             self.calls += 1
         ks = [out[f"out{1 + 2 * l}"] for l in range(self.L)]
         vs = [out[f"out{2 + 2 * l}"] for l in range(self.L)]
@@ -71,7 +99,7 @@ class LM:
 
     def append(self, ks, vs, rows):
         for i in rows:
-            if self.length >= self.cfg.lmax:
+            if self.length >= self.m.lmax:
                 raise RuntimeError("KV cache 容量不够:增大 LMConfig.lmax")
             for l in range(self.L):
                 self.kc[l][self.length], self.vc[l][self.length] = ks[l][i], vs[l][i]
@@ -87,7 +115,8 @@ class LM:
     def prefill(self, prompt):
         """整段 prompt 一次前向(因果 mask),返回第一个生成的 token。不计入 decode 周期。"""
         n = len(prompt)
-        logits, ks, vs = self.forward(prompt, [list(range(i + 1)) for i in range(n)], count=False)
+        logits, ks, vs = self.forward(prompt, [list(range(i + 1)) for i in range(n)], positions=list(range(n)),
+                                      count=False)
         self.append(ks, vs, range(n))
         return argmax(logits[-1])
 
@@ -172,22 +201,24 @@ def spec_tree(target: LM, drafter: LM, prompt, n_new, depth=4, width=2) -> RunRe
         for dpt in range(1, depth):
             vis = []
             for b in range(width):
-                v = np.arange(drafter.cfg.lmax) <= base
+                v = np.arange(drafter.m.lmax) <= base
                 v[rows[b]] = True
                 vis.append(v)
-            lg, ks, vs = drafter.forward([br[-1] for br in branches], [[b] for b in range(width)], visible=vis)
+            lg, ks, vs = drafter.forward([br[-1] for br in branches], [[b] for b in range(width)], visible=vis,
+                                         positions=[base + dpt] * width)
             for b in range(width):
                 node_kv[(b, dpt - 1)] = ([k_[b] for k_ in ks], [v_[b] for v_ in vs])
                 rows[b].append(drafter.length)
                 drafter.append(ks, vs, [b])
                 branches[b].append(argmax(lg[b]))
         # 验证整棵树:节点 0 = last;分支 b 的第 i 个节点下标 = 1 + b·depth + i
-        toks, anc = [last], [[0]]
+        toks, anc, pos = [last], [[0]], [target.length]
         for b in range(width):
             for i in range(depth):
                 toks.append(branches[b][i])
                 anc.append([0] + [1 + b * depth + j for j in range(i + 1)])
-        lg, ks, vs = target.forward(toks, anc)
+                pos.append(target.length + 1 + i)
+        lg, ks, vs = target.forward(toks, anc, positions=pos)
         preds = [argmax(r) for r in lg]
         best_b, best_n = 0, -1
         for b in range(width):

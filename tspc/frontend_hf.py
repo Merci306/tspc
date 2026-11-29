@@ -1,0 +1,267 @@
+"""HuggingFace LLaMA 系模型 -> int8 量化 -> tsp MLIR。
+
+量化方案(W8A8):
+  * 线性层权重按输出通道对称量化(tsp.requant_pc,每通道一个 float32 scale)
+  * 激活按张量对称量化,scale = 校准数据上的 max|x| / 127(在 float 前向里逐个中间张量记录)
+  * RMSNorm 权重按张量量化;SiLU 用 int8 查表;RoPE 的 cos/sin 由 host 按位置生成 int8 表
+float 前向用 numpy 自己实现(便于记录 RoPE 之后的 q/k 等中间量),并与 transformers 的输出对齐校验。
+"""
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .numerics import make_lut, rope_tables
+
+
+@dataclass
+class LlamaShape:
+    n_layers: int
+    d: int
+    heads: int
+    kv_heads: int
+    head_dim: int
+    ffn: int
+    vocab: int
+    eps: float
+    theta: float
+
+    @property
+    def kvd(self):
+        return self.kv_heads * self.head_dim
+
+
+def load_hf(name: str):
+    """从 HuggingFace 加载 LLaMA 系模型,返回 (形状, float32 权重 dict, tokenizer)。"""
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    m = AutoModelForCausalLM.from_pretrained(name, torch_dtype=torch.float32)
+    tok = AutoTokenizer.from_pretrained(name)
+    c = m.config
+    hd = getattr(c, "head_dim", None) or c.hidden_size // c.num_attention_heads
+    shape = LlamaShape(c.num_hidden_layers, c.hidden_size, c.num_attention_heads,
+                       getattr(c, "num_key_value_heads", c.num_attention_heads), hd, c.intermediate_size,
+                       c.vocab_size, c.rms_norm_eps, getattr(c, "rope_theta", 10000.0))
+    sd = {k: v.detach().numpy().astype(np.float32) for k, v in m.state_dict().items()}
+    W = {"emb": sd["model.embed_tokens.weight"], "nf": sd["model.norm.weight"],
+         "lm": sd.get("lm_head.weight", sd["model.embed_tokens.weight"])}
+    for l in range(shape.n_layers):
+        p = f"model.layers.{l}."
+        W[l] = {"n1": sd[p + "input_layernorm.weight"], "n2": sd[p + "post_attention_layernorm.weight"],
+                "q": sd[p + "self_attn.q_proj.weight"], "k": sd[p + "self_attn.k_proj.weight"],
+                "v": sd[p + "self_attn.v_proj.weight"], "o": sd[p + "self_attn.o_proj.weight"],
+                "g": sd[p + "mlp.gate_proj.weight"], "u": sd[p + "mlp.up_proj.weight"],
+                "d": sd[p + "mlp.down_proj.weight"]}
+    return shape, W, tok, m
+
+
+def _rms(x, w, eps):
+    return x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * w
+
+
+def _rope_f(x, pos, nh, hd, theta):
+    inv = 1.0 / theta ** (np.arange(0, hd, 2) / hd)
+    ang = pos[:, None] * inv[None, :]
+    cos = np.concatenate([np.cos(ang)] * 2, 1)
+    sin = np.concatenate([np.sin(ang)] * 2, 1)
+    x = x.reshape(len(pos), nh, hd)
+    rot = np.concatenate([-x[..., hd // 2:], x[..., :hd // 2]], -1)
+    return (x * cos[:, None] + rot * sin[:, None]).reshape(len(pos), nh * hd)
+
+
+def float_forward(S: LlamaShape, W, tokens, rec=None, n_layers=None, fq=None):
+    """整段序列的 float 前向(因果注意力),返回 logits [T, vocab];rec 不为 None 时记录各中间量的 max|x|。
+    fq:{中间量名: 量化函数 v -> v'},对这些中间量做模拟量化(诊断用:找出是哪类张量的量化误差最大)。"""
+    T = len(tokens)
+    pos = np.arange(T, dtype=np.float64)
+
+    def r(name, v):
+        if rec is not None:
+            rec[name] = max(rec.get(name, 0.0), float(np.abs(v).max()))
+        if fq is not None and name in fq:
+            v = fq[name](v)
+        return v
+
+    h = r("h0", W["emb"][tokens].astype(np.float64))
+    grp = S.heads // S.kv_heads
+    causal = np.tril(np.ones((T, T), bool))
+    for l in range(n_layers if n_layers is not None else S.n_layers):
+        w = W[l]
+        a = r(f"a{l}", _rms(h, w["n1"], S.eps))
+        q0, k0, v = a @ w["q"].T, a @ w["k"].T, r(f"v{l}", a @ w["v"].T)
+        q, k = _rope_f(q0, pos, S.heads, S.head_dim, S.theta), _rope_f(k0, pos, S.kv_heads, S.head_dim, S.theta)
+        r(f"q{l}", np.concatenate([q0, q]))
+        r(f"k{l}", np.concatenate([k0, k]))
+        att = np.zeros((T, S.heads * S.head_dim))
+        for hh in range(S.heads):
+            g = hh // grp
+            qs = q[:, hh * S.head_dim:(hh + 1) * S.head_dim]
+            ks = k[:, g * S.head_dim:(g + 1) * S.head_dim]
+            vs = v[:, g * S.head_dim:(g + 1) * S.head_dim]
+            sc = np.where(causal, qs @ ks.T / math.sqrt(S.head_dim), -np.inf)
+            p = np.exp(sc - sc.max(-1, keepdims=True))
+            att[:, hh * S.head_dim:(hh + 1) * S.head_dim] = (p / p.sum(-1, keepdims=True)) @ vs
+        r(f"att{l}", att)
+        h = r(f"hm{l}", h + r(f"o{l}", att @ w["o"].T))
+        m = r(f"m{l}", _rms(h, w["n2"], S.eps))
+        g_, u = r(f"g{l}", m @ w["g"].T), r(f"u{l}", m @ w["u"].T)
+        sg = r(f"sg{l}", g_ / (1 + np.exp(-g_)))
+        gu = r(f"gu{l}", sg * u)
+        h = r(f"h{l + 1}", h + r(f"dn{l}", gu @ w["d"].T))
+    f = r("f", _rms(h, W["nf"], S.eps))
+    return r("logits", f @ W["lm"].T)
+
+
+def _qw(w):
+    """线性层权重 [out, in] -> int8 [in, out] + 每个输出通道的 scale。"""
+    wt = np.asarray(w, np.float64).T
+    s = np.maximum(np.abs(wt).max(0), 1e-12) / 127.0
+    return np.clip(np.rint(wt / s), -127, 127).astype(np.int8), s
+
+
+@dataclass
+class QuantLlama:
+    """量化后的模型:mlir(N) 生成程序文本,step_inputs() 生成每步的 x / cos / sin,weights 是静态参数。"""
+    S: LlamaShape
+    lmax: int
+    weights: dict = field(default_factory=dict)
+    act: dict = field(default_factory=dict)      # 激活 scale
+    _qs: dict = field(default_factory=dict)      # 每个线性层的 float64 逐通道权重 scale
+    emb: np.ndarray = None
+
+    @property
+    def n_layers(self):
+        return self.S.n_layers
+
+    @property
+    def kvd(self):
+        return self.S.kvd
+
+    def weights_for(self, n_layers):
+        return program_weights(self, n_layers)
+
+    def step_inputs(self, tokens, positions):
+        S = self.S
+        x = np.clip(np.rint(self.emb[list(tokens)] / self.act["h0"]), -127, 127).astype(np.int8)
+        cq, sq = rope_tables(positions, S.heads, S.head_dim, S.theta)
+        ck, sk = rope_tables(positions, S.kv_heads, S.head_dim, S.theta)
+        return {"x": x, "cos": cq, "sin": sq, "cosk": ck, "sink": sk}
+
+    def mlir(self, N: int, n_layers: int | None = None) -> str:
+        S, a = self.S, self.act
+        L = S.n_layers if n_layers is None else n_layers
+        d, H, KVH, hd, F, Vv, kvd, Lm = S.d, S.heads, S.kv_heads, S.head_dim, S.ffn, S.vocab, S.kvd, self.lmax
+        T = lambda n, e="i8": f"tensor<{N}x{n}x{e}>"          # noqa: E731
+        body, cnt = ["  %c0 = arith.constant 0 : i32"], [0]
+        args = [f"%x: {T(d)}", f"%mask: tensor<{N}x{Lm + N}xi8>", f"%cos: {T(H * hd)}", f"%sin: {T(H * hd)}",
+                f"%cosk: {T(kvd)}", f"%sink: {T(kvd)}"]
+
+        def fresh(p):
+            cnt[0] += 1
+            return f"%{p}{cnt[0]}"
+
+        def lin(x, K, wname, Nn):
+            e, z, acc, y = fresh("e"), fresh("z"), fresh("a"), fresh("y")
+            body.extend([
+                f"  {e} = tensor.empty() : {T(Nn, 'i32')}",
+                f"  {z} = linalg.fill ins(%c0 : i32) outs({e} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",
+                f"  {acc} = linalg.matmul ins({x}, %w{wname} : {T(K)}, tensor<{K}x{Nn}xi8>) outs({z} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",
+                f'  {y} = "tsp.requant_pc"({acc}, %s{wname}) : ({T(Nn, "i32")}, tensor<{Nn}xf32>) -> {T(Nn)}'])
+            args.extend([f"%w{wname}: tensor<{K}x{Nn}xi8>", f"%s{wname}: tensor<{Nn}xf32>"])
+            return y
+
+        def norm(x, wname, s_in, s_out):
+            y = fresh("n")
+            body.append(f'  {y} = "tsp.rmsnorm"({x}, %{wname}) <{{scale_in = {s_in:.10e} : f64, '
+                        f'scale_out = {s_out:.10e} : f64, eps = {S.eps:.6e} : f64}}> : ({T(d)}, tensor<{d}xi8>) -> {T(d)}')
+            args.append(f"%{wname}: tensor<{d}xi8>")
+            return y
+
+        def add(x, y, sa, sb):
+            z = fresh("r")
+            body.append(f'  {z} = "tsp.add"({x}, {y}) <{{scale_a = {sa:.10e} : f64, scale_b = {sb:.10e} : f64}}> '
+                        f": ({T(d)}, {T(d)}) -> {T(d)}")
+            return z
+
+        def rope(x, D, c, s):
+            y = fresh("p")
+            body.append(f'  {y} = "tsp.rope"({x}, %{c}, %{s}) <{{head_dim = {hd} : i64}}> : ({T(D)}, {T(D)}, {T(D)}) -> {T(D)}')
+            return y
+
+        h, kv_out = "%x", []
+        for l in range(L):
+            P = f"L{l}"
+            sh, sa_ = a[f"h{l}"], a[f"a{l}"]
+            an = norm(h, f"n1{P}", sh, sh * self.weights[f"n1{P}s"] / sa_)
+            q = rope(lin(an, d, f"q{P}", H * hd), H * hd, "cos", "sin")
+            k = rope(lin(an, d, f"k{P}", kvd), kvd, "cosk", "sink")
+            v = lin(an, d, f"v{P}", kvd)
+            att = fresh("att")
+            body.append(f'  {att} = "tsp.attention"({q}, %kc{P}, %vc{P}, {k}, {v}, %mask) <{{heads = {H} : i64, '
+                        f'kv_heads = {KVH} : i64, head_dim = {hd} : i64, '
+                        f'scale_qk = {a[f"q{l}"] * a[f"k{l}"] / math.sqrt(hd):.10e} : f64, '
+                        f'scale_out = {a[f"v{l}"] / (127.0 * a[f"att{l}"]):.10e} : f64}}> : '
+                        f'({T(H * hd)}, tensor<{Lm}x{kvd}xi8>, tensor<{Lm}x{kvd}xi8>, {T(kvd)}, {T(kvd)}, '
+                        f'tensor<{N}x{Lm + N}xi8>) -> {T(H * hd)}')
+            args += [f"%kc{P}: tensor<{Lm}x{kvd}xi8>", f"%vc{P}: tensor<{Lm}x{kvd}xi8>"]
+            o = lin(att, H * hd, f"o{P}", d)
+            h = add(h, o, sh / a[f"hm{l}"], a[f"o{l}"] / a[f"hm{l}"])
+            m = norm(h, f"n2{P}", a[f"hm{l}"], a[f"hm{l}"] * self.weights[f"n2{P}s"] / a[f"m{l}"])
+            g, u = lin(m, d, f"g{P}", F), lin(m, d, f"u{P}", F)
+            silu = make_lut(lambda t: t / (1 + np.exp(-t)), a[f"g{l}"], a[f"sg{l}"])
+            sg, gu = fresh("sg"), fresh("gu")
+            body.append(f'  {sg} = "tsp.lut"({g}) <{{table = array<i8: {", ".join(map(str, silu))}>}}> : ({T(F)}) -> {T(F)}')
+            body.append(f'  {gu} = "tsp.mul"({sg}, {u}) <{{scale = {a[f"sg{l}"] * a[f"u{l}"] / a[f"gu{l}"]:.10e} : f64}}> '
+                        f": ({T(F)}, {T(F)}) -> {T(F)}")
+            dn = lin(gu, F, f"d{P}", d)
+            h = add(h, dn, a[f"hm{l}"] / a[f"h{l + 1}"], a[f"dn{l}"] / a[f"h{l + 1}"])
+            kv_out += [(k, kvd), (v, kvd)]
+        sl = a[f"h{L}"]
+        f = norm(h, "nf", sl, sl * self.weights["nfs"] / a["f"])
+        logits = lin(f, d, "lm", Vv)
+        rets = [(logits, Vv)] + kv_out
+        body.append(f"  func.return {', '.join(r for r, _ in rets)} : {', '.join(T(n) for _, n in rets)}")
+        return (f"func.func @llama({', '.join(args)}) -> ({', '.join(T(n) for _, n in rets)}) {{\n"
+                + "\n".join(body) + "\n}\n")
+
+
+def quantize(S: LlamaShape, W, calib_tokens, lmax=64, n_layers=None) -> QuantLlama:
+    """在 calib_tokens 上跑 float 前向做校准,再把权重量化。n_layers 可截断(早退式 drafter 用目标模型的前几层)。"""
+    rec = {}
+    float_forward(S, W, calib_tokens, rec)
+    act = {k: max(v, 1e-6) / 127.0 for k, v in rec.items()}
+    qm = QuantLlama(S, lmax, act=act, emb=W["emb"].astype(np.float64))
+    w = qm.weights
+    for l in range(S.n_layers):
+        P = f"L{l}"
+        for key in "qkvogud":
+            w[f"w{key}{P}"], s = _qw(W[l][key])
+            qm._qs[f"{key}{P}"] = s
+        for nk in ("n1", "n2"):
+            s = float(np.abs(W[l][nk]).max()) / 127.0
+            w[f"{nk}{P}"] = np.clip(np.rint(W[l][nk] / s), -127, 127).astype(np.int8)
+            w[f"{nk}{P}s"] = s
+    s = float(np.abs(W["nf"]).max()) / 127.0
+    w["nf"], w["nfs"] = np.clip(np.rint(W["nf"] / s), -127, 127).astype(np.int8), s
+    w["wlm"], qm._qs["lm"] = _qw(W["lm"])
+    # 逐通道重量化的 scale = 输入激活 scale × 权重通道 scale / 输出激活 scale
+    for l in range(S.n_layers):
+        P = f"L{l}"
+        for key, (sin_, sout) in {"q": (f"a{l}", f"q{l}"), "k": (f"a{l}", f"k{l}"), "v": (f"a{l}", f"v{l}"),
+                                  "o": (f"att{l}", f"o{l}"), "g": (f"m{l}", f"g{l}"), "u": (f"m{l}", f"u{l}"),
+                                  "d": (f"gu{l}", f"dn{l}")}.items():
+            w[f"s{key}{P}"] = (act[sin_] * qm._qs[f"{key}{P}"] / act[sout]).astype(np.float32)
+    w["slm"] = (act["f"] * qm._qs["lm"] / act["logits"]).astype(np.float32)
+    return qm
+
+
+def program_weights(qm: QuantLlama, n_layers: int) -> dict:
+    """只取前 n_layers 层的静态参数(去掉 norm 的标量 scale 记录项)。"""
+    keep = {}
+    for k, v in qm.weights.items():
+        if k.endswith("s") and not isinstance(v, np.ndarray):
+            continue
+        if "L" in k and int(k.split("L")[-1]) >= n_layers:
+            continue
+        keep[k] = v
+    return keep

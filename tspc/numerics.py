@@ -26,6 +26,88 @@ def int32_from_planes(planes) -> np.ndarray:
     return np.ascontiguousarray(b).view("<i4").reshape(-1).astype(np.int32)
 
 
+# ---- 低精度浮点格式(FP8 / FP4):就近取偶、带次正规数、超出范围饱和 ----
+FORMATS = {
+    # 名字: (尾数位数, 最小正规指数, 最大值)
+    "e4m3": (3, -6, 448.0),        # FP8 E4M3(fn,无 inf)
+    "e5m2": (2, -14, 57344.0),     # FP8 E5M2
+    "e2m1": (1, 0, 6.0),           # FP4 E2M1:0, 0.5, 1, 1.5, 2, 3, 4, 6
+}
+
+
+def fp_round(x, fmt: str) -> np.ndarray:
+    """把实数取整到指定的低精度浮点格式能表示的值(仍以 float64 返回)。"""
+    mbits, emin, vmax = FORMATS[fmt]
+    x = np.asarray(x, np.float64)
+    a = np.abs(x)
+    e = np.maximum(np.floor(np.log2(np.maximum(a, 1e-300))), emin)
+    q = np.exp2(e - mbits)                                  # 该区间的量化步长
+    r = np.minimum(np.rint(a / q) * q, vmax)
+    return np.sign(x) * r
+
+
+def quant_fp(x, fmt: str, scale: float) -> np.ndarray:
+    """按张量缩放的低精度浮点量化:返回量化后再反量化的值。"""
+    return fp_round(np.asarray(x, np.float64) / scale, fmt) * scale
+
+
+def quant_nvfp4(x, block: int = 16) -> np.ndarray:
+    """NVFP4 式块缩放:沿最后一维每 block 个元素一个 E4M3 scale(再乘一个全局 fp32 scale)。"""
+    x = np.asarray(x, np.float64)
+    shp = x.shape
+    n = shp[-1]
+    pad = (-n) % block
+    xb = np.pad(x.reshape(-1, n), ((0, 0), (0, pad))).reshape(-1, (n + pad) // block, block)
+    amax = np.abs(xb).max(-1, keepdims=True)
+    g = max(float(np.abs(x).max()), 1e-30) / (448.0 * 6.0)            # 全局 scale,让块 scale 落在 E4M3 范围内
+    sb = np.maximum(fp_round(amax / 6.0 / g, "e4m3"), 2.0 ** -9) * g
+    y = fp_round(xb / sb, "e2m1") * sb
+    return y.reshape(-1, n + pad)[:, :n].reshape(shp)
+
+
+def float32_from_planes(planes) -> np.ndarray:
+    """4 个 int8 字节平面拼回 float32 向量(逐通道 scale 的存放方式与 int32 bias 相同)。"""
+    return int32_from_planes(planes).view(np.float32)
+
+
+def requant_pc(acc, scales, relu: bool = False) -> np.ndarray:
+    """逐通道重量化:y[j] = clip(rint(acc[j] · scales[j]))。"""
+    y = np.rint(np.asarray(acc, np.float64) * np.asarray(scales, np.float32).astype(np.float64))
+    if relu:
+        y = np.maximum(y, 0)
+    return np.clip(y, -128, 127).astype(np.int8)
+
+
+def rope_partner(D: int, hd: int) -> np.ndarray:
+    """RoPE(rotate_half 形式)里每个 lane 的配对 lane:同一个 head 内前后两半互换。"""
+    g = np.arange(D)
+    j = g % hd
+    return g - j + np.where(j < hd // 2, j + hd // 2, j - hd // 2)
+
+
+def rope_apply(x, xs, cos8, sin8) -> np.ndarray:
+    """y = clip(rint((x·cos8 + xs·sin8) / 127));xs = 配对 lane 的值,sin8 已带符号(前半为 -sin)。"""
+    y = np.rint((np.asarray(x, np.float64) * np.asarray(cos8, np.float64)
+                 + np.asarray(xs, np.float64) * np.asarray(sin8, np.float64)) / 127.0)
+    return np.clip(y, -128, 127).astype(np.int8)
+
+
+def rope(x, cos8, sin8, hd: int) -> np.ndarray:
+    x = np.asarray(x)
+    return rope_apply(x, x[:, rope_partner(x.shape[1], hd)], cos8, sin8)
+
+
+def rope_tables(positions, n_heads: int, hd: int, theta: float = 10000.0):
+    """host 侧:给每个 token 的位置生成 int8 的 cos / 带符号 sin 表,形状 [N, n_heads·hd]。"""
+    inv = 1.0 / theta ** (np.arange(0, hd, 2, dtype=np.float64) / hd)       # [hd/2]
+    ang = np.asarray(positions, np.float64)[:, None] * inv[None, :]          # [N, hd/2]
+    cos = np.concatenate([np.cos(ang), np.cos(ang)], axis=1)
+    sin = np.concatenate([-np.sin(ang), np.sin(ang)], axis=1)
+    c8 = np.clip(np.rint(cos * 127), -127, 127).astype(np.int8)
+    s8 = np.clip(np.rint(sin * 127), -127, 127).astype(np.int8)
+    return np.tile(c8, (1, n_heads)), np.tile(s8, (1, n_heads))
+
+
 def add2(a, b, scale_a: float, scale_b: float) -> np.ndarray:
     y = np.rint(np.asarray(a, np.float64) * scale_a + np.asarray(b, np.float64) * scale_b)
     return np.clip(y, -128, 127).astype(np.int8)
