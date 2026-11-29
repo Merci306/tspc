@@ -34,7 +34,7 @@ from .dialect import (
 )
 
 _VACC_FNS = ("gacc", "gout", "smax", "ssum", "sprob", "rms", "rmsmul",
-             "gdn_acc", "gdn_gate", "gdn_mix", "gdn_sq", "gdn_norm", "gdn_upd", "iacc", "ikey", "sexp", "lsum", "anorm")     # 使用 VXM 累加器 slot 的函数
+             "gdn_acc", "gdn_gate", "gdn_mix", "gdn_sq", "gdn_norm", "gdn_upd", "iacc", "ikey", "sexp", "lsum", "anorm", "lsep", "spm", "spw")     # 使用 VXM 累加器 slot 的函数
 from .target import Target
 
 
@@ -314,6 +314,9 @@ class _Scheduler:
             key3 = (chip_of(op), unit_of(op), port_of(op))
             for dc in range(port_duration(op, t_)):
                 need_rel[(key3, rel[op] + dc)] += port_count(op)
+        for (key3, rc), n_ in need_rel.items():
+            if n_ > self.cap[key3[2]]:          # 同一组在同一拍要的端口份数超过容量:任何起始周期都放不下
+                raise ScheduleError(f"芯片 {key3[0]} 的 {key3[1]} 在同一拍需要 {n_} 个 {key3[2]} 口,超过容量 {self.cap[key3[2]]}")
         t0 = max([0] + [self.lower_bound(op) - rel[op] for op in group])
         t, limit = t0, t0 + 200000
         while True:

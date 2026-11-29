@@ -6,14 +6,15 @@ import numpy as np
 from .numerics import make_lut
 
 
-def attn_text(B, H, KVH, hd, Lc, scale_qk=5e-5, scale_out=1 / 127):
-    """单独一个注意力算子:q / 新 token 的 k、v / KV cache / mask 都是函数参数。"""
+def attn_text(B, H, KVH, hd, Lc, scale_qk=5e-5, scale_out=1 / 127, shards=1):
+    """单独一个注意力算子:q / 新 token 的 k、v / KV cache / mask 都是函数参数。shards > 1:序列并行。"""
+    sp = f", seq_shards = {shards} : i64" if shards > 1 else ""
     D, kvd, NL = H * hd, KVH * hd, Lc + B
     return f"""
 func.func @attn(%q: tensor<{B}x{D}xi8>, %kc: tensor<{Lc}x{kvd}xi8>, %vc: tensor<{Lc}x{kvd}xi8>,
                 %kn: tensor<{B}x{kvd}xi8>, %vn: tensor<{B}x{kvd}xi8>, %mask: tensor<{B}x{NL}xi8>) -> tensor<{B}x{D}xi8> {{
   %o = "tsp.attention"(%q, %kc, %vc, %kn, %vn, %mask) <{{heads = {H} : i64, kv_heads = {KVH} : i64, head_dim = {hd} : i64,
-        scale_qk = {scale_qk:.10e} : f64, scale_out = {scale_out:.10e} : f64}}>
+        scale_qk = {scale_qk:.10e} : f64, scale_out = {scale_out:.10e} : f64{sp}}}>
         : (tensor<{B}x{D}xi8>, tensor<{Lc}x{kvd}xi8>, tensor<{Lc}x{kvd}xi8>, tensor<{B}x{kvd}xi8>, tensor<{B}x{kvd}xi8>, tensor<{B}x{NL}xi8>) -> tensor<{B}x{D}xi8>
   func.return %o : tensor<{B}x{D}xi8>
 }}

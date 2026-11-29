@@ -226,7 +226,8 @@ def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
             env[o.res] = nm.attention(env[o.q], env[o.k_cache], env[o.v_cache], env[o.k_new], env[o.v_new],
                                       env[o.mask], o.heads.value.data, o.kv_heads.value.data,
                                       o.head_dim.value.data, o.scale_qk.value.data, o.scale_out.value.data,
-                                      F(o.q), F(o.k_cache), F(o.v_cache), F(o.res))
+                                      F(o.q), F(o.k_cache), F(o.v_cache), F(o.res),
+                                      o.seq_shards.value.data if o.seq_shards is not None else 1)
         elif isinstance(o, ShuffleOp):
             env[o.res] = nm.shuffle([env[v] for v in o.ins], list(o.perm.get_values()))
         elif isinstance(o, MatmulNvfp4Op):

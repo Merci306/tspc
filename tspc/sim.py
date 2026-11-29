@@ -331,6 +331,24 @@ class Simulator:
             return nm.index_key(self.vacc[(ch, a["slot"])], opnd[0])
         if fn == "sum":
             return np.clip(np.sum([np.asarray(v, np.int16) for v in opnd], axis=0), -128, 127).astype(np.int8)
+        if fn == "lsep":                             # 本段 lse 的第 dim 个字节平面
+            st = self.attn.get((ch, a["slot"]))
+            if st is None or "le" not in st:
+                raise Hazard(f"{who} @ 第 {cycle} 拍: softmax 状态 {a['slot']} 未初始化")
+            return nm.f32_plane(nm.lse_of(st["m"], st["le"]), a["dim"])
+        if fn == "spm":                              # 合并:每个 query 的 max 与 Σexp
+            S = len(opnd) // 4
+            M, s = nm.sp_stats([nm.float32_from_planes(opnd[4 * i:4 * i + 4]) for i in range(S)])
+            self.attn[(ch, a["slot"])] = {"spM": M, "spS": s}
+            return None
+        if fn == "spw":                              # 第 i 段的 int8 合并权重
+            st = self.attn.get((ch, a["slot"]))
+            if st is None or "spM" not in st:
+                raise Hazard(f"{who} @ 第 {cycle} 拍: 合并状态 {a['slot']} 未初始化")
+            return nm.sp_weight(nm.float32_from_planes(opnd[:4]), st["spM"], st["spS"])
+        if fn == "spcomb":                           # 各段输出按广播后的权重合并
+            S = len(opnd) // 2
+            return nm.sp_combine(opnd[:S], opnd[S:], fa, fo)
         if fn == "lsum":                             # l = Σe(全 1 矩阵求和后每个 lane 相同)
             self.attn[(ch, a["slot"])] = {"l": np.asarray(opnd[0], np.int64)}
             return None
@@ -350,8 +368,10 @@ class Simulator:
             if fn == "smax":
                 st["m"] = nm.smax(None if "first" in a else st["m"], z, mask)
                 return None
-            if fn == "sexp":
-                return nm.sexp(z, st["m"], mask)
+            if fn == "sexp":                     # 同时累加本段的 Σe(序列并行合并时算 lse 用)
+                e = nm.sexp(z, st["m"], mask)
+                st["le"] = e.astype(np.float32) if "first" in a else (st["le"] + e.astype(np.float32)).astype(np.float32)
+                return e
             if fn == "ssum":
                 st["l"] = nm.ssum(None if "first" in a else st["l"], z, st["m"], mask)
                 return None

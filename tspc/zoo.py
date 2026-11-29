@@ -14,7 +14,7 @@ import json
 import math
 from dataclasses import dataclass, field
 
-from .perfmodel import Layer, attn_cycles, chain_cycles, cdiv
+from .perfmodel import Layer, attn_cycles, best_attn_cycles, chain_cycles, cdiv
 from .target import Target
 
 
@@ -217,10 +217,10 @@ def layer_chain(m: ModelSpec, t: Target, tp: int, ctx: int, batch: int = 1, expe
                                fixed=rows / (t.n_planes * t.install_rows_per_cycle) + upd + 100))
         else:
             NL = a.attended(ctx) + batch
-            J = batch * max(1, a.q_heads // tp)
-            cyc = attn_cycles(t, NL, J, a.kv_heads * a.head_dim)
-            if a.indexer_positions is not None:                 # indexer:每个 token 扫一遍候选位置
-                cyc += a.indexer_positions(ctx) * cdiv(batch * 64, t.vl) + 200
+            # 序列并行:位置切到 stage 内的 tp 颗芯片(最多 8 段),每颗芯片算全部 head
+            cyc = best_attn_cycles(t, NL, batch, a.q_heads, a.head_dim, a.kv_heads * a.head_dim, tp)
+            if a.indexer_positions is not None:                 # indexer:每个 token 扫一遍候选位置(同样按位置切到各芯片)
+                cyc += cdiv(a.indexer_positions(ctx), min(tp, 8)) * cdiv(batch * 64, t.vl) + 200
             chain.append(Layer(0, a.q_heads * a.head_dim, batch, "attn", fixed=cyc))
         if f.kind == "dense":
             chain += [Layer(f.d, 2 * f.inter, batch, "gate+up"), Layer(f.inter, f.d, batch, "down")]

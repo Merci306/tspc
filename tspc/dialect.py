@@ -182,6 +182,7 @@ class AttentionOp(IRDLOperation):
     head_dim = prop_def(IntegerAttr)
     scale_qk = prop_def(FloatAttr)
     scale_out = prop_def(FloatAttr)
+    seq_shards = opt_prop_def(IntegerAttr)    # 序列并行:位置分成几段、各段在一颗芯片上算,最后按 log-sum-exp 合并(省略 = 1)
 
 
 @irdl_op_definition

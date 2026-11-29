@@ -311,6 +311,51 @@ def sexp(z, m, mask) -> np.ndarray:
     return np.clip(np.rint(e * np.float32(127)), 0, 127).astype(np.int8)
 
 
+def shard_ranges(NL: int, S: int):
+    """序列并行:NL 个位置均分成 S 段连续区间(每段非空要求 NL ≥ S)。"""
+    return [(i * NL // S, (i + 1) * NL // S) for i in range(S)]
+
+
+def lse_of(m, le) -> np.ndarray:
+    """一段位置的 log-sum-exp:lse = m + ln(Σe / 127)(float32;这段全被 mask 时为 -inf)。"""
+    m, le = np.asarray(m, F32), np.asarray(le, F32)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(le > 0, (m + np.log(le / F32(127))).astype(F32), F32(-np.inf)).astype(F32)
+
+
+def f32_plane(x, byte: int) -> np.ndarray:
+    return int32_byte_plane(np.asarray(x, np.float32).view(np.int32), byte)
+
+
+def sp_stats(lses):
+    """合并各段:每个 lane(query)的 M = max_i lse_i,s = Σ_i exp(lse_i - M)(float32,按段号顺序)。"""
+    M = np.asarray(lses[0], F32)
+    for x in lses[1:]:
+        M = np.maximum(M, x)
+    ok = np.isfinite(M)
+    s = np.zeros_like(M)
+    with np.errstate(invalid="ignore"):
+        for x in lses:
+            s = (s + np.where(ok, np.exp(np.asarray(x, F32) - M), F32(0))).astype(F32)
+    return M, s
+
+
+def sp_weight(lse, M, s) -> np.ndarray:
+    """第 i 段的合并权重,量化成 int8:w_i = rint(127·exp(lse_i - M) / s)。"""
+    with np.errstate(invalid="ignore", divide="ignore"):
+        a = np.where(np.isfinite(M), np.exp(np.asarray(lse, F32) - M), F32(0)).astype(F32)
+        w = np.where(s > 0, np.rint(a / np.where(s > 0, s, F32(1)) * F32(127)), F32(0))
+    return np.clip(w, 0, 127).astype(np.int8)
+
+
+def sp_combine(ys, ws, fy: str = "i8", fo: str = "i8") -> np.ndarray:
+    """各段已归一化的输出按权重合并:y = Σ w_i·y_i / Σ w_i(权重已广播到输出 lane)。"""
+    num = sum(np.asarray(w, np.float64) * decode(y, fy) for y, w in zip(ys, ws))
+    den = sum(np.asarray(w, np.float64) for w in ws)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return encode(np.where(den > 0, num / np.where(den > 0, den, 1.0), 0.0), fo)
+
+
 def anorm(o_units, ush: int, l_units, scale_out: float, fo: str = "i8") -> np.ndarray:
     """AV 之后归一化:y = requant(127 · o / l, scale_out);l = Σe(整数,所有 lane 相同);l = 0(全被 mask)时输出 0。"""
     o = np.asarray(o_units, np.float64) * 2.0 ** -ush
@@ -327,8 +372,10 @@ def sprob(z, m, l, mask) -> np.ndarray:
 
 
 def attention(q, kc, vc, kn, vn, mask, H, KVH, hd, scale_qk, scale_out,
-              fq: str = "i8", fk: str = "i8", fv: str = "i8", fo: str = "i8") -> np.ndarray:
-    """注意力参考实现。q [B, H·hd];K = concat(kc, kn) [L, KVH·hd];mask [B, L]。张量都是码字,f* 是格式。"""
+              fq: str = "i8", fk: str = "i8", fv: str = "i8", fo: str = "i8", shards: int = 1) -> np.ndarray:
+    """注意力参考实现。q [B, H·hd];K = concat(kc, kn) [L, KVH·hd];mask [B, L]。张量都是码字,f* 是格式。
+    shards > 1:序列并行 —— 位置分成 shards 段各自做两遍 softmax 注意力(各自的最大值、各自归一化),
+    再按每段的 log-sum-exp 求 int8 合并权重,加权合并(与芯片上的做法逐位一致)。"""
     B = q.shape[0]
     K = units(np.concatenate([kc, kn]), fk)
     Vv = units(np.concatenate([vc, vn]), fv)
@@ -345,18 +392,30 @@ def attention(q, kc, vc, kn, vn, mask, H, KVH, hd, scale_qk, scale_out,
             j = b * H + h
             s[:, j] = (K[:, g * hd:(g + 1) * hd] @ qu[b, h * hd:(h + 1) * hd]).astype(np.float64) * sh_qk
             msk[:, j] = mask[b, :L]
-    m = None
     zs = [score_z([s[n]], scale_qk) for n in range(L)]
-    for n in range(L):
-        m = smax(m, zs[n], msk[n])
-    E = np.stack([sexp(zs[n], m, msk[n]) for n in range(L)]).astype(np.int64)      # [L, J]
-    out = np.zeros((B, H * hd), np.int8)
+    ys, lses = [], []
+    for lo, hi in shard_ranges(L, shards):
+        m = None
+        for n in range(lo, hi):
+            m = smax(m, zs[n], msk[n])
+        E = np.stack([sexp(zs[n], m, msk[n]) for n in range(lo, hi)]).astype(np.int64)      # [段长, J]
+        out = np.zeros((B, H * hd), np.int8)
+        for b in range(B):
+            for h in range(H):
+                g, j = h // grp, b * H + h
+                o = E[:, j] @ Vv[lo:hi, g * hd:(g + 1) * hd]
+                out[b, h * hd:(h + 1) * hd] = anorm(o, UNIT_SHIFT[fv], E[:, j].sum(), scale_out, fo)
+        ys.append(out)
+        lses.append(lse_of(m, E.sum(0).astype(F32)))
+    if shards == 1:
+        return ys[0]
+    M, ssum_ = sp_stats(lses)
+    ws = [sp_weight(x, M, ssum_) for x in lses]
+    lane_j = np.arange(H * hd) // hd
+    res = np.zeros((B, H * hd), np.int8)
     for b in range(B):
-        for h in range(H):
-            g, j = h // grp, b * H + h
-            o = E[:, j] @ Vv[:, g * hd:(g + 1) * hd]
-            out[b, h * hd:(h + 1) * hd] = anorm(o, UNIT_SHIFT[fv], E[:, j].sum(), scale_out, fo)
-    return out
+        res[b] = sp_combine([y[b] for y in ys], [w[b * H + lane_j] for w in ws], fo, fo)
+    return res
 
 
 # ---- RMSNorm ----

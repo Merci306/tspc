@@ -27,15 +27,30 @@ class Layer:
     groups: int = 1              # 块对角:groups 个独立的 (K/groups)×(N/groups) 矩阵(每个 head / 每个专家一块)
 
 
-def attn_cycles(t: Target, NL: int, J: int, kvd: int = 0) -> float:
+def attn_cycles(t: Target, NL: int, J: int, kvd: int = 0, shards: int = 1, out_vecs: int = 0) -> float:
     """一颗芯片上注意力核心(tsp.attention 的实现)的周期数,对周期级模拟拟合(误差约 2%):
     softmax 两遍,每遍 K 的每一行占 1 拍 -> 2·NL;AV 每个 320 位置块装一次 V、过 J 个 query(Σe 在另一个 plane 上同时求);
     其余(构造 q 权重、转置、拼回输出、流水延迟)约 450 拍。J = 该芯片上的 query 数 = token 数 × head 数。
-    kvd(kv 维)占满 4 个 plane 时,Σe 没有空闲 plane,只能在 AV 之前单独做,多 J·⌈NL/320⌉ 拍。"""
+    kvd(kv 维)占满 4 个 plane 时,Σe 没有空闲 plane,只能在 AV 之前单独做,多 J·⌈NL/320⌉ 拍。
+    shards > 1:序列并行,每颗芯片只算 ⌈NL/shards⌉ 个位置;合并要把各段输出(out_vecs 个向量)+ lse(4 个)
+    经链路送到第一颗芯片:一跳延迟 + 串行化 + 约 120 拍的合并计算(与周期级模拟的误差约 5%)。"""
+    if shards > 1:
+        return (attn_cycles(t, cdiv(NL, shards), J, kvd)
+                + t.c2c_latency + t.c2c_ser * (out_vecs + 4) + 120)
     inst = math.ceil(t.vl / min(t.install_rows_per_cycle, t.streams_per_dir // t.mxm_planes_per_side))
     qtiles = cdiv(J, t.vl)                     # query 超过 320 个时要多块 q 权重,K 要多流几遍
     extra = cdiv(NL, t.vl) * J + inst if cdiv(kvd, t.vl) >= t.n_planes else 0
     return 2 * NL * qtiles + cdiv(NL, t.vl) * max(inst, J) + 450 + extra
+
+
+def best_attn_cycles(t: Target, NL: int, batch: int, heads: int, hd: int, kvd: int, tp: int) -> float:
+    """tp 颗芯片上做一层注意力:位置切 S 段(S 整除 tp、S ≤ 8)× head 分 tp/S 组,取最快的。"""
+    best = None
+    for S in [s for s in (1, 2, 4, 8) if tp % s == 0 and s <= tp]:
+        hg = max(1, heads // (tp // S))                 # 每颗芯片上的 head 数
+        c = attn_cycles(t, NL, batch * hg, kvd, S, batch * cdiv(hg * hd, t.vl))
+        best = c if best is None else min(best, c)
+    return best
 
 
 def chain_cycles(layers: list[Layer], t: Target, n_chips: int = 1, tp: int = 1,
@@ -170,15 +185,17 @@ LLAMA2_70B = DecoderConfig("Llama-2-70B", 80, 8192, 28672, 64, 8, 128, 32000)
 LLAMA3_8B = DecoderConfig("Llama-3-8B", 32, 4096, 14336, 32, 8, 128, 128256)
 
 
-def decoder_layers(cfg: DecoderConfig, ctx: int, batch: int = 1, t: Target = Target(), tp: int = 1):
+def decoder_layers(cfg: DecoderConfig, ctx: int, batch: int = 1, t: Target = Target(), tp: int = 1,
+                   seq_parallel: bool = True):
     """一个 transformer 层表示成串行的段:QKV -> 注意力核心 -> O -> gate+up -> down。
-    注意力核心按 tsp.attention 的实现计时(attn_cycles,经周期级模拟拟合);head 按 TP 均分到各芯片,
-    但 softmax 的三遍要把整个上下文流过一遍,这一项不随 TP 减少。norm 的延迟忽略。
-    batch = 同时处理的 token 数(投机解码验证 N 个候选时 batch = N)。"""
+    注意力核心按 tsp.attention 的实现计时(attn_cycles,经周期级模拟拟合)。stage 内 tp 颗芯片可以按位置切 S 段
+    (序列并行,S ≤ 8)、再把 head 分成 tp/S 组,取最快的组合:位置切得越多 2·L 越小,但每颗芯片的 query 越多;
+    seq_parallel=False 时只按 head 切(两遍 softmax 的 2·L 不随 TP 减少)。
+    norm 的延迟忽略。batch = 同时处理的 token 数(投机解码验证 N 个候选时 batch = N)。"""
     kvd = cfg.kv_heads * cfg.head_dim
-    J = batch * max(1, cfg.heads // tp)
+    attn = best_attn_cycles(t, ctx + batch, batch, cfg.heads, cfg.head_dim, kvd, tp if seq_parallel else 1)
     return [Layer(cfg.d, cfg.d + 2 * kvd, batch, "QKV"),
-            Layer(0, cfg.heads * cfg.head_dim, batch, "attn", fixed=attn_cycles(t, ctx + batch, J, cfg.kv_heads * cfg.head_dim)),
+            Layer(0, cfg.heads * cfg.head_dim, batch, "attn", fixed=attn),
             Layer(cfg.d, cfg.d, batch, "O"),
             Layer(cfg.d, 2 * cfg.ffn, batch, "gate+up"),
             Layer(cfg.ffn, cfg.d, batch, "down")]
