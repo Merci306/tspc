@@ -29,7 +29,7 @@ from xdsl.dialects.builtin import ArrayAttr, IntegerAttr, i64
 from xdsl.passes import ModulePass
 
 from .dialect import (
-    ActivateOp, InstallOp, LinkType, MatvecOp, MatvecOutOp, OutputOp, PermOp, PreloadOp, ProgramOp,
+    ActivateOp, Install4Op, InstallOp, LinkType, MatvecOp, MatvecOutOp, OutputOp, PermOp, PreloadOp, ProgramOp,
     ReadIndOp, ReadOp, RecvOp, RouteOp, SendOp, TEmitOp, TLoadOp, VxmOp, WriteOp, _i, _ints,
 )
 
@@ -50,7 +50,7 @@ def chip_of(op) -> int:
 def unit_of(op) -> str:
     if isinstance(op, (ReadOp, ReadIndOp, WriteOp)):
         return op.slice.data
-    if isinstance(op, (InstallOp, ActivateOp, MatvecOp, MatvecOutOp)):
+    if isinstance(op, (InstallOp, Install4Op, ActivateOp, MatvecOp, MatvecOutOp)):
         return f"MXM{op.plane.value.data}"
     if isinstance(op, (VxmOp, RouteOp)):
         return "VXM"
@@ -61,7 +61,7 @@ def unit_of(op) -> str:
     raise ScheduleError(f"未知指令 {op.name}")
 
 
-_PORT = {ReadOp: "rd", ReadIndOp: "rd", WriteOp: "wr", InstallOp: "install", ActivateOp: "activate",
+_PORT = {ReadOp: "rd", ReadIndOp: "rd", WriteOp: "wr", InstallOp: "install", Install4Op: "install", ActivateOp: "activate",
          MatvecOp: "mv", MatvecOutOp: "mv", VxmOp: "alu", RouteOp: "alu", SendOp: "tx", RecvOp: "rx",
          TLoadOp: "tload", TEmitOp: "temit", PermOp: "perm"}
 
@@ -159,7 +159,7 @@ class _Scheduler:
     # ---------- 状态依赖给出的下界 ----------
     def lower_bound(self, op) -> int:
         ch = chip_of(op)
-        if isinstance(op, InstallOp):
+        if isinstance(op, (InstallOp, Install4Op)):
             return self.plane[(ch, op.plane.value.data)]["activate"] + 1
         if isinstance(op, ActivateOp):
             s = self.plane[(ch, op.plane.value.data)]
@@ -199,7 +199,7 @@ class _Scheduler:
 
     def commit_state(self, op, c):
         ch = chip_of(op)
-        if isinstance(op, InstallOp):
+        if isinstance(op, (InstallOp, Install4Op)):
             s = self.plane[(ch, op.plane.value.data)]; s["install"] = max(s["install"], c)
         elif isinstance(op, ActivateOp):
             self.plane[(ch, op.plane.value.data)]["activate"] = c

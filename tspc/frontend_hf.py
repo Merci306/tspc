@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .numerics import encode, make_lut, rope_tables
+from .numerics import encode, make_lut, nvfp4_encode, rope_tables
 
 
 @dataclass
@@ -133,6 +133,7 @@ class QuantLlama:
     _qs: dict = field(default_factory=dict)      # 每个线性层的 float64 逐通道权重 scale
     emb: np.ndarray = None
     act_fmt: str = "e4m3"
+    weight_fmt: str = "i8"                       # "i8"(逐通道 int8)或 "nvfp4"(E2M1 + 每 16 个一个 E4M3 块 scale)
 
     @property
     def logits_fmt(self):
@@ -172,6 +173,14 @@ class QuantLlama:
 
         def lin(x, K, wname, Nn):
             e, z, acc, y = fresh("e"), fresh("z"), fresh("a"), fresh("y")
+            if self.weight_fmt == "nvfp4":
+                body.extend([
+                    f'  {acc} = "tsp.matmul_nvfp4"({x}, %wq{wname}, %ws{wname}) : ({T(K)}, tensor<{K // 2}x{Nn}xi8>, '
+                    f'tensor<{K // 16}x{Nn}xf8E4M3FN>) -> {T(Nn, "i32")}',
+                    f'  {y} = "tsp.requant_pc"({acc}, %s{wname}) : ({T(Nn, "i32")}, tensor<{Nn}xf32>) -> {T(Nn)}'])
+                args.extend([f"%wq{wname}: tensor<{K // 2}x{Nn}xi8>", f"%ws{wname}: tensor<{K // 16}x{Nn}xf8E4M3FN>",
+                             f"%s{wname}: tensor<{Nn}xf32>"])
+                return y
             body.extend([
                 f"  {e} = tensor.empty() : {T(Nn, 'i32')}",
                 f"  {z} = linalg.fill ins(%c0 : i32) outs({e} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",
@@ -237,26 +246,33 @@ class QuantLlama:
                 + "\n".join(body) + "\n}\n")
 
 
-def quantize(S: LlamaShape, W, calib_tokens, lmax=64, act_fmt="e4m3") -> QuantLlama:
-    """在 calib_tokens 上跑 float 前向做校准,再把权重量化(int8 逐通道);激活格式默认 FP8 E4M3。"""
+def quantize(S: LlamaShape, W, calib_tokens, lmax=64, act_fmt="e4m3", weight_fmt="i8") -> QuantLlama:
+    """在 calib_tokens 上跑 float 前向做校准,再把权重量化(int8 逐通道,或 NVFP4);激活格式默认 FP8 E4M3。"""
     rec = {}
     float_forward(S, W, calib_tokens, rec)
     qmax = ACT_TYPE[act_fmt][1]
     act = {k: max(v, 1e-6) / qmax for k, v in rec.items()}
-    qm = QuantLlama(S, lmax, act=act, emb=W["emb"].astype(np.float64), act_fmt=act_fmt)
+    qm = QuantLlama(S, lmax, act=act, emb=W["emb"].astype(np.float64), act_fmt=act_fmt, weight_fmt=weight_fmt)
+
+    def qw(name, m):                              # 线性层权重 [out, in] -> 存进 qm.weights,返回每个输出通道的 scale
+        if weight_fmt == "nvfp4":
+            wq, ws, g = nvfp4_encode(np.asarray(m, np.float64).T)
+            w[f"wq{name}"], w[f"ws{name}"] = wq, ws
+            return np.full(m.shape[0], g)
+        w[f"w{name}"], s = _qw(m)
+        return s
     w = qm.weights
     for l in range(S.n_layers):
         P = f"L{l}"
         for key in "qkvogud":
-            w[f"w{key}{P}"], s = _qw(W[l][key])
-            qm._qs[f"{key}{P}"] = s
+            qm._qs[f"{key}{P}"] = qw(f"{key}{P}", W[l][key])
         for nk in ("n1", "n2"):
             s = float(np.abs(W[l][nk]).max()) / 127.0
             w[f"{nk}{P}"] = np.clip(np.rint(W[l][nk] / s), -127, 127).astype(np.int8)
             w[f"{nk}{P}s"] = s
     s = float(np.abs(W["nf"]).max()) / 127.0
     w["nf"], w["nfs"] = np.clip(np.rint(W["nf"] / s), -127, 127).astype(np.int8), s
-    w["wlm"], qm._qs["lm"] = _qw(W["lm"])
+    qm._qs["lm"] = qw("lm", W["lm"])
     # 逐通道重量化的 scale = 输入激活 scale × 权重通道 scale / 输出激活 scale
     for l in range(S.n_layers):
         P = f"L{l}"

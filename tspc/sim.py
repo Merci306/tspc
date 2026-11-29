@@ -206,6 +206,9 @@ class Simulator:
                 self.sram[(ch, a["slice"], a["addr"])] = np.asarray(v, np.int8)
             elif op == "tsp.install":
                 self.planes[(ch, a["plane"])]["shadow"][a["row"]] = nm.units(opnd[0], a.get("fmt", "i8"))
+            elif op == "tsp.install4":                 # NVFP4:一个向量装两行
+                sh = self.planes[(ch, a["plane"])]["shadow"]
+                sh[a["row"]], sh[a["row"] + 1] = nm.nvfp4_row_units(opnd[0], opnd[1])
             elif op == "tsp.activate":
                 pl = self.planes[(ch, a["plane"])]
                 pl["active"], pl["shadow"] = pl["shadow"], pl["active"].copy()

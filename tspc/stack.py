@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 from xdsl.ir import BlockArgument
 
-from .lowering import Segment, _Lowerer, collect_nodes, weight_operands
+from .lowering import Segment, _Lowerer, collect_nodes, mm_w, mm_x, weight_operands
 from .scheduler import _VACC_FNS, ScheduleStats, schedule_program
 from .sim import Binary, Instr, _pyval, emit
 from .target import Target
@@ -53,7 +53,7 @@ class NotStackable(Exception):
 
 def node_values(n):
     if n.kind == "matmul":
-        return [n.mm.inputs[0], n.mm.inputs[1]] + [v for v in (n.bias, n.scales) if v is not None]
+        return [mm_x(n.mm)] + mm_w(n.mm) + [v for v in (n.bias, n.scales) if v is not None]
     return list(n.op.operands)
 
 
@@ -216,7 +216,7 @@ def profile(binary: Binary, t: Target, iface=frozenset()) -> Profile:
         inc = a.get("alus", 1) if op == "tsp.vxm" else 1
         for dc in range(dur):
             ports[((ch, ins.unit, ins.port), c + dc)] += inc
-        if op == "tsp.install":
+        if op in ("tsp.install", "tsp.install4"):
             ev(("inst", ch, a["plane"]), c)
         elif op == "tsp.activate":
             ev(("act", ch, a["plane"]), c)

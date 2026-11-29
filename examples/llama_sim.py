@@ -2,7 +2,7 @@
 
   1. 量化精度:FP8 量化模型的贪心生成 vs float(transformers)
   2. 在模拟芯片上做普通贪心 decode 和投机解码(链式 / 树式),检查输出一致、统计周期
-用法:python examples/llama_sim.py [--quality-only] [--n-new 16]
+用法:python examples/llama_sim.py [--quality-only] [--n-new 16] [--weights i8|nvfp4]
 """
 import argparse
 import os
@@ -22,10 +22,10 @@ CAL = ("The history of the city goes back to the Roman period. In the nineteenth
 PROMPT = "The capital of France is"
 
 
-def load(name, lmax):
+def load(name, lmax, weights="i8"):
     import torch
     S, W, tok, m = load_hf(name)
-    qm = quantize(S, W, tok(CAL).input_ids, lmax=lmax)
+    qm = quantize(S, W, tok(CAL).input_ids, lmax=lmax, weight_fmt=weights)
     return S, W, tok, m, qm
 
 
@@ -39,18 +39,19 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quality-only", action="store_true")
     ap.add_argument("--n-new", type=int, default=16)
+    ap.add_argument("--weights", default="i8", choices=["i8", "nvfp4"], help="线性层权重格式")
     a = ap.parse_args()
     lmax = 64
     models = {}
     for name in ("JackFram/llama-160m", "JackFram/llama-68m"):
-        S, W, tok, m, qm = load(name, lmax)
+        S, W, tok, m, qm = load(name, lmax, a.weights)
         ids = tok(PROMPT).input_ids
         fl = float_greedy(m, ids, a.n_new)
         q = greedy(LM(qm, backend="ref"), ids, a.n_new).tokens
         first = next((i for i, (x, y) in enumerate(zip(q, fl)) if x != y), a.n_new)
         print(f"[{name}] {S.n_layers} 层,d={S.d}")
         print(f"   float : {tok.decode(fl)!r}")
-        print(f"   FP8   : {tok.decode(q)!r}   (前 {first} 个 token 与 float 完全一致)")
+        print(f"   FP8 激活 + {a.weights} 权重: {tok.decode(q)!r}   (前 {first} 个 token 与 float 完全一致)")
         models[name] = (qm, tok, ids)
     if a.quality_only:
         return

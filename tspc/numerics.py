@@ -127,6 +127,61 @@ def quant_nvfp4(x, block: int = 16) -> np.ndarray:
     return y.reshape(-1, n + pad)[:, :n].reshape(shp)
 
 
+# ---- NVFP4 权重:两个 E2M1 码字装一个字节,沿 K 每 16 行一个 E4M3 块 scale ----
+E2M1 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6])
+UNIT_SHIFT["nvfp4"] = 10                    # e2m1 是 0.5 的整数倍(×2),块 scale 是 2^-9 的整数倍:乘积 × 2^10 为整数
+NVFP4_BLOCK = 16
+
+
+def fp4_units(nib) -> np.ndarray:
+    """4 位码字(低 3 位查 E2M1 表,第 4 位是符号)-> 值 × 2 的整数。"""
+    n = np.asarray(nib).astype(np.int64) & 0xF
+    v = np.rint(E2M1[n & 7] * 2).astype(np.int64)
+    return np.where(n & 8, -v, v)
+
+
+def unpack_fp4(packed):
+    """[R, N] 字节 -> [2R, N] 个 4 位码字(低 4 位在前)。"""
+    p = np.asarray(packed, np.int8).view(np.uint8).astype(np.int64)
+    out = np.empty((p.shape[0] * 2,) + p.shape[1:], np.int64)
+    out[0::2], out[1::2] = p & 0xF, p >> 4
+    return out
+
+
+def nvfp4_row_units(packed_row, scale_row):
+    """一个打包向量 + 它所在块的 E4M3 scale 向量 -> 两行权重的整数单位(装进 MXM 的值)。"""
+    p = np.asarray(packed_row, np.int8).view(np.uint8).astype(np.int64)
+    s = units(scale_row, "e4m3")
+    return fp4_units(p & 0xF) * s, fp4_units(p >> 4) * s
+
+
+def nvfp4_units(wq, ws) -> np.ndarray:
+    """整张权重 [K, N] 的整数单位(K = 2·wq 的行数)。"""
+    nib = unpack_fp4(wq)
+    return fp4_units(nib) * np.repeat(units(ws, "e4m3"), NVFP4_BLOCK, axis=0)[:nib.shape[0]]
+
+
+def matmul_nvfp4(x, fx: str, wq, ws) -> np.ndarray:
+    """实数累加值(精确):units(x) @ units(W) · 2^-(ux + 10)。"""
+    return (units(x, fx) @ nvfp4_units(wq, ws)).astype(np.float64) * 2.0 ** -(UNIT_SHIFT[fx] + UNIT_SHIFT["nvfp4"])
+
+
+def nvfp4_encode(w, block: int = NVFP4_BLOCK):
+    """w: [K, N](K 是归约维)-> (wq [⌈K/2⌉, N] int8, ws [⌈K/16⌉, N] E4M3 码字, 全局 scale g);W ≈ e2m1·ws·g。"""
+    w = np.asarray(w, np.float64)
+    K, N = w.shape
+    Kp = -(-K // block) * block
+    wb = np.pad(w, ((0, Kp - K), (0, 0))).reshape(Kp // block, block, N)
+    g = max(float(np.abs(w).max()), 1e-30) / (448.0 * 6.0)            # 让块 scale 落在 E4M3 范围内
+    sc = encode(np.maximum(np.abs(wb).max(1) / 6.0 / g, 2.0 ** -9), "e4m3")      # [Kp/16, N]
+    sb = decode(sc, "e4m3")[:, None, :] * g
+    v = fp_round(wb / sb, "e2m1")
+    code = np.searchsorted(E2M1, np.abs(v)) | np.where(v < 0, 8, 0)
+    code = code.reshape(Kp, N)
+    wq = (code[0::2] | (code[1::2] << 4)).astype(np.uint8).view(np.int8)
+    return wq, sc, g
+
+
 def float32_from_planes(planes) -> np.ndarray:
     """4 个 int8 字节平面拼回 float32 向量(逐通道 scale 的存放方式与 int32 bias 相同)。"""
     return int32_from_planes(planes).view(np.float32)

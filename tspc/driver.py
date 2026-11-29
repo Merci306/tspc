@@ -17,7 +17,7 @@ from xdsl.parser import Parser
 
 from . import numerics as nm
 from .dialect import (TSP, AddOp, AttentionOp, LutOp, MoeFfnOp, MulOp, ProgramOp, RequantOp, RequantPcOp,
-                      RmsNormOp, RopeOp, ShuffleOp, Conv1dOp, GdnOp, SparseAttentionOp, TopkIndexOp)
+                      RmsNormOp, RopeOp, ShuffleOp, Conv1dOp, GdnOp, SparseAttentionOp, TopkIndexOp, MatmulNvfp4Op)
 from xdsl.dialects.builtin import Float32Type
 
 from .lowering import LowerToISA, fmt_of
@@ -229,6 +229,8 @@ def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
                                       F(o.q), F(o.k_cache), F(o.v_cache), F(o.res))
         elif isinstance(o, ShuffleOp):
             env[o.res] = nm.shuffle([env[v] for v in o.ins], list(o.perm.get_values()))
+        elif isinstance(o, MatmulNvfp4Op):
+            env[o.res] = nm.matmul_nvfp4(env[o.x], F(o.x), env[o.wq], env[o.ws])
         elif isinstance(o, TopkIndexOp):
             env[o.res] = nm.index_topk(env[o.qi], env[o.kit], env[o.valid], o.heads.value.data, o.dim.value.data,
                                        o.k.value.data, o.scale.value.data, [float(x) for x in o.head_w.get_values()],

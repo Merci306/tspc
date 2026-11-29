@@ -23,13 +23,13 @@ from xdsl.passes import ModulePass
 from xdsl.dialects.builtin import DenseArrayBase, f32, f64, i32
 
 from .dialect import (
-    ActivateOp, AddOp, AttentionOp, Conv1dOp, GdnOp, SparseAttentionOp, TopkIndexOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, MulOp, OutputOp, PermOp,
+    ActivateOp, AddOp, AttentionOp, Conv1dOp, GdnOp, Install4Op, MatmulNvfp4Op, SparseAttentionOp, TopkIndexOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, MulOp, OutputOp, PermOp,
     PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RequantPcOp, RmsNormOp, RopeOp, RouteOp, SendOp, ShuffleOp,
     VxmOp, WriteOp, _i, vec,
 )
 from xdsl.dialects.builtin import Float8E4M3FNType, Float8E5M2Type
 
-from .numerics import SQ_FMT, UNIT_SHIFT, rope_partner
+from .numerics import NVFP4_BLOCK, SQ_FMT, UNIT_SHIFT, rope_partner
 
 
 def fmt_of(v) -> str:
@@ -147,13 +147,13 @@ def collect_nodes(f):
     for o in f.body.block.ops:
         if isinstance(o, (tensor.EmptyOp, FillOp, arith.ConstantOp)):
             continue
-        if isinstance(o, MatmulOp):
+        if isinstance(o, (MatmulOp, MatmulNvfp4Op)):
             pending[o.results[0]] = o
         elif isinstance(o, (RequantOp, RequantPcOp)):
             mm = pending.pop(o.inp, None)
             if mm is None:
                 raise LoweringError("tsp.requant 的输入必须直接来自 linalg.matmul")
-            n = Node("matmul", o, [mm.inputs[0]], o.res, mm=mm)
+            n = Node("matmul", o, [mm_x(mm)], o.res, mm=mm)
             n.bias = o.bias if isinstance(o, RequantOp) else None
             n.scales = o.scales if isinstance(o, RequantPcOp) else None
             nodes.append(n)
@@ -195,10 +195,20 @@ def collect_nodes(f):
     return nodes, rets
 
 
+def mm_x(mm):
+    """矩阵乘的激活输入(linalg.matmul 或 tsp.matmul_nvfp4)。"""
+    return mm.x if isinstance(mm, MatmulNvfp4Op) else mm.inputs[0]
+
+
+def mm_w(mm):
+    """矩阵乘的权重操作数:linalg.matmul 是 [W];NVFP4 是 [打包码字, 块 scale]。"""
+    return [mm.wq, mm.ws] if isinstance(mm, MatmulNvfp4Op) else [mm.inputs[1]]
+
+
 def weight_operands(n):
     """由 host 预置、不是激活的操作数(权重、KV cache、mask 等)。"""
     if n.kind == "matmul":
-        return [n.mm.inputs[1]] + [v for v in (n.bias, n.scales) if v is not None]
+        return mm_w(n.mm) + [v for v in (n.bias, n.scales) if v is not None]
     if n.kind == "moe":
         return [n.op.wg, n.op.w1, n.op.w2]
     if n.kind == "attn":
@@ -371,7 +381,7 @@ class _Lowerer:
                 n.chips = n.chips[:1]          # MoE 层目前放在 stage 的第一颗芯片上
             if n.kind == "matmul":             # plane 轮转起点接着上一个矩阵乘
                 n.plane0 = self.plane_rr % self.t.n_planes
-                self.plane_rr += cdiv(cdiv(_shape(n.mm.inputs[1])[1], self.V), self.tp)
+                self.plane_rr += cdiv(cdiv(_shape(n.res)[1], self.V), self.tp)
 
     def analyze_needs(self, nodes, rets):
         t = self.t
@@ -401,7 +411,7 @@ class _Lowerer:
                             a.needs[(b, tt)].add((n.chips[0], side))
             if n.kind == "matmul":
                 x = self.acts[n.ins[0]]
-                N = _shape(n.mm.inputs[1])[1]
+                N = _shape(n.res)[1]
                 for nt in range(cdiv(N, self.V)):
                     c, p = self.chip_plane(n, nt)
                     for b in range(x.B):
@@ -521,20 +531,52 @@ class _Lowerer:
             self.emit(InstallOp(rd.res, plane, r, chip=chip, fmt=fmt))
         self.emit(ActivateOp(plane, chip=chip))
 
+    def place_fp4_tile(self, n, c, p, kt, nt, wloc):
+        """NVFP4 的一个 320×320 tile:160 个打包向量(每个两行)+ 20 个块 scale 向量。
+        每个块(16 行 = 8 个打包向量)连同它的 scale 放在 9 个不同 slice 上 —— 它们在同一拍装进 MXM。"""
+        V, side = self.V, self.t.plane_side(p)
+        wq, ws = (self.names[v] for v in mm_w(n.mm))
+        for blk in range(V // NVFP4_BLOCK):
+            used = set()
+            s, a = self.alloc.alloc(c, side, avoid=used)
+            used.add(s)
+            wloc[(kt, "s", blk, nt)] = (s, a)
+            self.preload(c, s, a, ws, (kt * (V // NVFP4_BLOCK) + blk, nt))
+            for j in range(NVFP4_BLOCK // 2):
+                i = blk * NVFP4_BLOCK // 2 + j
+                s, a = self.alloc.alloc(c, side, avoid=used)
+                used.add(s)
+                wloc[(kt, "q", i, nt)] = (s, a)
+                self.preload(c, s, a, wq, (kt * V // 2 + i, nt))
+
+    def install_fp4_tile(self, c, p, kt, nt, wloc):
+        V = self.V
+        for blk in range(V // NVFP4_BLOCK):
+            sc = self.emit(ReadOp(*wloc[(kt, "s", blk, nt)], V, chip=c)).res
+            for j in range(NVFP4_BLOCK // 2):
+                i = blk * NVFP4_BLOCK // 2 + j
+                rd = self.emit(ReadOp(*wloc[(kt, "q", i, nt)], V, chip=c)).res
+                self.emit(Install4Op(rd, sc, p, 2 * i, chip=c))
+        self.emit(ActivateOp(p, chip=c))
+
     def lower_matmul(self, n):
         t, V = self.t, self.V
         x, out = self.acts[n.ins[0]], self.acts[n.res]
-        K, N = _shape(n.mm.inputs[1])
+        K, N = _shape(mm_x(n.mm))[1], _shape(n.res)[1]
         KT, NT = cdiv(K, V), cdiv(N, V)
-        wname = self.names[n.mm.inputs[1]]
+        wname = self.names[mm_w(n.mm)[0]]
         fn = "requant_relu" if n.op.relu is not None else "requant"
         scale = n.op.scale.value.data if isinstance(n.op, RequantOp) else 1.0
+        fp4 = isinstance(n.mm, MatmulNvfp4Op)
         wloc = {}
         work = defaultdict(list)
         for nt in range(NT):
             c, p = self.chip_plane(n, nt)
             for kt in range(KT):
                 work[(c, p)].append((nt, kt))
+                if fp4:
+                    self.place_fp4_tile(n, c, p, kt, nt, wloc)
+                    continue
                 for r in range(V):
                     s, a = self.alloc.alloc(c, t.plane_side(p))
                     wloc[(kt, r, nt)] = (s, a)
@@ -557,11 +599,15 @@ class _Lowerer:
                     self.preload(c, s, a, self.names[v], (nt,), byte=byte)
                 planes[(nt, key)] = locs
         pc = getattr(n, "scales", None) is not None
-        xf, wf, fo = fmt_of(n.mm.inputs[0]), fmt_of(n.mm.inputs[1]), fmt_of(n.res)
+        xf, fo = fmt_of(mm_x(n.mm)), fmt_of(n.res)
+        wf = "nvfp4" if fp4 else fmt_of(mm_w(n.mm)[0])
         ush = UNIT_SHIFT[xf] + UNIT_SHIFT[wf]
         for (c, p), (nt, kt) in self.interleave(work):
             side = t.plane_side(p)
-            self.install_tile(c, p, lambda r: wloc[(kt, r, nt)], fmt=wf)
+            if fp4:
+                self.install_fp4_tile(c, p, kt, nt, wloc)
+            else:
+                self.install_tile(c, p, lambda r: wloc[(kt, r, nt)], fmt=wf)
             for b in range(x.B):
                 xr = self.emit(ReadOp(*x.loc[(c, side, b, kt)], V, chip=c))
                 if kt < KT - 1:

@@ -196,6 +196,18 @@ class ShuffleOp(IRDLOperation):
 
 
 @irdl_op_definition
+class MatmulNvfp4Op(IRDLOperation):
+    """NVFP4 权重的矩阵乘(结果是精确的实数累加值,与 linalg.matmul 一样后接 tsp.requant_pc):
+        wq: [K/2, N] int8,每个字节装两行 FP4(E2M1)码字:低 4 位 = 第 2i 行,高 4 位 = 第 2i+1 行
+        ws: [K/16, N] E4M3,沿 K 每 16 行一个块 scale;W[k, n] = e2m1(wq) · ws[k/16, n](全局 scale 并进 requant)"""
+    name = "tsp.matmul_nvfp4"
+    x = operand_def(TensorType)
+    wq = operand_def(TensorType)
+    ws = operand_def(TensorType)
+    res = result_def(TensorType)
+
+
+@irdl_op_definition
 class SparseAttentionOp(IRDLOperation):
     """稀疏注意力(DeepSeek V3.2 DSA / V4 CSA):tsp.topk_index 选出的 k 个压缩 KV 行 + 窗口 cache + 新 token 一起做注意力。
     参与注意力的位置依次是 [ck[sel[0..k-1]] | k_cache | k_new],mask: [B, k + Lc + B];K、V 都取同一张量(MQA)。
@@ -397,6 +409,20 @@ class InstallOp(_Isa):
 
 
 @irdl_op_definition
+class Install4Op(_Isa):
+    """NVFP4:一个向量(320 字节 = 640 个 FP4 码字)装两行(row、row+1),乘上该 16 行块的 E4M3 scale 向量。
+    只占一个装权重口 —— 装权重带宽按向量计,所以 FP4 的装载速度是 8 位权重的两倍。"""
+    name = "tsp.install4"
+    val = operand_def(VectorType)
+    scale = operand_def(VectorType)
+    plane = prop_def(IntegerAttr)
+    row = prop_def(IntegerAttr)
+
+    def __init__(self, val, scale, plane, row, chip=0):
+        super().__init__(operands=[val, scale], properties=_props(chip, plane=plane, row=row))
+
+
+@irdl_op_definition
 class ActivateOp(_Isa):
     """交换影子缓冲与工作缓冲(双缓冲):装好的权重从这一拍起生效。"""
     name = "tsp.activate"
@@ -568,7 +594,7 @@ class RecvOp(_Isa):
         super().__init__(operands=[msg], properties=_props(chip, link=link), result_types=[vec(i8, vl)])
 
 
-ISA_OPS = (ReadOp, ReadIndOp, WriteOp, InstallOp, ActivateOp, MatvecOp, MatvecOutOp, VxmOp,
+ISA_OPS = (ReadOp, ReadIndOp, WriteOp, InstallOp, Install4Op, ActivateOp, MatvecOp, MatvecOutOp, VxmOp,
            RouteOp, SendOp, RecvOp, TLoadOp, TEmitOp, PermOp)
-TSP = Dialect("tsp", [RequantOp, RequantPcOp, RopeOp, AddOp, LutOp, MulOp, RmsNormOp, AttentionOp, SparseAttentionOp, ShuffleOp, TopkIndexOp, Conv1dOp, GdnOp, MoeFfnOp,
+TSP = Dialect("tsp", [RequantOp, RequantPcOp, RopeOp, AddOp, LutOp, MulOp, RmsNormOp, AttentionOp, MatmulNvfp4Op, SparseAttentionOp, ShuffleOp, TopkIndexOp, Conv1dOp, GdnOp, MoeFfnOp,
                       ProgramOp, PreloadOp, OutputOp, *ISA_OPS], [LinkType])
