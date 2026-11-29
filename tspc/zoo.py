@@ -1,0 +1,269 @@
+"""模型库:直接读 HuggingFace 的 config.json,把 DeepSeek V3 ~ V4.1、Qwen3 ~ 3.8(dense / MoE / 混合线性注意力)
+统一拆成“每层 = 注意力块 + FFN 块”,在 TSP 性能模型上估算参数量、SRAM 需求和 decode 速度。
+
+支持的结构
+  注意力:GQA / MQA;MLA(DeepSeek V3,decode 时用吸收形式,KV cache 只存 576 维潜向量);
+          DSA(V3.2,indexer 选 top-k 个位置);V4 的压缩注意力(CSA:先压缩 4 倍再由 indexer 选 top-k;
+          HCA:压缩 128 倍;均带 128 的滑动窗口);Gated DeltaNet(Qwen3-Next / 3.5 / 3.6 / 3.8 的线性注意力,
+          固定大小的递推状态)
+  FFN:dense SwiGLU;MoE(路由专家 top-k + 共享专家;batch 为 B 时被激活的不同专家数取期望)
+标 [近似] 的地方:配置里给了超参数但公开资料没有给出精确计算图的部分(V4 / V4.1 的 O-LoRA 分组方式、压缩器、
+hyper-connection、Engram;Qwen3.8 的 n-gram 嵌入等)。Engram / n-gram 表放在 host 内存里查表,不计入片上 SRAM。
+"""
+import json
+import math
+from dataclasses import dataclass, field
+
+from .perfmodel import Layer, attn_cycles, chain_cycles, cdiv
+from .target import Target
+
+
+@dataclass
+class AttnSpec:
+    kind: str                 # gqa | mla | csa | hca | swa | gdn
+    weights: list             # [(K, N, groups)] 投影矩阵
+    q_heads: int = 0
+    kv_heads: int = 1
+    head_dim: int = 0
+    kv_bytes_per_token: float = 0.0        # 每个位置在本层 KV cache 里占的字节(FP8)
+    attended: object = None                # 函数 ctx -> 实际参与注意力的位置数
+    state_bytes: float = 0.0               # 线性注意力的递推状态(每条序列)
+    indexer_positions: object = None       # 函数 ctx -> indexer 需要扫描的位置数
+
+
+@dataclass
+class FfnSpec:
+    kind: str                 # dense | moe
+    d: int
+    inter: int = 0
+    experts: int = 0
+    topk: int = 0
+    shared_inter: int = 0
+    expert_bpw: float = 1.0   # 专家权重每个参数的字节数(FP4 约 0.53,含块 scale)
+
+
+@dataclass
+class ModelSpec:
+    name: str
+    d: int
+    vocab: int
+    layers: list = field(default_factory=list)       # [(AttnSpec, FfnSpec)]
+    notes: list = field(default_factory=list)
+    host_params: float = 0.0                         # 放在 host 的查表参数(Engram / n-gram 嵌入)
+
+    # ---------- 参数量 ----------
+    def params(self):
+        """返回 (总参数, 每 token 激活参数),不含 host 查表参数。"""
+        tot = 2 * self.d * self.vocab                # embedding + lm_head
+        act = self.d * self.vocab                    # decode 时只有 lm_head 参与矩阵乘
+        for a, f in self.layers:
+            w = sum(K * N // g for K, N, g in a.weights)
+            tot += w
+            act += w
+            if f.kind == "dense":
+                tot += 3 * self.d * f.inter
+                act += 3 * self.d * f.inter
+            else:
+                e = 3 * self.d * f.inter
+                tot += f.experts * e + 3 * self.d * f.shared_inter + self.d * f.experts
+                act += f.topk * e + 3 * self.d * f.shared_inter + self.d * f.experts
+        return tot, act
+
+    def layer_bytes(self, a, f, expert_bpw):
+        b = sum(K * N // g for K, N, g in a.weights)
+        if f.kind == "dense":
+            return b + 3 * self.d * f.inter
+        return b + f.experts * 3 * self.d * f.inter * expert_bpw + 3 * self.d * f.shared_inter
+
+    def weight_bytes(self, expert_bpw=None):
+        """片上权重字节:dense 部分 FP8(1 B/参数);专家按 expert_bpw(默认用配置里的格式)。"""
+        return 2 * self.d * self.vocab + sum(
+            self.layer_bytes(a, f, f.expert_bpw if expert_bpw is None else expert_bpw) for a, f in self.layers)
+
+    def seq_bytes(self, ctx):
+        """一条序列的 KV cache + 线性注意力状态(字节)。"""
+        return sum(a.kv_bytes_per_token * ctx + a.state_bytes for a, _ in self.layers)
+
+
+# ======================= 解析 config.json =======================
+def _get(c, *keys, default=None):
+    for k in keys:
+        if k in c and c[k] is not None:
+            return c[k]
+    return default
+
+
+def _moe(c, d, expert_bpw=1.0):
+    E = _get(c, "n_routed_experts", "num_experts", default=0)
+    if not E:
+        return None
+    inter = c["moe_intermediate_size"]
+    shared = _get(c, "shared_expert_intermediate_size", default=None)
+    if shared is None:
+        shared = _get(c, "n_shared_experts", default=0) * inter
+    return FfnSpec("moe", d, inter, E, c["num_experts_per_tok"], shared, expert_bpw)
+
+
+def parse(c: dict, name: str = "") -> ModelSpec:
+    c = {**c, **c.get("text_config", {})}
+    mt = c.get("model_type", "")
+    d, L, V = c["hidden_size"], c["num_hidden_layers"], c["vocab_size"]
+    m = ModelSpec(name or mt, d, V)
+    if mt in ("deepseek_v3", "deepseek_v32"):
+        H, ql, kl = c["num_attention_heads"], c["q_lora_rank"], c["kv_lora_rank"]
+        nope, rope, vh = c["qk_nope_head_dim"], c["qk_rope_head_dim"], c["v_head_dim"]
+        # MLA decode 吸收形式:q 经 W_UK 吸收进 512 维潜空间,输出经 W_UV 从潜空间映射回来
+        w = [(d, ql, 1), (ql, H * (nope + rope), 1), (H * nope, H * kl, H), (d, kl + rope, 1),
+             (H * kl, H * vh, H), (H * vh, d, 1)]
+        topk = c.get("index_topk")
+        if topk:                                    # V3.2 DSA:indexer 扫全部位置,选 top-k
+            w += [(ql, c["index_n_heads"] * c["index_head_dim"], 1), (d, c["index_head_dim"], 1)]
+            m.notes.append(f"DSA:indexer 每 token 扫描全部上下文,注意力只算 top-{topk} 个位置")
+        a = AttnSpec("mla", w, H, 1, kl + rope, kv_bytes_per_token=kl + rope,
+                     attended=(lambda ctx, k=topk: min(ctx, k)) if topk else (lambda ctx: ctx),
+                     indexer_positions=(lambda ctx: ctx) if topk else None)
+        moe = _moe(c, d)
+        nd = c.get("first_k_dense_replace", 0)
+        for l in range(L):
+            m.layers.append((a, FfnSpec("dense", d, c["intermediate_size"]) if l < nd else moe))
+        m.notes.append(f"MLA:KV cache 每位置 {kl + rope} 维潜向量(所有 head 共享)")
+    elif mt in ("deepseek_v4", "deepseek_v41_text"):
+        H, hd, ql, ol, og = c["num_attention_heads"], c["head_dim"], c["q_lora_rank"], c["o_lora_rank"], c["o_groups"]
+        win, topk = c["sliding_window"], c["index_topk"]
+        # [近似] O-LoRA 分组:H·hd 按 o_groups 分组各自降到 o_lora/o_groups,再合起来映射回 d
+        base = [(d, ql, 1), (ql, H * hd, 1), (d, hd, 1), (H * hd, ol, og), (ol, d, 1)]
+        ratios = c["compress_ratios"]
+        if isinstance(ratios, dict):
+            seq = [int(r) for r, n in ratios.items() for _ in range(n)]
+        else:
+            seq = list(ratios)
+        seq = sorted(seq, key=lambda r: (r != 0,))[:L]       # [近似] 比例为 0 的层(滑动窗口)放在最前
+        kv_src = set(c.get("kv_source_layer_ids") or range(L))
+        moe = _moe(c, d, 0.53 if c.get("expert_dtype") == "fp4" or mt == "deepseek_v41_text" else 1.0)
+        ratio_of = {0: 0, 1: 4, 2: 128} if mt == "deepseek_v41_text" else {r: r for r in (0, 4, 128)}
+        for l in range(L):
+            r = ratio_of.get(seq[l], seq[l]) if l < len(seq) else 4
+            own_kv = l in kv_src or not c.get("kv_source_layer_ids")
+            if r == 0:
+                a = AttnSpec("swa", base, H, 1, hd, kv_bytes_per_token=0, attended=lambda ctx, w=win: min(ctx, w))
+                a.state_bytes = win * hd
+            elif r == 4:
+                w_ = base + [(ql, c["index_n_heads"] * c["index_head_dim"], 1), (d, c["index_head_dim"], 1)]
+                a = AttnSpec("csa", w_, H, 1, hd, kv_bytes_per_token=(hd / 4 if own_kv else 0) + c["index_head_dim"] / 4,
+                             attended=lambda ctx, k=topk, w=win: min(ctx // 4, k) + min(ctx, w),
+                             indexer_positions=lambda ctx: ctx // 4)
+            else:
+                a = AttnSpec("hca", base, H, 1, hd, kv_bytes_per_token=hd / r if own_kv else 0,
+                             attended=lambda ctx, r=r, w=win: ctx // r + min(ctx, w))
+            m.layers.append((a, moe))
+        m.notes.append(f"压缩注意力:{seq.count(0) if 0 in seq else 0} 层滑动窗口 / CSA(4 倍压缩 + top-{topk})/ HCA(128 倍压缩)")
+        if c.get("hc_mult"):
+            m.notes.append(f"[近似] hyper-connection ×{c['hc_mult']}:残差流变宽,混合矩阵很小,计算忽略")
+        if c.get("engram_num_embeddings"):
+            m.host_params = sum(c["engram_num_embeddings"]) * c["engram_head_dim"]
+            m.notes.append(f"Engram 记忆约 {m.host_params / 1e9:.0f}B 参数,放 host 内存查表")
+        if c.get("kv_source_layer_ids"):
+            m.notes.append(f"跨层共享 KV:只有 {len(kv_src)} 层自己算 KV")
+        if c.get("dspark_block_size"):
+            m.notes.append(f"自带 DSpark drafter:块大小 {c['dspark_block_size']},{c['dspark_n_routed_experts']} 专家取 "
+                           f"{c['dspark_num_experts_per_tok']}")
+    else:   # Qwen3 / Qwen3-Next / Qwen3.5 / 3.6 / 3.8
+        H, KVH = c["num_attention_heads"], c["num_key_value_heads"]
+        hd = _get(c, "head_dim", default=d // H)
+        gate = 2 if (c.get("attn_output_gate") or c.get("output_gate_type") or mt in ("qwen3_next",)) else 1
+        full = [(d, H * hd * gate, 1), (d, KVH * hd, 1), (d, KVH * hd, 1), (H * hd, d, 1)]
+        types = c.get("layer_types")
+        if types is None:
+            iv = c.get("full_attention_interval")
+            types = [("full_attention" if (l + 1) % iv == 0 else "linear_attention") if iv else "full_attention"
+                     for l in range(L)]
+        budget = c.get("indexer_budget")
+        moe = _moe(c, d)
+        dense = FfnSpec("dense", d, c.get("intermediate_size", 0))
+        for l in range(L):
+            if types[l] == "linear_attention":
+                hk, dk = c["linear_num_key_heads"], c["linear_key_head_dim"]
+                hv, dv = c["linear_num_value_heads"], c["linear_value_head_dim"]
+                w = [(d, 2 * hk * dk + 2 * hv * dv + 2 * hv, 1), (hv * dv, d, 1)]     # q,k,v,z,a,b + 输出投影
+                sb = {"float32": 4, "bfloat16": 2}.get(c.get("mamba_ssm_dtype", "float32"), 4)
+                a = AttnSpec("gdn", w, hv, hk, dk, state_bytes=hv * dk * dv * sb)
+            else:
+                a = AttnSpec("gqa", full, H, KVH, hd, kv_bytes_per_token=2 * KVH * hd,
+                             attended=(lambda ctx, b=budget: min(ctx, b)) if budget else (lambda ctx: ctx),
+                             indexer_positions=(lambda ctx, r=c.get("indexer_compress_ratio", 1): ctx // r) if budget else None)
+            m.layers.append((a, moe or dense))
+        ng = sum(1 for t in types if t == "linear_attention")
+        if ng:
+            m.notes.append(f"Gated DeltaNet {ng} 层 + 全注意力 {L - ng} 层;状态 {c.get('mamba_ssm_dtype', 'float32')}")
+        if c.get("ngram_vocab_size_base"):
+            m.host_params = c["ngram_vocab_size_base"] * d
+            m.notes.append("[近似] n-gram 嵌入表放 host 内存查表")
+    return m
+
+
+# ======================= 在 TSP 上估算 decode =======================
+def layer_chain(m: ModelSpec, t: Target, tp: int, ctx: int, batch: int = 1, expert_bpw=None):
+    """把一层拆成性能模型的 Layer 序列(与 perfmodel.decoder_layers 同一套计时)。"""
+    chain = []
+    for a, f in m.layers:
+        for K, N, g in a.weights:
+            chain.append(Layer(K, N, batch, a.kind, groups=g))
+        if a.kind == "gdn":
+            # 递推状态每个 token 都变:每个 value head 的 dk×dv 状态当作权重装一次,并由 VXM 更新
+            heads = max(1, a.q_heads // tp)
+            rows = heads * a.head_dim
+            upd = heads * a.head_dim * a.head_dim * 4 / (t.vl * t.vxm_alus)
+            chain.append(Layer(0, a.q_heads * 128, batch, "gdn-core",
+                               fixed=rows / (t.n_planes * t.install_rows_per_cycle) + upd + 100))
+        else:
+            NL = a.attended(ctx) + batch
+            J = batch * max(1, a.q_heads // tp)
+            cyc = attn_cycles(t, NL, J)
+            if a.indexer_positions is not None:                 # indexer:每个 token 扫一遍候选位置
+                cyc += a.indexer_positions(ctx) * cdiv(batch * 64, t.vl) + 200
+            chain.append(Layer(0, a.q_heads * a.head_dim, batch, "attn", fixed=cyc))
+        if f.kind == "dense":
+            chain += [Layer(f.d, 2 * f.inter, batch, "gate+up"), Layer(f.inter, f.d, batch, "down")]
+        else:
+            # batch 个 token 各选 topk 个专家:被激活的不同专家数取期望;每个专家只处理分到它的 token
+            U = f.experts * (1 - (1 - f.topk / f.experts) ** batch)
+            Ue = max(1, math.ceil(U))
+            bpe = max(1, math.ceil(batch * f.topk / U))
+            bpw = f.expert_bpw if expert_bpw is None else expert_bpw     # FP4 时一行 320 字节装 640 个权重
+            chain += [Layer(f.d, f.experts, batch, "router"),
+                      Layer(f.d, int(2 * f.inter * Ue * bpw), bpe, "experts gate+up"),
+                      Layer(f.inter * Ue, int(f.d * bpw) * Ue, bpe, "experts down", groups=Ue)]
+            if f.shared_inter:
+                chain += [Layer(f.d, 2 * f.shared_inter, batch, "shared"), Layer(f.shared_inter, f.d, batch, "shared down")]
+    chain.append(Layer(m.d, m.vocab, batch, "lm_head"))
+    return chain
+
+
+def estimate(m: ModelSpec, t: Target = Target(), ctx: int = 8192, tp: int = 8, batch: int = 1, expert_bpw=None):
+    """返回 dict:参数、片上权重、每序列 KV/状态、所需芯片、decode 速度。
+    tp:每个 stage 的最少芯片数;若单层放不下,自动加宽(对 MoE 层相当于专家并行)。
+    expert_bpw:专家权重每参数字节数(None = 按配置;1.0 = FP8;0.53 = FP4 含块 scale)。"""
+    tot, act = m.params()
+    wb = m.weight_bytes(expert_bpw)
+    seq = m.seq_bytes(ctx)
+    per_chip = t.sram_bytes * 0.9
+    biggest = max(m.layer_bytes(a, f, f.expert_bpw if expert_bpw is None else expert_bpw) + a.kv_bytes_per_token * ctx
+                  + a.state_bytes for a, f in m.layers)
+    tp = max(tp, 8 * math.ceil(biggest / per_chip / 8))
+    chips_min = math.ceil((wb + seq) / per_chip)
+    stages = max(1, math.ceil(chips_min / tp))
+    chips = stages * tp
+    L = len(m.layers)
+    chain = layer_chain(m, t, tp, ctx, batch, expert_bpw)
+    per_layer = (len(chain) - 1) / L
+    stage_of = lambda i: min(int(i // (per_layer * math.ceil(L / stages))), stages - 1)    # noqa: E731
+    cyc = chain_cycles(chain, t, chips, tp, stage_of)
+    us = t.cycles_to_us(cyc)
+    return {"name": m.name, "total_B": tot / 1e9, "active_B": act / 1e9, "weights_GB": wb / 1e9,
+            "seq_MB": seq / 1e6, "host_B": m.host_params / 1e9, "chips": chips, "stages": stages, "tp": tp,
+            "us_per_token": us, "tok_s": 1e6 / us, "notes": m.notes}
+
+
+def load(path: str, name: str = "") -> ModelSpec:
+    with open(path, encoding="utf-8") as f:
+        return parse(json.load(f), name)

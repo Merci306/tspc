@@ -112,6 +112,7 @@ class _Scheduler:
         self.mem = defaultdict(lambda: [-1, -1])     # (chip, slice, addr) -> [last_write, last_read]
         self.regs = defaultdict(lambda: {"route": -1, "use": -1})   # (chip, reg)
         self.vacc = defaultdict(lambda: -1)          # (chip, slot) -> 最后一次访问
+        self.macc = defaultdict(lambda: -1)          # (chip, plane, slot) -> 最后一次 matvec(累加必须按程序顺序)
         self.tr = defaultdict(lambda: {"load": -1, "first": -1, "emit": -1})   # (chip, SXM) 转置缓冲
         self.busy = defaultdict(int)
         self.makespan = 0
@@ -155,7 +156,9 @@ class _Scheduler:
             s = self.plane[(ch, op.plane.value.data)]
             return max(s["install"], s["mv"]) + 1
         if isinstance(op, (MatvecOp, MatvecOutOp)):
-            return self.plane[(ch, op.plane.value.data)]["activate"] + 1
+            p, s = op.plane.value.data, op.slot.value.data
+            # 同一个累加器 slot 的 matvec 必须按程序顺序:否则“累加”可能跑到“清零(first)”前面
+            return max(self.plane[(ch, p)]["activate"], self.macc[(ch, p, s)]) + 1
         if isinstance(op, ReadOp):
             return self.mem[(ch, op.slice.data, op.addr.value.data)][0] + 1
         if isinstance(op, ReadIndOp):      # 间接读只访问只读的权重区,只需等索引寄存器就绪
@@ -190,6 +193,8 @@ class _Scheduler:
             self.plane[(ch, op.plane.value.data)]["activate"] = c
         elif isinstance(op, (MatvecOp, MatvecOutOp)):
             s = self.plane[(ch, op.plane.value.data)]; s["mv"] = max(s["mv"], c)
+            k = (ch, op.plane.value.data, op.slot.value.data)
+            self.macc[k] = max(self.macc[k], c)
         elif isinstance(op, ReadOp):
             m = self.mem[(ch, op.slice.data, op.addr.value.data)]; m[1] = max(m[1], c)
         elif isinstance(op, ReadIndOp):

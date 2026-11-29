@@ -144,6 +144,7 @@ class _Lowerer:
         self.alloc = SramAllocator(t)
         self.preloads, self.outputs = [], []
         self.vslot = 0
+        self.plane_rr = 0
 
     # ---------------- 工具 ----------------
     def emit(self, op):
@@ -161,8 +162,10 @@ class _Lowerer:
                     yield k, work[k][i]
 
     def chip_plane(self, node, nt):
+        """第 nt 个输出列 tile 放在哪颗芯片的哪个 plane。plane 编号从 node.plane0 开始轮转:
+        各层接着上一层往下排,东西两侧的 SRAM 占用和装权重负载才会均衡。"""
         tp = len(node.chips)
-        return node.chips[nt % tp], (nt // tp) % self.t.n_planes
+        return node.chips[nt % tp], (getattr(node, "plane0", 0) + nt // tp) % self.t.n_planes
 
     # ---------------- 主流程 ----------------
     def run(self, f: func.FuncOp) -> ProgramOp:
@@ -279,6 +282,9 @@ class _Lowerer:
             n.chips = list(range(cur * self.tp, cur * self.tp + self.tp))
             if n.kind == "moe" and self.tp > 1:
                 n.chips = n.chips[:1]          # MoE 层目前放在 stage 的第一颗芯片上
+            if n.kind == "matmul":             # plane 轮转起点接着上一个矩阵乘
+                n.plane0 = self.plane_rr % self.t.n_planes
+                self.plane_rr += cdiv(cdiv(_shape(n.mm.inputs[1])[1], self.V), self.tp)
 
     def analyze_needs(self, nodes, rets):
         t = self.t

@@ -38,8 +38,8 @@ def main():
     c = compile_mlir(text, t, a.chips, a.tp)
     t1 = time.time()
     print(f"[编译] {c.sched.summary(t)}  (编译耗时 {t1 - t0:.2f}s)")
-    print(f"[SRAM] 占用 {c.program.attributes['sram_bytes_used'].value.data / 1e6:.2f} MB / {t.sram_bytes / 1e6:.1f} MB")
-    if a.print_isa:
+    print(f"[SRAM] 占用 {c.sram_bytes / 1e6:.2f} MB / {t.sram_bytes / 1e6:.1f} MB")
+    if a.print_isa and c.module is not None:
         print(c.isa_text(a.print_isa))
     inputs = random_inputs(text, a.seed)
     outs, st = run(c, inputs)

@@ -180,10 +180,13 @@ def lut(x, table) -> np.ndarray:
     return t[np.asarray(x, np.int16) + 128]
 
 
-def make_lut(fn, scale_in: float, scale_out: float) -> list[int]:
-    """把任意标量函数做成 int8->int8 查找表:y_q = clip(rint(fn(x_q*scale_in)/scale_out))。"""
-    xs = np.arange(-128, 128, dtype=np.float64) * scale_in
-    return np.clip(np.rint(fn(xs) / scale_out), -128, 127).astype(np.int8).tolist()
+def make_lut(fn, scale_in: float, scale_out: float, fa: str = "i8", fo: str = "i8") -> list[int]:
+    """把任意标量函数做成 8 位码字 -> 8 位码字的查找表:表的第 i 项对应码字 i-128。
+    y = encode(fn(decode(x)·scale_in) / scale_out)。"""
+    codes = (np.arange(256) - 128).astype(np.int8)
+    with np.errstate(over="ignore"):
+        ys = fn(decode(codes, fa) * scale_in) / scale_out
+    return encode(ys, fo).tolist()
 
 
 def route(logits, k: int, n_experts: int, scale: float):

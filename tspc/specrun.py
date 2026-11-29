@@ -12,11 +12,12 @@ import numpy as np
 
 from .driver import compile_mlir, reference_all, run
 from .models import LMConfig, lm_text
+from .numerics import decode
 from .target import Target
 
 
 def argmax(v) -> int:
-    return int(np.argmax(np.asarray(v, np.int16)))          # 并列取下标小的
+    return int(np.argmax(np.asarray(v, np.float64)))        # 并列取下标小的(v 是解码后的实数)
 
 
 class ToyModel:
@@ -95,7 +96,8 @@ class LM:
             self.calls += 1
         ks = [out[f"out{1 + 2 * l}"] for l in range(self.L)]
         vs = [out[f"out{2 + 2 * l}"] for l in range(self.L)]
-        return out["out"], ks, vs
+        logits = decode(out["out"], getattr(self.m, "logits_fmt", "i8"))   # 码字 -> 实数,再取 argmax
+        return logits, ks, vs
 
     def append(self, ks, vs, rows):
         for i in rows:

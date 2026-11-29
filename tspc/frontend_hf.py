@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .numerics import make_lut, rope_tables
+from .numerics import encode, make_lut, rope_tables
 
 
 @dataclass
@@ -119,15 +119,24 @@ def _qw(w):
     return np.clip(np.rint(wt / s), -127, 127).astype(np.int8), s
 
 
+ACT_TYPE = {"i8": ("i8", 127.0), "e4m3": ("f8E4M3FN", 448.0)}     # 激活格式 -> (MLIR 元素类型, 最大码值)
+
+
 @dataclass
 class QuantLlama:
-    """量化后的模型:mlir(N) 生成程序文本,step_inputs() 生成每步的 x / cos / sin,weights 是静态参数。"""
+    """量化后的模型:mlir(N) 生成程序文本,step_inputs() 生成每步的 x / cos / sin,weights 是静态参数。
+    act_fmt:激活格式。"e4m3"(FP8)能同时表示巨大激活和普通值;"i8" 仅用于对比。"""
     S: LlamaShape
     lmax: int
     weights: dict = field(default_factory=dict)
     act: dict = field(default_factory=dict)      # 激活 scale
     _qs: dict = field(default_factory=dict)      # 每个线性层的 float64 逐通道权重 scale
     emb: np.ndarray = None
+    act_fmt: str = "e4m3"
+
+    @property
+    def logits_fmt(self):
+        return self.act_fmt
 
     @property
     def n_layers(self):
@@ -142,7 +151,7 @@ class QuantLlama:
 
     def step_inputs(self, tokens, positions):
         S = self.S
-        x = np.clip(np.rint(self.emb[list(tokens)] / self.act["h0"]), -127, 127).astype(np.int8)
+        x = encode(self.emb[list(tokens)] / self.act["h0"], self.act_fmt)
         cq, sq = rope_tables(positions, S.heads, S.head_dim, S.theta)
         ck, sk = rope_tables(positions, S.kv_heads, S.head_dim, S.theta)
         return {"x": x, "cos": cq, "sin": sq, "cosk": ck, "sink": sk}
@@ -151,10 +160,11 @@ class QuantLlama:
         S, a = self.S, self.act
         L = S.n_layers if n_layers is None else n_layers
         d, H, KVH, hd, F, Vv, kvd, Lm = S.d, S.heads, S.kv_heads, S.head_dim, S.ffn, S.vocab, S.kvd, self.lmax
-        T = lambda n, e="i8": f"tensor<{N}x{n}x{e}>"          # noqa: E731
+        AT = ACT_TYPE[self.act_fmt][0]
+        T = lambda n, e=AT: f"tensor<{N}x{n}x{e}>"            # noqa: E731   激活默认用 act_fmt
         body, cnt = ["  %c0 = arith.constant 0 : i32"], [0]
-        args = [f"%x: {T(d)}", f"%mask: tensor<{N}x{Lm + N}xi8>", f"%cos: {T(H * hd)}", f"%sin: {T(H * hd)}",
-                f"%cosk: {T(kvd)}", f"%sink: {T(kvd)}"]
+        args = [f"%x: {T(d)}", f"%mask: tensor<{N}x{Lm + N}xi8>", f"%cos: {T(H * hd, 'i8')}", f"%sin: {T(H * hd, 'i8')}",
+                f"%cosk: {T(kvd, 'i8')}", f"%sink: {T(kvd, 'i8')}"]
 
         def fresh(p):
             cnt[0] += 1
@@ -185,7 +195,8 @@ class QuantLlama:
 
         def rope(x, D, c, s):
             y = fresh("p")
-            body.append(f'  {y} = "tsp.rope"({x}, %{c}, %{s}) <{{head_dim = {hd} : i64}}> : ({T(D)}, {T(D)}, {T(D)}) -> {T(D)}')
+            body.append(f'  {y} = "tsp.rope"({x}, %{c}, %{s}) <{{head_dim = {hd} : i64}}> : '
+                        f"({T(D)}, {T(D, 'i8')}, {T(D, 'i8')}) -> {T(D)}")
             return y
 
         h, kv_out = "%x", []
@@ -197,18 +208,19 @@ class QuantLlama:
             k = rope(lin(an, d, f"k{P}", kvd), kvd, "cosk", "sink")
             v = lin(an, d, f"v{P}", kvd)
             att = fresh("att")
+            cache = f"tensor<{Lm}x{kvd}x{AT}>"
             body.append(f'  {att} = "tsp.attention"({q}, %kc{P}, %vc{P}, {k}, {v}, %mask) <{{heads = {H} : i64, '
                         f'kv_heads = {KVH} : i64, head_dim = {hd} : i64, '
                         f'scale_qk = {a[f"q{l}"] * a[f"k{l}"] / math.sqrt(hd):.10e} : f64, '
                         f'scale_out = {a[f"v{l}"] / (127.0 * a[f"att{l}"]):.10e} : f64}}> : '
-                        f'({T(H * hd)}, tensor<{Lm}x{kvd}xi8>, tensor<{Lm}x{kvd}xi8>, {T(kvd)}, {T(kvd)}, '
+                        f'({T(H * hd)}, {cache}, {cache}, {T(kvd)}, {T(kvd)}, '
                         f'tensor<{N}x{Lm + N}xi8>) -> {T(H * hd)}')
-            args += [f"%kc{P}: tensor<{Lm}x{kvd}xi8>", f"%vc{P}: tensor<{Lm}x{kvd}xi8>"]
+            args += [f"%kc{P}: {cache}", f"%vc{P}: {cache}"]
             o = lin(att, H * hd, f"o{P}", d)
             h = add(h, o, sh / a[f"hm{l}"], a[f"o{l}"] / a[f"hm{l}"])
             m = norm(h, f"n2{P}", a[f"hm{l}"], a[f"hm{l}"] * self.weights[f"n2{P}s"] / a[f"m{l}"])
             g, u = lin(m, d, f"g{P}", F), lin(m, d, f"u{P}", F)
-            silu = make_lut(lambda t: t / (1 + np.exp(-t)), a[f"g{l}"], a[f"sg{l}"])
+            silu = make_lut(lambda t: t / (1 + np.exp(-t)), a[f"g{l}"], a[f"sg{l}"], self.act_fmt, self.act_fmt)
             sg, gu = fresh("sg"), fresh("gu")
             body.append(f'  {sg} = "tsp.lut"({g}) <{{table = array<i8: {", ".join(map(str, silu))}>}}> : ({T(F)}) -> {T(F)}')
             body.append(f'  {gu} = "tsp.mul"({sg}, {u}) <{{scale = {a[f"sg{l}"] * a[f"u{l}"] / a[f"gu{l}"]:.10e} : f64}}> '
@@ -225,12 +237,13 @@ class QuantLlama:
                 + "\n".join(body) + "\n}\n")
 
 
-def quantize(S: LlamaShape, W, calib_tokens, lmax=64, n_layers=None) -> QuantLlama:
-    """在 calib_tokens 上跑 float 前向做校准,再把权重量化。n_layers 可截断(早退式 drafter 用目标模型的前几层)。"""
+def quantize(S: LlamaShape, W, calib_tokens, lmax=64, act_fmt="e4m3") -> QuantLlama:
+    """在 calib_tokens 上跑 float 前向做校准,再把权重量化(int8 逐通道);激活格式默认 FP8 E4M3。"""
     rec = {}
     float_forward(S, W, calib_tokens, rec)
-    act = {k: max(v, 1e-6) / 127.0 for k, v in rec.items()}
-    qm = QuantLlama(S, lmax, act=act, emb=W["emb"].astype(np.float64))
+    qmax = ACT_TYPE[act_fmt][1]
+    act = {k: max(v, 1e-6) / qmax for k, v in rec.items()}
+    qm = QuantLlama(S, lmax, act=act, emb=W["emb"].astype(np.float64), act_fmt=act_fmt)
     w = qm.weights
     for l in range(S.n_layers):
         P = f"L{l}"

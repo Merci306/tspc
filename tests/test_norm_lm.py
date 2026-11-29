@@ -7,9 +7,10 @@ from tspc.driver import reference_all
 from tspc.models import LMConfig, causal_mask, lm_text, lm_weights, rmsnorm_text
 
 
-@pytest.mark.parametrize("B,D", [(2, 640), (3, 500)])
-def test_rmsnorm(B, D):
-    text = rmsnorm_text(B, D)
+@pytest.mark.parametrize("B,D,fmt", [(2, 640, "i8"), (3, 500, "i8"), (6, 768, "i8"), (6, 768, "f8E4M3FN")])
+def test_rmsnorm(B, D, fmt):
+    """(6, 768) 覆盖过一个真实 bug:同一累加器 slot 的多次 matvec 被乱序调度(需要 3 个 tile、多个 token 才会触发)。"""
+    text = rmsnorm_text(B, D).replace(f"tensor<{B}x{D}xi8>", f"tensor<{B}x{D}x{fmt}>")
     c = compile_mlir(text)
     x = random_inputs(text, seed=D)
     out, st = run(c, x)

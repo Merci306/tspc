@@ -6,6 +6,7 @@
       --emit-->          扁平指令表(Binary)
       --Simulator-->     结果 + 周期数
 """
+import os
 from dataclasses import dataclass
 
 import numpy as np
@@ -39,11 +40,13 @@ def parse(text: str) -> builtin.ModuleOp:
 @dataclass
 class Compiled:
     target: Target
-    module: builtin.ModuleOp      # 调度后的 IR(可打印)
+    module: builtin.ModuleOp      # 调度后的 IR(可打印;从缓存加载时为 None)
     program: ProgramOp
     sched: ScheduleStats
     binary: Binary
     n_chips: int
+    sram_bytes: int = 0
+    from_cache: bool = False
 
     def isa_text(self, limit: int | None = 40) -> str:
         """调度后的 IR;preload 只显示条数,其余按程序顺序显示前 limit 行。"""
@@ -56,13 +59,50 @@ class Compiled:
         return "\n".join(body[:2] + head + body[2:])
 
 
-def compile_mlir(text: str, target: Target = Target(), n_chips: int = 1, tp: int = 1) -> Compiled:
+def _compiler_fingerprint() -> str:
+    """编译器自身源码的哈希:编译器一改,旧缓存自动作废(借鉴 torch_tpu 按二进制版本给缓存分目录)。"""
+    import hashlib
+    h = hashlib.sha256()
+    here = os.path.dirname(__file__)
+    for fn in sorted(os.listdir(here)):
+        if fn.endswith(".py"):
+            with open(os.path.join(here, fn), "rb") as f:
+                h.update(fn.encode() + f.read())
+    return h.hexdigest()[:16]
+
+
+def _cache_path(text, target, n_chips, tp):
+    import dataclasses
+    import hashlib
+    root = os.environ.get("TSPC_CACHE_DIR", os.path.join(os.path.expanduser("~"), ".cache", "tspc"))
+    key = hashlib.sha256(repr((text, dataclasses.astuple(target), n_chips, tp)).encode()).hexdigest()[:32]
+    return os.path.join(root, _compiler_fingerprint(), key + ".pkl")
+
+
+def compile_mlir(text: str, target: Target = Target(), n_chips: int = 1, tp: int = 1, cache: bool | None = None) -> Compiled:
+    """编译。cache=True 时使用持久化编译缓存(键 = 程序文本 + 硬件参数 + 芯片划分 + 编译器源码哈希);
+    默认由环境变量 TSPC_CACHE=1 打开。缓存命中时不含 IR 对象(module / program 为 None)。"""
+    import pickle
+    if cache is None:
+        cache = os.environ.get("TSPC_CACHE", "0") == "1"
+    path = _cache_path(text, target, n_chips, tp) if cache else None
+    if path and os.path.exists(path):
+        with open(path, "rb") as f:
+            d = pickle.load(f)
+        return Compiled(target, None, None, d["sched"], d["binary"], n_chips, d["sram_bytes"], from_cache=True)
     ctx = make_context()
     module = Parser(ctx, text).parse_module()
     LowerToISA(target, n_chips, tp).apply(ctx, module)
     prog = next(o for o in module.ops if isinstance(o, ProgramOp))
     stats = schedule_program(prog, target)
-    return Compiled(target, module, prog, stats, emit(prog), n_chips)
+    c = Compiled(target, module, prog, stats, emit(prog), n_chips, prog.attributes["sram_bytes_used"].value.data)
+    if path:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:                               # 先写临时文件再原子改名,并发编译也安全
+            pickle.dump({"sched": c.sched, "binary": c.binary, "sram_bytes": c.sram_bytes}, f, protocol=5)
+        os.replace(tmp, path)
+    return c
 
 
 def _row(arr, index, V, byte=None):

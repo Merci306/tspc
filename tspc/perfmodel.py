@@ -24,6 +24,7 @@ class Layer:
     B: int = 1             # 该层每个 tile 要过几个向量
     name: str = ""
     fixed: float | None = None   # 不是 matmul 的段(注意力核心):直接给出周期数,输出宽度为 N
+    groups: int = 1              # 块对角:groups 个独立的 (K/groups)×(N/groups) 矩阵(每个 head / 每个专家一块)
 
 
 def attn_cycles(t: Target, NL: int, J: int) -> float:
@@ -56,7 +57,8 @@ def chain_cycles(layers: list[Layer], t: Target, n_chips: int = 1, tp: int = 1,
     for i, ly in enumerate(layers):
         s = stage_of(i)
         chips = list(range(s * tp, s * tp + tp))
-        KT, NT = cdiv(ly.K, V), cdiv(ly.N, V)
+        g = max(1, ly.groups)
+        KT, NT = cdiv(ly.K // g, V), g * cdiv(ly.N // g, V)
         Tt = max(inst, ly.B)
         count = defaultdict(int)
         out_tiles = defaultdict(int)
