@@ -17,7 +17,7 @@ from xdsl.parser import Parser
 
 from . import numerics as nm
 from .dialect import (TSP, AddOp, AttentionOp, LutOp, MoeFfnOp, MulOp, ProgramOp, RequantOp, RequantPcOp,
-                      RmsNormOp, RopeOp, ShuffleOp)
+                      RmsNormOp, RopeOp, ShuffleOp, Conv1dOp, GdnOp)
 from xdsl.dialects.builtin import Float32Type
 
 from .lowering import LowerToISA, fmt_of
@@ -156,18 +156,34 @@ def run(c: Compiled, inputs: dict, hw: Target | None = None) -> tuple[dict, SimS
             row = np.ones(V, np.int8)
         elif xform is not None and xform.startswith("maskT:"):
             row = _mask_row(np.asarray(inputs[name]), index[0], int(xform.split(":")[1]), V)
+        elif xform is not None and xform.startswith("blk:"):      # 块对角全 1 矩阵的第 r 行(每 dv 个 lane 一块)
+            dv, r = int(xform.split(":")[1]), index[0]
+            row = (np.arange(V) // dv == r // dv).astype(np.int8)
+        elif xform is not None and xform.startswith("hb:"):       # 每个 head 一个值,广播到该 head 的 dv 个 lane
+            row = _row(np.repeat(np.asarray(inputs[name]), int(xform.split(":")[1])), index, V, byte)
+        elif xform is not None and xform.startswith("tile:"):     # 同一个向量在每个 head 上重复
+            row = _row(np.tile(np.asarray(inputs[name]), int(xform.split(":")[1])), index, V, byte)
         else:
             row = _row(np.asarray(inputs[name]), index, V, byte)
         sim.preload(chip, s, a, row)
     stats = sim.run(c.binary)
-    result = {}
-    for chip, s, a, name, (b, tt), shape in c.binary.outputs:
+    result, planes = {}, {}
+    for chip, s, a, name, (b, tt), shape, byte in c.binary.outputs:
+        B, N = shape
+        if byte is not None:                                       # 32 位(float32)结果:4 个字节平面拼回
+            planes.setdefault(name, (shape, {}))[1][(b, tt, byte)] = sim.peek(chip, s, a)
+            continue
         if name not in result:
-            B, N = shape
             result[name] = np.zeros((B, -(-N // V) * V), np.int8)
         result[name][b, tt * V:(tt + 1) * V] = sim.peek(chip, s, a)
-    for chip, s, a, name, idx, shape in c.binary.outputs:
-        result[name] = result[name][:, :shape[1]]
+    for name, arr in list(result.items()):
+        result[name] = arr[:, :next(o[5][1] for o in c.binary.outputs if o[3] == name)]
+    for name, ((B, N), pl) in planes.items():
+        out = np.zeros((B, -(-N // V) * V), np.float32)
+        for (b, tt, byte) in pl:
+            if byte == 0:
+                out[b, tt * V:(tt + 1) * V] = nm.float32_from_planes([pl[(b, tt, j)] for j in range(4)])
+        result[name] = out[:, :N]
     return result, stats
 
 
@@ -176,8 +192,9 @@ def reference(text: str, inputs: dict) -> np.ndarray:
     return reference_all(text, inputs)["out"]
 
 
-def reference_all(text: str, inputs: dict) -> dict:
-    """同上,返回所有返回值:{"out": ..., "out1": ..., ...}(与模拟器输出的命名一致)。"""
+def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
+    """同上,返回所有返回值:{"out": ..., "out1": ..., ...}(与模拟器输出的命名一致)。
+    env_out 不为 None 时,把每个中间值按 SSA 名(去掉 %)存进去,便于逐个中间量排查。"""
     m = parse(text)
     f = next(o for o in m.ops if isinstance(o, func.FuncOp))
     env = {a: np.asarray(inputs[a.name_hint]) for a in f.body.block.args}
@@ -212,11 +229,22 @@ def reference_all(text: str, inputs: dict) -> dict:
                                       F(o.q), F(o.k_cache), F(o.v_cache), F(o.res))
         elif isinstance(o, ShuffleOp):
             env[o.res] = nm.shuffle([env[v] for v in o.ins], list(o.perm.get_values()))
+        elif isinstance(o, Conv1dOp):
+            env[o.res] = nm.conv1d(env[o.x], env[o.hist], env[o.w], o.scale_x.value.data, o.scale_w.value.data,
+                                   o.scale_out.value.data, o.silu is not None, F(o.x), F(o.res))
+        elif isinstance(o, GdnOp):
+            g = lambda x: getattr(o, x).value.data          # noqa: E731
+            env[o.res], env[o.state_out] = nm.gdn(
+                *(env[getattr(o, x)] for x in ("q", "k", "v", "a", "b", "z", "state", "a_log", "dt_bias", "w")),
+                g("heads"), g("kv_heads"), g("dk"), g("dv"), [float(x) for x in o.scales.get_values()],
+                *(F(getattr(o, x)) for x in ("q", "k", "v", "a", "b", "z")), F(o.res))
         elif isinstance(o, MoeFfnOp):
             env[o.res] = nm.moe_ffn(env[o.x], env[o.wg], env[o.w1], env[o.w2], o.k.value.data,
                                     o.scale_gate.value.data, o.scale1.value.data, o.scale2.value.data,
                                     o.relu is not None)
         elif isinstance(o, func.ReturnOp):
+            if env_out is not None:
+                env_out.update({v.name_hint: x for v, x in env.items() if getattr(v, "name_hint", None)})
             out = {}
             for i, v in enumerate(o.arguments):
                 out.setdefault("out" if i == 0 else f"out{i}", env[v])

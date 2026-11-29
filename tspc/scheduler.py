@@ -33,7 +33,8 @@ from .dialect import (
     ReadIndOp, ReadOp, RecvOp, RouteOp, SendOp, TEmitOp, TLoadOp, VxmOp, WriteOp, _i, _ints,
 )
 
-_VACC_FNS = ("gacc", "gout", "smax", "ssum", "sprob", "rms", "rmsmul")     # 使用 VXM 累加器 slot 的函数
+_VACC_FNS = ("gacc", "gout", "smax", "ssum", "sprob", "rms", "rmsmul",
+             "gdn_acc", "gdn_gate", "gdn_mix", "gdn_sq", "gdn_norm", "gdn_upd")     # 使用 VXM 累加器 slot 的函数
 from .target import Target
 
 
@@ -74,6 +75,13 @@ def port_duration(op, t: Target) -> int:
     return t.c2c_ser if isinstance(op, (SendOp, RecvOp)) else 1
 
 
+def port_count(op) -> int:
+    """每拍占用端口的份数:融合 VXM 运算占多个 ALU,其余 1。"""
+    if isinstance(op, VxmOp) and op.alus is not None:
+        return op.alus.value.data
+    return 1
+
+
 def out_latency(op, t: Target) -> int:
     return {ReadOp: t.lat_mem_read, ReadIndOp: t.lat_mem_read, MatvecOutOp: t.lat_mxm,
             VxmOp: t.lat_vxm, RecvOp: t.lat_recv, TEmitOp: t.lat_sxm, PermOp: t.lat_sxm}.get(type(op), 0)
@@ -83,7 +91,7 @@ def value_width(v) -> int:
     """一个值占几条 stream:vector<320 x iN> 占 N/8 条;链路上的值不占 stream。"""
     if isinstance(v.type, LinkType):
         return 0
-    return max(1, v.type.element_type.width.data // 8)
+    return max(1, v.type.element_type.bitwidth // 8)
 
 
 @dataclass
@@ -299,7 +307,7 @@ class _Scheduler:
         for op in group:
             key3 = (chip_of(op), unit_of(op), port_of(op))
             for dc in range(port_duration(op, t_)):
-                need_rel[(key3, rel[op] + dc)] += 1
+                need_rel[(key3, rel[op] + dc)] += port_count(op)
         t0 = max([0] + [self.lower_bound(op) - rel[op] for op in group])
         t, limit = t0, t0 + 200000
         while True:

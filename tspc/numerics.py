@@ -326,6 +326,109 @@ def rmsnorm(x, w, scale_in, scale_out, eps, fa: str = "i8", fo: str = "i8") -> n
     return rms_apply(x, w[None, :], r[:, None], scale_out, fa, fo)
 
 
+# ---------------- Gated DeltaNet / 短卷积(float32;模拟器的 VXM 与参考实现调用同一组函数,保证逐位一致) ----------------
+F32 = np.float32
+
+
+def gdn_val(codes, fmt: str, s: float) -> np.ndarray:
+    """码字 -> 实数(float32)。"""
+    return (decode(codes, fmt) * s).astype(F32)
+
+
+def gdn_acc(prev, kb, qb, S):
+    """第 i 行的归约(按 i = 0, 1, ... 顺序累加):u += k_i·S_i,w += q_i·S_i,|k|² += k_i²,|q|² += q_i²,q·k += q_i·k_i。
+    kb、qb 是第 i 个分量广播到该 head 所有 dv 个 lane 上的值。"""
+    if prev is None:
+        z = np.zeros_like(S, F32)
+        prev = [z, z, z, z, z]
+    u, w, nk, nq, qk = prev
+    return [u + kb * S, w + qb * S, nk + kb * kb, nq + qb * qb, qk + qb * kb]
+
+
+def gdn_gate(a, b, alog, dtb):
+    """α = exp(-exp(A_log)·softplus(a + dt_bias)),β = sigmoid(b)(softplus 阈值 20,同 torch)。"""
+    x = (a + dtb).astype(F32)
+    sp = np.where(x > 20, x, np.log1p(np.exp(np.minimum(x, F32(20))))).astype(F32)
+    alpha = np.exp((-np.exp(alog) * sp).astype(F32)).astype(F32)
+    beta = (1 / (1 + np.exp(-b))).astype(F32)
+    return alpha, beta
+
+
+def gdn_mix(acc, alpha, beta, v, dk: int):
+    """l2norm 化成每个 head 的标量:k̂ = k·rk,q̂ = q·rq;返回 (rk·δ, o)。
+    δ = β·(v - α·k̂ᵀS),o = α·q̂ᵀS + (q̂·k̂)·δ(先衰减再更新,o 用的是更新后的状态)。"""
+    u, w, nk, nq, qk = acc
+    rk = (1 / np.sqrt(nk + F32(1e-6))).astype(F32)
+    rq = (1 / np.sqrt(nq + F32(1e-6)) / np.sqrt(F32(dk))).astype(F32)
+    delta = (beta * (v - alpha * u * rk)).astype(F32)
+    o = (alpha * w * rq + (qk * rq * rk) * delta).astype(F32)
+    return (rk * delta).astype(F32), o
+
+
+def gdn_upd(S, kb, alpha, dsc):
+    """S_i ← α·S_i + k̂_i·δ。"""
+    return (alpha * S + kb * dsc).astype(F32)
+
+
+def gdn_sq(o, s_o: float) -> np.ndarray:
+    """(o/s_o)²/SQ_SCALE 编码成 E4M3,经 MXM 块对角全 1 矩阵求每个 head 的平方和(整数单位精确累加)。"""
+    x = np.asarray(o, np.float64) / s_o
+    return encode(x * x / SQ_SCALE, SQ_FMT)
+
+
+def gdn_norm(o, ms_units, ush: int, z, fz: str, sz: float, w, sw: float, s_o: float, eps: float, dv: int,
+             so: float, fo: str) -> np.ndarray:
+    """门控 RMSNorm:y = o / sqrt(mean_head(o²) + eps) · w · silu(z),编码成输出格式。"""
+    ms = np.asarray(ms_units, np.float64) * 2.0 ** -ush * SQ_SCALE * s_o * s_o / dv
+    zz = decode(z, fz) * sz
+    y = np.asarray(o, np.float64) / np.sqrt(ms + eps) * (np.asarray(w, np.float64) * sw) * (zz / (1 + np.exp(-zz)))
+    return encode(y / so, fo)
+
+
+def conv_apply(rows, wrows, sx: float, sw: float, so: float, silu: bool, fa: str = "i8", fo: str = "i8"):
+    """因果深度卷积的一行输出:Σ_t x_t·w_t(float32,按 t 顺序累加),可选 SiLU,编码成输出格式。"""
+    acc = np.zeros(len(rows[0]), F32)
+    for x, w in zip(rows, wrows):
+        acc = (acc + gdn_val(x, fa, sx) * (np.asarray(w, F32) * F32(sw))).astype(F32)
+    if silu:
+        acc = (acc / (1 + np.exp(-acc))).astype(F32)
+    return encode(np.asarray(acc, np.float64) / so, fo)
+
+
+def conv1d(x, hist, w, sx, sw, so, silu, fa="i8", fo="i8"):
+    xx = np.concatenate([np.asarray(hist), np.asarray(x)], 0)
+    K = w.shape[0]
+    return np.stack([conv_apply([xx[n + t] for t in range(K)], [w[t] for t in range(K)], sx, sw, so, silu, fa, fo)
+                     for n in range(x.shape[0])])
+
+
+def gdn(q, k, v, a, b, z, state, alog, dtb, w, H, KH, dk, dv, sc, fq="i8", fk="i8", fv="i8", fa="i8", fb="i8",
+        fz="i8", fo="i8"):
+    """tsp.gdn 的参考实现(按 token 依次递推),返回 (y [N, H·dv], 新状态 [dk, H·dv] float32)。"""
+    s_q, s_k, s_v, s_a, s_b, s_z, s_w, s_o, s_out, eps = sc
+    grp, lanes = H // KH, H * dv
+    hl = np.arange(lanes) // dv                     # 每个 lane 属于哪个 value head
+    kl = (hl // grp) * dk                           # 对应 key head 的起始 lane
+    S = np.asarray(state, F32).copy()
+    alog_l, dtb_l = np.repeat(np.asarray(alog, F32), dv), np.repeat(np.asarray(dtb, F32), dv)
+    w_l = np.tile(np.asarray(w), H)
+    ush = UNIT_SHIFT[SQ_FMT]
+    out = np.zeros((q.shape[0], lanes), np.int8)
+    for n in range(q.shape[0]):
+        kb = [gdn_val(k[n][kl + i], fk, s_k) for i in range(dk)]
+        qb = [gdn_val(q[n][kl + i], fq, s_q) for i in range(dk)]
+        acc = None
+        for i in range(dk):
+            acc = gdn_acc(acc, kb[i], qb[i], S[i])
+        alpha, beta = gdn_gate(gdn_val(a[n][hl], fa, s_a), gdn_val(b[n][hl], fb, s_b), alog_l, dtb_l)
+        dsc, o = gdn_mix(acc, alpha, beta, gdn_val(v[n], fv, s_v), dk)
+        su = units(gdn_sq(o, s_o), SQ_FMT).reshape(H, dv).sum(1)
+        out[n] = gdn_norm(o, np.repeat(su, dv), ush, z[n], fz, s_z, w_l, s_w, s_o, eps, dv, s_out, fo)
+        for i in range(dk):
+            S[i] = gdn_upd(S[i], kb[i], alpha, dsc)
+    return out, S
+
+
 def moe_ffn(x, wg, w1, w2, k, scale_gate, scale1, scale2, relu):
     """MoE FFN 参考实现,x: [B, D] int8。每个 token 独立路由。"""
     B = x.shape[0]

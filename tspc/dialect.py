@@ -196,6 +196,50 @@ class ShuffleOp(IRDLOperation):
 
 
 @irdl_op_definition
+class Conv1dOp(IRDLOperation):
+    """因果深度卷积(Gated DeltaNet 的短卷积,decode 形式;语义见 numerics.conv_apply):
+        xx = concat(hist, x)(hist 是之前 K-1 个 token 的输入行,由 host 保存);
+        y[n, c] = silu?( Σ_t xx[n+t, c]·scale_x · w[t, c]·scale_w ),编码成输出格式(scale_out)"""
+    name = "tsp.conv1d"
+    x = operand_def(TensorType)          # [N, C]
+    hist = operand_def(TensorType)       # [K-1, C],与 x 同格式同 scale
+    w = operand_def(TensorType)          # [K, C] int8
+    res = result_def(TensorType)
+    scale_x = prop_def(FloatAttr)
+    scale_w = prop_def(FloatAttr)
+    scale_out = prop_def(FloatAttr)
+    silu = opt_prop_def(UnitAttr)
+
+
+@irdl_op_definition
+class GdnOp(IRDLOperation):
+    """Gated DeltaNet 的递推核心 + 门控 RMSNorm(Qwen3-Next / 3.5 的线性注意力;语义见 numerics.gdn)。
+    N 个 token 依次更新状态。状态 S 按 [dk, H·dv] 存放(第 i 行 = 各 head 的 S_h[i, :]),float32。
+        q̂ = l2norm(q)/√dk,k̂ = l2norm(k);β = sigmoid(b);α = exp(-exp(A_log)·softplus(a + dt_bias))
+        S ← α·S;δ = β·(v - k̂ᵀS);S ← S + k̂ ⊗ δ;o = q̂ᵀS
+        y = RMSNorm_head(o)·w·silu(z)(每个 head 在 dv 维上归一化)
+    q, k: [N, KH·dk];v, z: [N, H·dv];a, b: [N, H];A_log, dt_bias: [H] f32;w: [dv] int8"""
+    name = "tsp.gdn"
+    q = operand_def(TensorType)
+    k = operand_def(TensorType)
+    v = operand_def(TensorType)
+    a = operand_def(TensorType)
+    b = operand_def(TensorType)
+    z = operand_def(TensorType)
+    state = operand_def(TensorType)
+    a_log = operand_def(TensorType)
+    dt_bias = operand_def(TensorType)
+    w = operand_def(TensorType)
+    res = result_def(TensorType)
+    state_out = result_def(TensorType)
+    heads = prop_def(IntegerAttr)
+    kv_heads = prop_def(IntegerAttr)
+    dk = prop_def(IntegerAttr)
+    dv = prop_def(IntegerAttr)
+    scales = prop_def(DenseArrayBase)    # f64:[s_q, s_k, s_v, s_a, s_b, s_z, s_w, s_o(o 的量化参考尺度), s_out, eps]
+
+
+@irdl_op_definition
 class MoeFfnOp(IRDLOperation):
     """MoE FFN(语义见 numerics.moe_ffn):
         logits = x·Wg;取 top-k 个专家;g = softmax(logits_sel · scale_gate)
@@ -253,6 +297,7 @@ class OutputOp(_HostIO):
     """运行结束后 host 从 slice[addr] 取回 tensor[index];shape 是张量真实形状(用于去掉 padding)。"""
     name = "tsp.output"
     shape = prop_def(ArrayAttr)
+    byte = opt_prop_def(IntegerAttr)     # 32 位张量(如 float32 状态)的第 byte 个字节平面
 
 
 class _Isa(IRDLOperation):
@@ -289,14 +334,15 @@ class ReadIndOp(_Isa):
 
 @irdl_op_definition
 class WriteOp(_Isa):
-    """从 stream 取一个向量,写进 MEM slice。"""
+    """从 stream 取一个向量,写进 MEM slice。byte = b:值是 32 位向量(占 4 条 stream),只写第 b 个字节平面。"""
     name = "tsp.write"
     val = operand_def(VectorType)
     slice = prop_def(StringAttr)
     addr = prop_def(IntegerAttr)
+    byte = opt_prop_def(IntegerAttr)
 
-    def __init__(self, val, slice_, addr, chip=0):
-        super().__init__(operands=[val], properties=_props(chip, slice=slice_, addr=addr))
+    def __init__(self, val, slice_, addr, chip=0, byte=None):
+        super().__init__(operands=[val], properties=_props(chip, slice=slice_, addr=addr, byte=byte))
 
 
 @irdl_op_definition
@@ -393,6 +439,8 @@ class VxmOp(_Isa):
     fb = opt_prop_def(StringAttr)        # 第二个码字类操作数的格式
     fo = opt_prop_def(StringAttr)        # 输出格式
     ush = opt_prop_def(IntegerAttr)      # 来自 MXM 的整数单位累加值:实数 = 整数 × 2^-ush
+    fs = opt_prop_def(DenseArrayBase)    # 额外的 f64 参数(Gated DeltaNet 等融合运算的各个 scale)
+    alus = opt_prop_def(IntegerAttr)     # 占用的 ALU 数(融合运算 = 多个逐元素运算;省略 = 1)
     res = opt_result_def(VectorType)
 
     def __init__(self, ins, fn, result_type=None, chip=0, **kw):
@@ -484,5 +532,5 @@ class RecvOp(_Isa):
 
 ISA_OPS = (ReadOp, ReadIndOp, WriteOp, InstallOp, ActivateOp, MatvecOp, MatvecOutOp, VxmOp,
            RouteOp, SendOp, RecvOp, TLoadOp, TEmitOp, PermOp)
-TSP = Dialect("tsp", [RequantOp, RequantPcOp, RopeOp, AddOp, LutOp, MulOp, RmsNormOp, AttentionOp, ShuffleOp, MoeFfnOp,
+TSP = Dialect("tsp", [RequantOp, RequantPcOp, RopeOp, AddOp, LutOp, MulOp, RmsNormOp, AttentionOp, ShuffleOp, Conv1dOp, GdnOp, MoeFfnOp,
                       ProgramOp, PreloadOp, OutputOp, *ISA_OPS], [LinkType])

@@ -20,10 +20,10 @@ from xdsl.dialects.builtin import ArrayAttr, IntegerAttr, i8, i64
 from xdsl.dialects.linalg.ops import FillOp, MatmulOp
 from xdsl.passes import ModulePass
 
-from xdsl.dialects.builtin import DenseArrayBase, i32
+from xdsl.dialects.builtin import DenseArrayBase, f32, f64, i32
 
 from .dialect import (
-    ActivateOp, AddOp, AttentionOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, MulOp, OutputOp, PermOp,
+    ActivateOp, AddOp, AttentionOp, Conv1dOp, GdnOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, MulOp, OutputOp, PermOp,
     PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RequantPcOp, RmsNormOp, RopeOp, RouteOp, SendOp, ShuffleOp,
     VxmOp, WriteOp, _i, vec,
 )
@@ -44,6 +44,10 @@ def fmt_of(v) -> str:
 
 def _f(fmt):
     return None if fmt == "i8" else fmt
+
+
+def _farr(xs):
+    return DenseArrayBase.from_list(f64, [float(x) for x in xs])
 from .lower_attention import attn_needs, lower_attention
 from .target import Target
 
@@ -169,13 +173,19 @@ def collect_nodes(f):
             nodes.append(Node("norm", o, [o.x], o.res))
         elif isinstance(o, ShuffleOp):
             nodes.append(Node("shuffle", o, list(o.ins), o.res))
+        elif isinstance(o, Conv1dOp):
+            nodes.append(Node("conv", o, [o.x], o.res))
+        elif isinstance(o, GdnOp):
+            n = Node("gdn", o, [o.q, o.k, o.v, o.a, o.b, o.z], o.res)
+            n.extra = [o.state_out]                 # 第二个结果:更新后的 float32 状态(原地更新,host 取回)
+            nodes.append(n)
         elif isinstance(o, func.ReturnOp):
             rets = list(o.arguments)
         else:
             raise LoweringError(f"不支持的 op: {o.name}")
     if pending:
         raise LoweringError("linalg.matmul 后面必须跟 tsp.requant")
-    produced = {n.res for n in nodes}
+    produced = {n.res for n in nodes} | {v for n in nodes for v in getattr(n, "extra", ())}
     if any(r not in produced for r in rets):
         raise LoweringError("返回值必须是某个算子的结果(不能直接返回函数参数)")
     return nodes, rets
@@ -191,6 +201,10 @@ def weight_operands(n):
         return [n.op.k_cache, n.op.v_cache, n.op.mask]
     if n.kind == "norm":
         return [n.op.w]
+    if n.kind == "conv":
+        return [n.op.hist, n.op.w]
+    if n.kind == "gdn":
+        return [n.op.state, n.op.a_log, n.op.dt_bias, n.op.w]
     return []
 
 
@@ -226,6 +240,7 @@ class _Lowerer:
         self.cur_src = 0
         self.ph = {}                 # 占位地址 -> (chip, slice, 入口地址)
         self.frame = {}              # (chip, slice) -> 本段占用的地址数(帧大小)
+        self.extra_out = {}          # 非激活结果 -> [(chip, slice, addr, index, byte, shape)](按字节平面取回)
 
     # ---------------- 工具 ----------------
     def emit(self, op):
@@ -287,7 +302,7 @@ class _Lowerer:
             act = Act(ret_name.get(n.res, f"t{len(self.acts)}"), B, N)
             if n.kind == "matmul":
                 act.prod = (lambda node: lambda nt: self.chip_plane(node, nt)[0])(n)
-            elif n.kind in ("moe", "attn", "norm", "rope", "shuffle"):
+            elif n.kind in ("moe", "attn", "norm", "rope", "shuffle", "conv", "gdn"):
                 act.prod = (lambda c: lambda nt: c)(n.chips[0])
             else:
                 act.prod = (lambda node: lambda tt: node.chips[tt % len(node.chips)])(n)
@@ -306,6 +321,11 @@ class _Lowerer:
             self.patch_carry()
 
         for r, name in ret_name.items():
+            if r in self.extra_out:                    # 32 位结果(如 Gated DeltaNet 的状态):按字节平面取回
+                for (c, s, a, index, byte, shape) in self.extra_out[r]:
+                    self.outputs.append(OutputOp(s, a, name, index, chip=c, byte=byte,
+                                                 shape=ArrayAttr([IntegerAttr(x, i64) for x in shape])))
+                continue
             out = self.acts[r]
             for b in range(out.B):
                 for tt in range(out.T):
@@ -351,6 +371,12 @@ class _Lowerer:
                 for b in range(x.B):
                     for tt in range(x.T):
                         x.needs[(b, tt)].add((n.chips[0], "W"))
+            if n.kind in ("conv", "gdn"):          # 激活输入都在西侧(gdn 的 q、k、a、b 经 SXM_W 广播)
+                for v in n.ins:
+                    a = self.acts[v]
+                    for b in range(a.B):
+                        for tt in range(a.T):
+                            a.needs[(b, tt)].add((n.chips[0], "W"))
             if n.kind == "shuffle":                # 各输入都在西侧,经 SXM_W 置换
                 for v in n.ins:
                     a = self.acts[v]
@@ -388,6 +414,8 @@ class _Lowerer:
                         for s in sides:
                             x.needs[(b, kt)].add((n.chips[0], s))
         for r in rets:
+            if r not in self.acts:                     # 非激活结果(Gated DeltaNet 的状态),由节点自己处理
+                continue
             out = self.acts[r]
             for b in range(out.B):
                 for tt in range(out.T):
@@ -697,6 +725,138 @@ class _Lowerer:
                     perms.append(self.emit(PermOp([rd], "SXM_W", DenseArrayBase.from_list(i32, pm), V, chip=c)).res)
                 self.deliver(lambda perms=perms: self.vxm(perms, "sum" if len(perms) > 1 else "copy", c),
                              out, b, ot, c)
+
+    # ---------------- Gated DeltaNet 与短卷积 ----------------
+    def lower_conv(self, n):
+        """因果深度卷积:输出第 b 行 = Σ_t xx[b+t]·w[t],xx = [hist(K-1 行) | x]。K 个输入行 + K 个权重行同拍进 VXM。"""
+        V, c, op = self.V, n.chips[0], n.op
+        x, out = self.acts[op.x], self.acts[n.res]
+        K, C = _shape(op.w)
+        T = cdiv(C, V)
+        hloc, wloc = {}, {}
+        for tt in range(T):
+            for r in range(K - 1):
+                hloc[(r, tt)] = self.alloc.alloc(c, "W")
+                self.preload(c, *hloc[(r, tt)], self.names[op.hist], (r, tt))
+            for r in range(K):
+                wloc[(r, tt)] = self.alloc.alloc(c, "E")
+                self.preload(c, *wloc[(r, tt)], self.names[op.w], (r, tt))
+        fs = _farr([op.scale_x.value.data, op.scale_w.value.data, op.scale_out.value.data,
+                    1.0 if op.silu is not None else 0.0])
+        fa, fo = _f(fmt_of(op.x)), _f(fmt_of(n.res))
+        for b in range(out.B):
+            for tt in range(out.T):
+                rows = [hloc[(b + t, tt)] if b + t < K - 1 else x.loc[(c, "W", b + t - (K - 1), tt)] for t in range(K)]
+                locs = self.distinct(c, rows + [wloc[(t, tt)] for t in range(K)], ["W"] * K + ["E"] * K)
+                ins = [self.emit(ReadOp(*l, self.V, chip=c)).res for l in locs]
+                self.deliver(lambda ins=ins: self.vxm(ins, "conv", c, fa=fa, fo=fo, fs=fs, alus=2 * K), out, b, tt, c)
+
+    def bcast(self, c, srcs, lanes):
+        """SXM 广播 / 收集:输出 lane l 取 srcs(若干源 tile 的位置,已保证互不同 slice)拼接后的第 lanes[l] 个元素。"""
+        V = self.V
+        ins = [self.emit(ReadOp(*l, V, chip=c)).res for l in srcs]
+        perm = list(lanes) + [-1] * (V - len(lanes))
+        return self.emit(PermOp(ins, "SXM_W", DenseArrayBase.from_list(i32, perm), V, chip=c)).res
+
+    def lower_gdn(self, n):
+        """Gated DeltaNet 递推(每个 token、每个输出 tile):
+          1. 第 i 行:SXM 把 k_i、q_i 广播到各 head 的 dv 个 lane,VXM 一次累加 u、w、|k|²、|q|²、q·k(5 个 ALU)
+          2. 门控 α、β(a、b 广播到 lane;A_log、dt_bias 是 float32 常量)
+          3. δ、o(l2norm 化为每个 head 的标量,无需跨 lane 规约)
+          4. 门控 RMSNorm:o² 经 MXM 块对角全 1 矩阵得到每个 head 的平方和并广播回 lane
+          5. 第 i 行原地更新 S_i ← α·S_i + k̂_i·δ(32 位结果占 4 条 stream,4 个字节平面分别写回)
+        VXM 中间量存在累加器 slot(每个 tile 9 个);状态行按 [dk, H·dv] 存成 4 个字节平面。"""
+        t, V, c, op = self.t, self.V, n.chips[0], n.op
+        q, k, v, a, b_, z = (self.acts[x] for x in (op.q, op.k, op.v, op.a, op.b, op.z))
+        out = self.acts[n.res]
+        H, KH, dk, dv = (getattr(op, x).value.data for x in ("heads", "kv_heads", "dk", "dv"))
+        s_q, s_k, s_v, s_a, s_b, s_z, s_w, s_o, s_out, eps = [float(x) for x in op.scales.get_values()]
+        if V % dv:
+            raise LoweringError(f"Gated DeltaNet:dv = {dv} 必须整除 {V}(每个 head 不跨 tile)")
+        grp, lanes = H // KH, H * dv
+        T = cdiv(lanes, V)
+        fq, fk, fv, fa, fb, fz, fo = (_f(fmt_of(x)) for x in (op.q, op.k, op.v, op.a, op.b, op.z, n.res))
+
+        def planes(name, index, xform=None, used=None):
+            used = set() if used is None else used
+            locs = []
+            for byte in range(4):
+                s_, a_ = self.alloc.alloc(c, "E", avoid=used)
+                used.add(s_)
+                locs.append((s_, a_))
+                self.preload(c, s_, a_, name, index, byte=byte, xform=xform)
+            return locs
+        sname = self.names[op.state]
+        sloc = {(i, tt): planes(sname, (i, tt)) for i in range(dk) for tt in range(T)}
+        const = {}
+        for tt in range(T):
+            used = set()
+            const[("alog", tt)] = planes(self.names[op.a_log], (tt,), f"hb:{dv}", used)
+            const[("dtb", tt)] = planes(self.names[op.dt_bias], (tt,), f"hb:{dv}", used)
+            const[("w", tt)] = self.alloc.alloc(c, "E")
+            self.preload(c, *const[("w", tt)], self.names[op.w], (tt,), xform=f"tile:{H}")
+        # 块对角全 1 矩阵(dv 整除 320,所以每个 tile 的图案相同,装一次即可)
+        blk = []
+        for r in range(V):
+            blk.append(self.alloc.alloc(c, "W"))
+            self.preload(c, *blk[-1], "__blk__", (r, 0), xform=f"blk:{dv}")
+        P = 0
+        self.install_tile(c, P, lambda r: blk[r])
+        vbase = self.vslot
+        self.vslot += 9 * T
+        ush = UNIT_SHIFT[SQ_FMT]
+
+        def tiles_of(act, gl):                      # 一组全局 lane -> (需要的源 tile 列表, 每个 lane 在拼接后的下标)
+            ts = sorted({g // V for g in gl if g >= 0})
+            return ts, [ts.index(g // V) * V + g % V if g >= 0 else -1 for g in gl]
+
+        for bb in range(out.B):
+            for tt in range(T):
+                base = vbase + 9 * tt
+                gl = [tt * V + l for l in range(V) if tt * V + l < lanes]
+                heads = [g // dv for g in gl]
+                # k、q 的源 tile 每个 token 只整理一次(保证同组读不撞 slice)
+                kts = sorted({((h // grp) * dk + i) // V for h in heads for i in range(dk)})
+                qts = kts
+                kq = self.distinct(c, [k.loc[(c, "W", bb, x)] for x in kts] + [q.loc[(c, "W", bb, x)] for x in qts],
+                                   ["W"] * (len(kts) + len(qts)))
+                kl, ql = kq[:len(kts)], kq[len(kts):]
+
+                def row_lanes(i):
+                    return [kts.index(((h // grp) * dk + i) // V) * V + ((h // grp) * dk + i) % V for h in heads]
+
+                for i in range(dk):
+                    kb = self.bcast(c, kl, row_lanes(i))
+                    qb = self.bcast(c, ql, row_lanes(i))
+                    sp = [self.emit(ReadOp(*l, V, chip=c)).res for l in sloc[(i, tt)]]
+                    self.vxm([kb, qb] + sp, "gdn_acc", c, result=False, slot=base, first=(i == 0), fa=fk, fb=fq,
+                             fs=_farr([s_k, s_q]), alus=5)
+                ats, alanes = tiles_of(a, heads)
+                abl = self.distinct(c, [a.loc[(c, "W", bb, x)] for x in ats] + [b_.loc[(c, "W", bb, x)] for x in ats],
+                                    ["W"] * (2 * len(ats)))
+                ga = self.bcast(c, abl[:len(ats)], alanes)
+                gb = self.bcast(c, abl[len(ats):], alanes)
+                cp = [self.emit(ReadOp(*l, V, chip=c)).res for l in const[("alog", tt)] + const[("dtb", tt)]]
+                self.vxm([ga, gb] + cp, "gdn_gate", c, result=False, slot=base, fa=fa, fb=fb,
+                         fs=_farr([s_a, s_b]), alus=6)
+                rv = self.emit(ReadOp(*v.loc[(c, "W", bb, tt)], V, chip=c)).res
+                self.vxm([rv], "gdn_mix", c, result=False, slot=base, fa=fv, fs=_farr([s_v, float(dk)]), alus=8)
+                sq = self.vxm([], "gdn_sq", c, slot=base, fs=_farr([s_o]), alus=2)
+                ms = self.emit(MatvecOutOp(sq, P, tt, True, V, chip=c, fmt=SQ_FMT)).res
+                rz = self.emit(ReadOp(*z.loc[(c, "W", bb, tt)], V, chip=c)).res
+                rw = self.emit(ReadOp(*const[("w", tt)], V, chip=c)).res
+                self.deliver(lambda ms=ms, rz=rz, rw=rw, base=base: self.vxm(
+                    [ms, rz, rw], "gdn_norm", c, slot=base, fa=fz, fo=fo, ush=ush,
+                    fs=_farr([s_o, eps, float(dv), s_z, s_w, s_out]), alus=8), out, bb, tt, c)
+                for i in range(dk):
+                    kb = self.bcast(c, kl, row_lanes(i))
+                    sp = [self.emit(ReadOp(*l, V, chip=c)).res for l in sloc[(i, tt)]]
+                    upd = self.emit(VxmOp([kb] + sp, "gdn_upd", vec(f32, V), chip=c, slot=base, fa=fk,
+                                          fs=_farr([s_k]), alus=3)).res
+                    for byte, (s_, a_) in enumerate(sloc[(i, tt)]):
+                        self.emit(WriteOp(upd, s_, a_, chip=c, byte=byte))
+        self.extra_out[op.state_out] = [(c, s_, a_, (i, tt), byte, (dk, lanes))
+                                        for (i, tt), locs in sloc.items() for byte, (s_, a_) in enumerate(locs)]
 
     def zero_row(self, c):
         if not hasattr(self, "_zero"):

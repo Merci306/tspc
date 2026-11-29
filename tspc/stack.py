@@ -82,6 +82,9 @@ def plan(f) -> Plan:
     names = {a: (a.name_hint or f"arg{i}") for i, a in enumerate(args)}
     per_layer = {a: (m.group(1), int(m.group(2))) for a in args if (m := _PL.match(names[a]))}
     prod = {n.res: n for n in nodes}
+    for n in nodes:
+        for v in getattr(n, "extra", ()):
+            prod[v] = n
     layer = {}
     for n in nodes:
         vals = node_values(n)
@@ -163,11 +166,12 @@ def plan(f) -> Plan:
         if layer[p] == HEAD:
             h_outputs[r] = nm
         else:
-            ret_idx[layer[p]][idx[p]] = nm
+            k = 0 if r is p.res else 1 + p.extra.index(r)       # 节点的第几个结果
+            ret_idx[layer[p]][(idx[p], k)] = nm
     if any(set(ri) != set(ret_idx[0]) for ri in ret_idx):
         raise NotStackable("各层返回的值不对应")
     out_map = [{ret_idx[0][j]: nm for j, nm in ri.items()} for ri in ret_idx]
-    t_outputs = {by[0][j].res: nm for j, nm in ret_idx[0].items()}
+    t_outputs = {(by[0][j].res if k == 0 else by[0][j].extra[k - 1]): nm for (j, k), nm in ret_idx[0].items()}
 
     # head 只能读末层的值(和函数参数)
     h_inputs, hset = {}, set(head)
@@ -209,8 +213,9 @@ def profile(binary: Binary, t: Target, iface=frozenset()) -> Profile:
     for ins in binary.instrs:
         c, ch, a, op = ins.cycle, ins.chip, ins.args, ins.op
         dur = t.c2c_ser if ins.port in ("tx", "rx") else 1
+        inc = a.get("alus", 1) if op == "tsp.vxm" else 1
         for dc in range(dur):
-            ports[((ch, ins.unit, ins.port), c + dc)] += 1
+            ports[((ch, ins.unit, ins.port), c + dc)] += inc
         if op == "tsp.install":
             ev(("inst", ch, a["plane"]), c)
         elif op == "tsp.activate":
@@ -465,8 +470,8 @@ def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: 
             if l and name in carry_names:
                 continue                     # 入口由上一层写入
             preloads.append((c, s, a + l * U.get((c, s), 0), nm.get(name, name), index, byte, xform))
-        for (c, s, a, name, index, shape) in bin_t.outputs:
-            outputs.append((c, s, a + l * U.get((c, s), 0), p.out_map[l][name], index, shape))
+        for (c, s, a, name, index, shape, byte) in bin_t.outputs:
+            outputs.append((c, s, a + l * U.get((c, s), 0), p.out_map[l][name], index, shape, byte))
     if bin_h is not None:
         vo = L * nv
         for ins in bin_h.instrs:

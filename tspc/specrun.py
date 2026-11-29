@@ -51,13 +51,23 @@ class LM:
         self.static = model.weights_for(self.L)
         self.reset()
 
+    def io(self):
+        """程序在 logits 之后依次返回的各个 cache 更新,以及它们作为输入时的参数名:[(参数名, 种类, 形状, dtype)]。
+        种类:append = KV cache(追加被接受 token 的行);state = 线性注意力的定长状态(整体替换);
+              conv = 短卷积的历史(保留最近 K-1 行)。
+        模型可以自己给 io(n_layers);否则按 caches(默认 kc、vc;MLA 只有一个潜向量 cache)每层生成。"""
+        if hasattr(self.m, "io"):
+            return self.m.io(self.L)
+        names = tuple(getattr(self.m, "caches", ("kc", "vc")))
+        return [(f"{n}L{l}", "append", (self.m.lmax, self.m.kvd), np.int8) for l in range(self.L) for n in names]
+
     def reset(self):
-        # 每层的 cache:普通注意力是 kc、vc 两个;MLA 只有一个潜向量 cache(model.caches = ("kc",))
-        self.names = tuple(getattr(self.m, "caches", ("kc", "vc")))
-        self.kv = {n: [np.zeros((self.m.lmax, self.m.kvd), np.int8) for _ in range(self.L)] for n in self.names}
+        self.spec = self.io()
+        self.buf = {nm: np.zeros(shape, dt) for nm, _, shape, dt in self.spec}
         self.length = 0
         self.cycles = 0
         self.calls = 0
+        self._lastN = 0
 
     def program(self, N):
         key = (id(self.m), self.L, N)
@@ -82,9 +92,8 @@ class LM:
         inputs = dict(self.static)
         inputs.update(self.m.step_inputs(tokens, positions))
         inputs["mask"] = mask
-        for n in self.names:
-            for l in range(self.L):
-                inputs[f"{n}L{l}"] = self.kv[n][l]
+        inputs.update(self.buf)
+        self._lastN = N
         if self.backend == "ref":
             out, cyc = reference_all(text, inputs), 0
         else:
@@ -96,32 +105,38 @@ class LM:
         if count:
             self.cycles += cyc
             self.calls += 1
-        # 返回值顺序:logits,然后每层依次是各个 cache 的新行
-        nc = len(self.names)
-        new = {n: [out[f"out{1 + nc * l + i}"] for l in range(self.L)] for i, n in enumerate(self.names)}
+        new = {nm: out[f"out{1 + j}"] for j, (nm, *_) in enumerate(self.spec)}
         logits = decode(out["out"], getattr(self.m, "logits_fmt", "i8"))   # 码字 -> 实数,再取 argmax
         return logits, new
 
     def append(self, new, rows):
-        """把本步第 rows 个 token 的新 cache 行按顺序追加。"""
-        for i in rows:
-            if self.length >= self.m.lmax:
-                raise RuntimeError("KV cache 容量不够:增大 LMConfig.lmax")
-            for n in self.names:
-                for l in range(self.L):
-                    self.kv[n][l][self.length] = new[n][l][i]
-            self.length += 1
+        """接受本步第 rows 个 token:KV cache 追加这些行;定长状态整体替换;短卷积历史保留最近 K-1 行。"""
+        rows = list(rows)
+        if self.length + len(rows) > self.m.lmax:
+            raise RuntimeError("KV cache 容量不够:增大 lmax")
+        for nm, kind, shape, _ in self.spec:
+            if kind == "append":
+                for j, i in enumerate(rows):
+                    self.buf[nm][self.length + j] = new[nm][i]
+            elif kind == "state":
+                if rows != list(range(self._lastN)):
+                    raise NotImplementedError("线性注意力的状态不能部分回滚(投机解码需要逐 token 的中间状态)")
+                self.buf[nm] = new[nm]
+            else:
+                self.buf[nm] = np.concatenate([self.buf[nm], new[nm][rows]])[-shape[0]:]
+        self.length += len(rows)
 
     def rows_of(self, new, i):
-        """取出本步第 i 个 token 的各层 cache 行(供之后 append_rows 使用)。"""
-        return {n: [new[n][l][i] for l in range(self.L)] for n in self.names}
+        """取出本步第 i 个 token 的 cache 行(供之后 append_rows 使用;只适用于纯 KV cache 的模型)。"""
+        if any(kind != "append" for _, kind, _, _ in self.spec):
+            raise NotImplementedError("带定长状态的模型不支持树式回滚")
+        return {nm: new[nm][i] for nm, *_ in self.spec}
 
     def append_rows(self, rows):
         """rows:[rows_of(...) 的结果] 按顺序追加。"""
         for r in rows:
-            for n in self.names:
-                for l in range(self.L):
-                    self.kv[n][l][self.length] = r[n][l]
+            for nm in r:
+                self.buf[nm][self.length] = r[nm]
             self.length += 1
 
     def prefill(self, prompt):

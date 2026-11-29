@@ -47,7 +47,7 @@ class Instr:
 class Binary:
     instrs: list
     preloads: list       # [(chip, slice, addr, tensor, index, byte, xform)]
-    outputs: list        # [(chip, slice, addr, tensor, index, shape)]
+    outputs: list        # [(chip, slice, addr, tensor, index, shape, byte)]
 
 
 def _iattr(op, name):
@@ -78,7 +78,8 @@ def emit(prog) -> Binary:
             preloads.append(_host(op) + (byte, xform))
             continue
         if isinstance(op, OutputOp):
-            outputs.append(_host(op) + (tuple(a.value.data for a in op.shape.data),))
+            byte = op.byte.value.data if op.byte is not None else None
+            outputs.append(_host(op) + (tuple(a.value.data for a in op.shape.data), byte))
             continue
         if "cycle" not in op.attributes:
             raise ValueError(f"{op.name} 没有 cycle 属性:先运行 tsp-schedule")
@@ -180,9 +181,10 @@ class Simulator:
             chips.add(ch)
             who = f"芯片{ch}:{ins.op}({ins.unit})"
             dur = t.c2c_ser if ins.port in ("tx", "rx") else 1
+            inc = ins.args.get("alus", 1) if ins.op == "tsp.vxm" else 1
             for dc in range(dur):
                 key = (ch, ins.unit, ins.port, ins.cycle + dc)
-                used[key] += 1
+                used[key] += inc
                 if used[key] > cap[ins.port]:
                     raise Hazard(f"{who} @ 第 {ins.cycle + dc} 拍: 端口 {ins.port} 超出容量 {cap[ins.port]}")
             busy[(ch, ins.unit, ins.port)] += dur
@@ -198,7 +200,10 @@ class Simulator:
                     raise Hazard(f"{who} @ 第 {ins.cycle} 拍: 读未初始化地址 {k}")
                 result = self.sram[k]
             elif op == "tsp.write":
-                self.sram[(ch, a["slice"], a["addr"])] = np.asarray(opnd[0], np.int8)
+                v = opnd[0]
+                if "byte" in a:                        # 32 位值(4 条 stream)的一个字节平面
+                    v = nm.int32_byte_plane(np.asarray(v, np.float32).view(np.int32), a["byte"])
+                self.sram[(ch, a["slice"], a["addr"])] = np.asarray(v, np.int8)
             elif op == "tsp.install":
                 self.planes[(ch, a["plane"])]["shadow"][a["row"]] = nm.units(opnd[0], a.get("fmt", "i8"))
             elif op == "tsp.activate":
@@ -303,6 +308,12 @@ class Simulator:
             if st is None or "r" not in st:
                 raise Hazard(f"{who} @ 第 {cycle} 拍: RMSNorm 状态 {a['slot']} 未初始化")
             return nm.rms_apply(opnd[0], opnd[1], st["r"], a["scale"], fa, fo)
+        if fn == "conv":
+            K = len(opnd) // 2
+            fs = a["fs"]
+            return nm.conv_apply(opnd[:K], opnd[K:], fs[0], fs[1], fs[2], fs[3] > 0, fa, fo)
+        if fn.startswith("gdn_"):
+            return self._gdn(ch, fn, a, opnd, who, cycle)
         if fn == "sum":
             return np.clip(np.sum([np.asarray(v, np.int16) for v in opnd], axis=0), -128, 127).astype(np.int8)
         if fn in ("smax", "ssum", "sprob"):
@@ -321,6 +332,52 @@ class Simulator:
                 return None
             return nm.sprob(z, st["m"], st["l"], mask)
         raise Hazard(f"未知 VXM 函数 {fn}")
+
+
+def _gdn_slots(sim, ch, base, idx, who, cycle):
+    try:
+        return [sim.vacc[(ch, base + j)] for j in idx]
+    except KeyError:
+        raise Hazard(f"{who} @ 第 {cycle} 拍: Gated DeltaNet 累加器 slot {base} 未初始化") from None
+
+
+def _gdn(self, ch, fn, a, opnd, who, cycle):
+    """Gated DeltaNet 的 VXM 运算。slot 基址起依次是:u, w, |k|², |q|², q·k, α, β, rk·δ, o。"""
+    s, fs, fa, fb = a["slot"], a["fs"], a.get("fa", "i8"), a.get("fb", "i8")
+    put = lambda j, v: self.vacc.__setitem__((ch, s + j), v)            # noqa: E731
+    if fn == "gdn_acc":
+        prev = None if "first" in a else _gdn_slots(self, ch, s, range(5), who, cycle)
+        new = nm.gdn_acc(prev, nm.gdn_val(opnd[0], fa, fs[0]), nm.gdn_val(opnd[1], fb, fs[1]),
+                         nm.float32_from_planes(opnd[2:6]))
+        for j, v in enumerate(new):
+            put(j, v)
+        return None
+    if fn == "gdn_gate":
+        al, be = nm.gdn_gate(nm.gdn_val(opnd[0], fa, fs[0]), nm.gdn_val(opnd[1], fb, fs[1]),
+                             nm.float32_from_planes(opnd[2:6]), nm.float32_from_planes(opnd[6:10]))
+        put(5, al)
+        put(6, be)
+        return None
+    if fn == "gdn_mix":
+        acc = _gdn_slots(self, ch, s, range(5), who, cycle)
+        al, be = _gdn_slots(self, ch, s, (5, 6), who, cycle)
+        dsc, o = nm.gdn_mix(acc, al, be, nm.gdn_val(opnd[0], fa, fs[0]), int(fs[1]))
+        put(7, dsc)
+        put(8, o)
+        return None
+    if fn == "gdn_sq":
+        return nm.gdn_sq(_gdn_slots(self, ch, s, (8,), who, cycle)[0], fs[0])
+    if fn == "gdn_norm":
+        (o,) = _gdn_slots(self, ch, s, (8,), who, cycle)
+        return nm.gdn_norm(o, opnd[0], a.get("ush", 0), opnd[1], fa, fs[3], opnd[2], fs[4], fs[0], fs[1], int(fs[2]),
+                           fs[5], a.get("fo", "i8"))
+    if fn == "gdn_upd":
+        al, dsc = _gdn_slots(self, ch, s, (5, 7), who, cycle)
+        return nm.gdn_upd(nm.float32_from_planes(opnd[1:5]), nm.gdn_val(opnd[0], fa, fs[0]), al, dsc)
+    raise Hazard(f"未知 VXM 函数 {fn}")
+
+
+Simulator._gdn = _gdn
 
 
 def write_chrome_trace(binary: Binary, path: str):
