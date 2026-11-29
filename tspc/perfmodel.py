@@ -147,32 +147,39 @@ LLAMA2_70B = DecoderConfig("Llama-2-70B", 80, 8192, 28672, 64, 8, 128, 32000)
 LLAMA3_8B = DecoderConfig("Llama-3-8B", 32, 4096, 14336, 32, 8, 128, 128256)
 
 
-def decoder_layers(cfg: DecoderConfig, ctx: int):
+def decoder_layers(cfg: DecoderConfig, ctx: int, batch: int = 1):
     """一个 transformer 层表示成串行的 matmul 段。注意力近似成两次以 KV cache 为“权重”的 matvec
-    (GQA:一组内的 query head 共用同一份 K/V,相当于 batch = heads/kv_heads);softmax / norm 的延迟忽略。"""
+    (GQA:一组内的 query head 共用同一份 K/V,相当于 batch = heads/kv_heads);softmax / norm 的延迟忽略。
+    batch = 同时处理的 token 数(投机解码验证 N 个候选时 batch = N;树注意力的 mask 开销忽略)。"""
     kvd = cfg.kv_heads * cfg.head_dim
     g = cfg.heads // cfg.kv_heads
-    return [Layer(cfg.d, cfg.d + 2 * kvd, 1, "QKV"),
-            Layer(cfg.head_dim * cfg.kv_heads, ctx, g, "QK^T"),
-            Layer(ctx, kvd, g, "AV"),
-            Layer(cfg.d, cfg.d, 1, "O"),
-            Layer(cfg.d, 2 * cfg.ffn, 1, "gate+up"),
-            Layer(cfg.ffn, cfg.d, 1, "down")]
+    return [Layer(cfg.d, cfg.d + 2 * kvd, batch, "QKV"),
+            Layer(cfg.head_dim * cfg.kv_heads, ctx, g * batch, "QK^T"),
+            Layer(ctx, kvd, g * batch, "AV"),
+            Layer(cfg.d, cfg.d, batch, "O"),
+            Layer(cfg.d, 2 * cfg.ffn, batch, "gate+up"),
+            Layer(cfg.ffn, cfg.d, batch, "down")]
 
 
-def decoder_decode(cfg: DecoderConfig, t: Target, tp: int, layers_per_stage: int, ctx: int = 2048):
-    """batch=1 单 token decode:每个 stage = tp 片、放 layers_per_stage 层。返回 dict。"""
-    stages = math.ceil(cfg.layers / layers_per_stage)
+def decoder_decode(cfg: DecoderConfig, t: Target, tp: int, layers_per_stage: int, ctx: int = 2048,
+                   batch: int = 1, n_layers: int | None = None, lm_head: bool = True):
+    """单次前向(decode):每个 stage = tp 片、放 layers_per_stage 层;batch 个 token 同时处理。返回 dict。
+    n_layers 可覆盖层数(用来描述 draft 模型这种“目标模型宽度、但只有几层”的结构)。"""
+    L = n_layers if n_layers is not None else cfg.layers
+    stages = max(1, math.ceil(L / layers_per_stage))
     chain = []
-    for _ in range(cfg.layers):
-        chain += decoder_layers(cfg, ctx)
+    for _ in range(L):
+        chain += decoder_layers(cfg, ctx, batch)
     per_layer = len(decoder_layers(cfg, ctx))
-    chain.append(Layer(cfg.d, cfg.vocab, 1, "lm_head"))
+    if lm_head:
+        chain.append(Layer(cfg.d, cfg.vocab, batch, "lm_head"))
     stage_of = lambda i: min(i // (per_layer * layers_per_stage), stages - 1)   # noqa: E731
     bd = defaultdict(float)
     cyc = chain_cycles(chain, t, stages * tp, tp, stage_of, bd)
     chips = stages * tp
-    per_chip = cfg.weight_bytes / chips
+    kvd = cfg.kv_heads * cfg.head_dim
+    w = L * (cfg.d * (cfg.d + 2 * kvd) + cfg.d * cfg.d + 3 * cfg.d * cfg.ffn) + (cfg.vocab * cfg.d if lm_head else 0)
+    per_chip = w / chips
     us = t.cycles_to_us(cyc)
     return {"model": cfg.name, "tp": tp, "layers_per_stage": layers_per_stage, "chips": chips,
             "weights_per_chip_MB": per_chip / 1e6, "fits": per_chip <= t.sram_bytes * 0.95,

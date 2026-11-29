@@ -45,6 +45,8 @@ python -m tspc examples/mlp.mlir --set install_rows_per_cycle=16 --set lat_mxm=4
 python examples/torch_model.py      # PyTorch(FFN + 残差 + GELU + MoE)-> 2 颗芯片
 python examples/dse_sweep.py        # 扫“每拍装几行权重 × batch”
 python examples/perf_70b.py         # 校验性能模型,并估算 Llama-2-70B / Llama-3-8B
+python examples/specdec_70b.py      # 投机解码各方法(EAGLE-3 / DFlash / DDTree / DSpark / Medusa)的代价
+python -m tspc examples/moe.mlir    # MoE FFN(8 专家取 2)
 pytest -q
 ```
 
@@ -62,6 +64,7 @@ pytest -q
 | `tspc/numerics.py` | 数值语义的唯一定义(模拟器和参考实现共用) |
 | `tspc/frontend_torch.py` | PyTorch 前端:torch.fx + 朴素 int8 PTQ |
 | `tspc/perfmodel.py` | 解析性能模型 + 与周期级模拟的对拍 + decoder 模型估算 |
+| `tspc/specdec.py` | 投机解码的代价模型:EAGLE-3 / DFlash / DDTree / DSpark / Medusa |
 | `tspc/driver.py` | 编译流水线、运行、numpy 参考实现 |
 
 ## 硬件模型
@@ -171,6 +174,40 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 400 tok/s;8 → 70
 - **r 超过 16 之后不再提速。** 每侧 32 条 stream 由 2 个 plane 分,装权重被 stream 条数封顶。想继续提速,就要同时加 stream。
 - **量级上与 Groq 公开数据一致。** Groq 公开过的 Llama-2-70B 速度约为每用户 300 tok/s(576 片),和本估算同一量级。但这里的硬件参数是假设值、权重精度也未必相同,**不能当作对真实芯片的预测**。
 
+### 投机解码:各种 draft 方法在这种芯片上的代价
+`python examples/specdec_70b.py`:目标模型 Llama-2-70B(320 片,TP=8,每 stage 2 层),batch=1。
+
+**目标模型一次验证 N 个 token 的耗时:**
+
+| N | 1 | 4 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|
+| 耗时(相对 N=1) | 1.00 | 1.06 | 1.14 | 1.40 | 2.35 | 4.38 |
+| 其中链路(us) | 264 | 339 | 429 | 736 | 1948 | 3928 |
+| 每链路带宽 ×4 时 | 1.00 | — | 1.03 | 1.08 | 1.18 | 1.83 |
+
+- N 较小时,N 个 token 共享一次装权重,验证几乎免费。
+- **N 超过约 16 后变贵,原因是芯片间链路,不是计算。** TP 每层要 all-gather 输出,FFN 中间层有 57344 宽,传输量随 N 线性增长。每链路带宽翻 4 倍后,验证 32 个 token 只比验证 1 个多花 18%。
+- 注意:编译器的 TP 目前对每层都按列切分,并在每层之后做 all-gather。Megatron 式的“列切分 + 行切分 + 规约”能减少一部分流量,但同样受链路带宽约束。
+
+**各方法一步的代价。** τ* 是盈亏平衡点:实测的 τ(每步平均接受的 token 数)必须大于 τ* 才有收益,加速比 = τ / τ*。
+
+| 方法 | 草稿 us | 验证 us | τ* | τ=4 时加速 | τ=6 时加速 | drafter 芯片 |
+|---|---|---|---|---|---|---|
+| EAGLE-3 链(6 步,验 7) | 135 | 1583 | 1.22 | 3.29× | 4.94× | 8 |
+| EAGLE-3 树(深 6,验 32) | 150 | 3327 | 2.46 | 1.63× | 2.44× | 8 |
+| DFlash(块 16,验 16) | 80 | 1984 | 1.46 | 2.74× | 4.11× | 8 |
+| DDTree(块 16,树 32 节点) | 80 | 3327 | 2.41 | 1.66× | 2.49× | 8 |
+| DSpark(验 8) | 80 | 1612 | 1.20 | 3.34× | 5.01× | 8 |
+| DSpark(验 16) | 80 | 1984 | 1.46 | 2.74× | 4.11× | 8 |
+| Medusa-4(验 32) | 7 | 3327 | 2.36 | 1.70× | 2.55× | 32 |
+
+普通自回归为 1415 us/token(707 tok/s)。块扩散 drafter 的层数(3 层)、host 每步开销(2 us)、链路单跳延迟是假设值。
+
+- **在默认链路带宽下,大树不划算。** 32 节点的树(DDTree、EAGLE-3 树)验证代价是 16 节点链的 1.7 倍。例如 DFlash 实测 τ=5 时,DDTree 要达到约 τ≥8.3 才能赢。
+- **DSpark 的动态验证长度很契合这种芯片。** 验证代价在 8~16 之后陡增,按置信度截短验证长度能省下真实的时间。实现方式是对每档长度各预编译一段静态程序,由 host 选择执行哪一段(`specdec.best_bucket`)。
+- **树方法是否值得,取决于互联带宽。** 链路带宽 ×4 后,N=32 只贵 18%,DDTree 这类大树才能把多接受的 token 变成真正的加速。
+- **τ 需要实测。** 本模型只给出芯片这一侧的代价。各方法的 τ 取决于 drafter 和数据,可以在 GPU 上测出来再代入。
+
 ## 已知限制 / 路线图
 
 - [x] 自动 padding
@@ -179,6 +216,8 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 400 tok/s;8 → 70
 - [x] MoE:运行时 top-k 路由 + 间接寻址,时序与路由无关
 - [x] 从 PyTorch 导入(torch.fx;换成 torch-mlir 时,只需把它输出的 linalg 图接到 `tsp-lower` 前)
 - [x] 解析性能模型:经周期级模拟校验,用于 70B 级 DSE
+- [x] 投机解码代价模型:EAGLE-3 / DFlash / DDTree / DSpark / Medusa,盈亏平衡 τ*
+- [ ] 投机解码在周期级模拟器上真跑(draft → 验证 → host 接受):需要先支持注意力,包括树注意力的 mask
 - [ ] **注意力 / softmax / norm**:需要跨 lane 规约和 SXM 转置(QKᵀ 要对 K 做转置),目前只在性能模型里近似
 - [ ] 多跳路由:目前只支持直连链路,包括 node 内全互联,以及 node 间相邻芯片之间的链路
 - [ ] 多操作数到达时间不一致时自动经 SRAM 中转(当前降级策略下层间都经 SRAM,尚未遇到)
