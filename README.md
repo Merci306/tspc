@@ -9,6 +9,10 @@
 - 支持算子:矩阵乘(含 int32 bias)、ReLU 融合、残差加、逐元素乘(SwiGLU)、查表激活(GELU / SiLU / Tanh / Sigmoid)、
   **RMSNorm**、**注意力**(GQA、KV cache、因果 / 树注意力 mask)、**MoE FFN(top-k 路由)** —— 完整的多层语言模型可以在模拟芯片上跑通
 - **投机解码真跑**:链式与树式(DDTree 风格)投机解码在模拟芯片上完整运行,输出与目标模型贪心解码逐 token 一致
+- **真实模型**:HuggingFace LLaMA 导入(RoPE、逐通道量化),JackFram/llama-160m + llama-68m 的投机解码在模拟芯片上加速 2.06×
+- **数据格式**:int8 与 **FP8(E4M3 / E5M2)** 数据通路(格式写在张量类型上,逐字节确定);FP4(NVFP4)用于精度与性能评估
+- **模型库**:读 HuggingFace config.json 估算 DeepSeek V3 ~ V4.1、Qwen3 ~ 3.8(MLA、DSA、压缩注意力、Gated DeltaNet、MoE)
+- **持久化编译缓存**(借鉴 torch_tpu)
 - **多芯片**:C2C 链路建模,流水线并行 × 张量并行,跨 node
 - 周期级模拟器**独立核对**编译器的每一个时序承诺;结果与 numpy 参考**逐字节对拍**
 - **解析性能模型**:先与周期级模拟对拍(平均误差 5%),再用来估算 70B 级模型
@@ -47,6 +51,9 @@ python -m tspc examples/mlp.mlir --set install_rows_per_cycle=16 --set lat_mxm=4
 python examples/torch_model.py      # PyTorch(FFN + 残差 + GELU + MoE)-> 2 颗芯片
 python examples/transformer_block.py   # 完整 decoder 块:decode 1 个 token vs 验证 4 节点草稿树
 python examples/specdec_sim.py      # 投机解码在模拟芯片上真跑:贪心 vs 链式 vs 树式
+python examples/hf_quant_diag.py    # 真实 LLaMA 的量化格式诊断(int8 / int16 / FP8 / FP4)
+TSPC_CACHE=1 python examples/llama_sim.py   # llama-160m + 68m 在模拟芯片上做投机解码(约 20 分钟)
+python examples/model_zoo.py <config 目录>  # DeepSeek / Qwen 系列在 TSP 上的估算
 python examples/dse_sweep.py        # 扫“每拍装几行权重 × batch”
 python examples/perf_70b.py         # 校验性能模型,并估算 Llama-2-70B / Llama-3-8B
 python examples/specdec_70b.py      # 投机解码各方法(EAGLE-3 / DFlash / DDTree / DSpark / Medusa)的代价
@@ -65,6 +72,8 @@ pytest -q
 | `tspc/lower_attention.py` | 注意力的降级:q 权重构造、三遍 softmax、概率转置 + AV、拼回输出 |
 | `tspc/models.py` | 常用结构的 MLIR 生成器(注意力、decoder 块、RMSNorm、多层语言模型、mask) |
 | `tspc/specrun.py` | host 端推理循环:贪心 decode、链式 / 树式投机解码(在模拟芯片上执行) |
+| `tspc/frontend_hf.py` | HuggingFace LLaMA 导入:numpy float 前向、校准、FP8 激活 + int8 逐通道权重、MLIR 生成 |
+| `tspc/zoo.py` | 模型库:解析 DeepSeek / Qwen 的 config.json 并在性能模型上估算 |
 | `tspc/lowering.py` | Pass `tsp-lower`:多芯片切分、需求分析、SRAM 分配、结果投递、MoE 展开 |
 | `tspc/scheduler.py` | Pass `tsp-schedule`:时空调度(编译器核心) |
 | `tspc/sim.py` | 发射 + 事件驱动的多芯片功能/周期级模拟器 + Chrome trace |
@@ -149,7 +158,9 @@ SXM:lane 置换(`tsp.perm`)+ 320×320 转置器(`tsp.tload` 写行、`tsp.temit`
 ## 实测结果
 
 ### 测试
-`pytest -q`:**45 个全部通过**,包括:
+`pytest -q`:**59 个全部通过**,包括:
+- FP8 数据通路:编解码往返、三种矩阵乘组合、逐元素运算 / RoPE / RMSNorm、带树 mask 的 FP8 注意力;
+- RoPE(head 跨 tile)、逐通道重量化、编译缓存;
 - RMSNorm(含 padding);多层语言模型前向的全部返回值(logits + 每层 k/v)逐字节一致;
 - **投机解码端到端**:链式、树式的输出与目标模型贪心解码逐 token 一致;
 - 单芯片 / 多芯片(4 级流水线、4 片 TP、4 级 × 2 片 TP、跨 node 的 10 级流水线)的逐字节对拍;
@@ -197,6 +208,62 @@ SXM:lane 置换(`tsp.perm`)+ 320×320 转置器(`tsp.tload` 写行、`tsp.temit`
 - **瓶颈在 drafter。** drafter 只有目标模型 1/3 的层数,但每次前向都有大量固定延迟:流水线填充、横穿芯片、注意力三遍。链式 k=4 时,drafter 的总拍数甚至超过了目标模型。
 - **树式比同等 τ 的链式快。** 两条分支在 drafter 上批量起草,每次前向产出 2 个 token,摊薄了固定延迟。这也说明 DFlash / DDTree / DSpark 这类**一次前向出一整块草稿**的 drafter,特别契合这种芯片。
 - 注意:模型权重是随机的,τ 不代表真实模型。表中展示的是完整流程,以及芯片侧代价的真实测量。
+
+### 真实模型:量化格式诊断
+`python examples/hf_quant_diag.py`:JackFram/llama-160m。在 float 前向里只对指定的张量做“量化后再反量化”,其余保持 float,比较 44 个位置上的 top-1 与 float 的一致率。
+
+| 方案(激活 / 权重) | top-1 一致率 |
+|---|---|
+| W8A8,全部 int8 | 6.8% |
+| int8 + 残差流 int16 + 残差加法融合 | 63.6% |
+| **FP8 E4M3 激活 + int8 逐通道权重** | **84.1%** |
+| FP8 E4M3 激活 + E4M3 权重 | 79.5% |
+| FP8 E5M2 激活 | 63.6% |
+| FP8 激活 + NVFP4 权重(W4A8) | 81.8% |
+| NVFP4 激活 + NVFP4 权重(W4A4) | 52.3% |
+
+- **llama-160m 有“巨大激活”**:残差流在第 4 层从约 54 跳到约 1905,int8 激活会把普通通道全部压成 0。FP8 有指数位,能同时表示两种量级。
+- **FP4 权重只掉约 2 个点**,但装权重的字节数减半。在这种受装权重限制的芯片上,这几乎就是 decode 速度翻倍。
+- **FP8 E4M3 的值都是 2⁻⁹ 的整数倍**,所以矩阵单元仍按整数精确累加,模拟器和参考实现逐字节一致。
+
+### 真实模型在模拟芯片上做投机解码
+`TSPC_CACHE=1 python examples/llama_sim.py`:目标模型 llama-160m(12 层),drafter 是 llama-68m(2 层),都用 FP8 激活 + int8 逐通道权重。
+
+- **量化质量**:FP8 版 160m 生成 “Paris.\nThe city of Paris is the capital of France.\nThe city”,前 13 个 token 与 float(transformers)完全一致;68m 前 11 个一致。
+- **编译**:160m 的单 token 程序有 127 万条指令,单片 SRAM 占 189 MB,36249 拍 = 40.3 µs,编译 166 秒。之后靠编译缓存复用。
+
+| 方法(生成 16 个 token) | 与贪心一致 | 轮数 | τ | 目标模型拍数 | drafter 拍数 | 总拍数 | 加速比 |
+|---|---|---|---|---|---|---|---|
+| 普通贪心 decode | — | 16 | 1.00 | 579984 | 0 | 579984 | 1.00× |
+| 链式 k=3 | 是 | 4 | 3.75 | 148536 | 133170 | 281706 | **2.06×** |
+| 树式 深 3 × 宽 2 | 是 | 4 | 3.75 | 151196 | 133098 | 284294 | 2.04× |
+
+- 这里的 τ 是真实模型之间的接受率,不是随机权重。
+- drafter 的代价接近目标模型的一半。68m 有 2 层,但 lm_head(768 × 32000)就占了它约三分之一的参数,每次起草都要装一遍。一次前向出整块草稿的 drafter(DFlash / DSpark)能把这部分摊薄。
+
+### 模型库:DeepSeek V3 ~ V4.1、Qwen3 ~ 3.8
+`python examples/model_zoo.py <config 目录>`:直接读 HuggingFace 的 config.json。上下文 8k,dense 权重 FP8,专家按配置格式(V4 / V4.1 为 FP4)。
+
+| 模型 | 总参数 | 激活 | 片上权重 | 每序列 KV/状态 | 芯片 | tok/s |
+|---|---|---|---|---|---|---|
+| DeepSeek-V3 | 671B | 36.6B | 671 GB | 288 MB | 3248 | 363 |
+| DeepSeek-V3.2(DSA) | 672B | 37.4B | 672 GB | 288 MB | 3248 | 459 |
+| DeepSeek-V4-Flash | 281B | 10.4B | 151 GB | 27 MB | 744 | 1468 |
+| DeepSeek-V4-Pro | 1562B | 37.4B | 834 GB | 39 MB | 4032 | 849 |
+| DeepSeek-V4.1-Flash | 549B | 13.2B | 293 GB | 5 MB | 1440 | 1543 |
+| Qwen3-30B-A3B | 31B | 3.0B | 31 GB | 403 MB | 152 | 564 |
+| Qwen3-235B-A22B | 235B | 21.6B | 235 GB | 789 MB | 1136 | 271 |
+| Qwen3-Next-80B-A3B | 80B | 3.6B | 80 GB | 176 MB | 392 | 1339 |
+| Qwen3.5-397B-A17B | 396B | 16.3B | 396 GB | 315 MB | 1920 | 968 |
+| Qwen3.8-27B(dense) | 27B | 25.6B | 27 GB | 419 MB | 136 | 813 |
+| Qwen3.8-Flash-Next | 125B | 6.0B | 125 GB | 214 MB | 608 | 1890 |
+| Qwen3.8-2.4T-A95B | 2420B | 93.2B | 2419 GB | 965 MB | 11776 | 517 |
+
+- **解析校验**:参数量与公开数字误差都在 2% 以内。例如 V3 公开为 671B / 37B;V4.1-Flash 技术报告给的主干是 552B;Qwen3-235B-A22B、Qwen3.5-397B-A17B、Qwen3.8-2.4T-A95B 也都对得上。
+- **纯 SRAM 跑前沿 MoE 需要几千颗芯片。** FP4 专家能省一半(V4-Flash 只要 744 颗)。
+- **V4.1 的 KV 压缩加跨层共享非常适合纯 SRAM 芯片**:8k 上下文时每条序列只要 5 MB。
+- **稀疏 / 线性注意力直接换来速度**:V3.2 比 V3 快 26%;Qwen3.5 / 3.8 的 DeltaNet 混合结构达到 1300–1900 tok/s。
+- 标 [近似] 的部分:V4 / V4.1 的 O-LoRA 分组、压缩器、hyper-connection、Engram。这些配置里有超参数,但公开资料没有给出精确的计算图。MoE 在 batch>1 时按期望激活专家数计算。
 
 ### 设计空间扫描(单芯片)
 `python examples/dse_sweep.py`:一层 `[B,1280]×[1280,1280]` int8。单元格依次为:总周期 / 每个 batch 向量的平均周期 / MXM 占用率。
@@ -280,6 +347,13 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 332 tok/s;8 → 51
 - [x] **注意力**:GQA、KV cache 追加、因果 / 树注意力 mask;SXM 置换 + 转置器;完整 decoder 块跑通
 - [x] **RMSNorm**:全 1 矩阵做跨 lane 求和 + 双字节拆分,精确
 - [x] **投机解码在模拟芯片上完整运行**:链式、树式;输出与贪心解码逐 token 一致
+- [x] RoPE、逐通道量化、HuggingFace LLaMA 导入;真实模型投机解码在模拟芯片上运行
+- [x] FP8 数据通路(E4M3 / E5M2);FP4(NVFP4)用于精度评估与性能模型
+- [x] 模型库:DeepSeek V3 ~ V4.1、Qwen3 ~ 3.8(性能模型层面)
+- [x] 持久化编译缓存
+- [ ] 借鉴 torch_tpu:一层编译、多层复用;按 320 分桶 + 并行编译;调度 / 内存校验器;OpInfo 对拍;HF 模型的 FX 规范化
+- [ ] MLA、Gated DeltaNet、V4 压缩注意力在模拟芯片上实现(目前只在性能模型里)
+- [ ] FP4 权重在模拟芯片上实现(每行 320 字节装 640 个权重)
 - [ ] 一次前向出整块草稿的 drafter(DFlash / DSpark 式):需要训练好的 drafter 权重,随机权重下接受率没有意义
 - [ ] LayerNorm(在 RMSNorm 基础上再减均值,同样可以用全 1 矩阵求 Σx)
 - [ ] 位置编码(RoPE):需要按位置做 lane 内旋转,可以用 SXM 置换 + VXM 实现
