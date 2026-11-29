@@ -6,7 +6,8 @@
 
 **能做什么**
 - 从 **MLIR**(`linalg.matmul` + `tsp.*`)或 **PyTorch**(torch.fx 导出 + int8 量化)输入模型
-- 支持算子:矩阵乘(含 int32 bias)、ReLU 融合、残差加、查表激活(GELU / SiLU / Tanh / Sigmoid)、**MoE FFN(top-k 路由)**
+- 支持算子:矩阵乘(含 int32 bias)、ReLU 融合、残差加、逐元素乘(SwiGLU)、查表激活(GELU / SiLU / Tanh / Sigmoid)、
+  **注意力**(GQA、KV cache、因果 / 树注意力 mask)、**MoE FFN(top-k 路由)** —— 完整 decoder 块可以在模拟芯片上跑通
 - **多芯片**:C2C 链路建模,流水线并行 × 张量并行,跨 node
 - 周期级模拟器**独立核对**编译器的每一个时序承诺;结果与 numpy 参考**逐字节对拍**
 - **解析性能模型**:先与周期级模拟对拍(平均误差 5%),再用来估算 70B 级模型
@@ -14,7 +15,7 @@
 ```
 PyTorch ──torch.fx + int8 PTQ──┐
                                ▼
-MLIR 模型 (func + linalg.matmul + tsp.requant / add / lut / moe_ffn)
+MLIR 模型 (func + linalg.matmul + tsp.requant / add / mul / lut / attention / moe_ffn)
    │  tsp-lower      多芯片切分、切 tile、静态 SRAM 分配、生成未定时 ISA
    ▼
 tsp.program(未定时,可跨多颗芯片)
@@ -43,6 +44,7 @@ python -m tspc examples/mlp.mlir --print-isa 40 --trace trace.json
 python -m tspc examples/mlp.mlir --chips 2                   # 两级流水线
 python -m tspc examples/mlp.mlir --set install_rows_per_cycle=16 --set lat_mxm=40
 python examples/torch_model.py      # PyTorch(FFN + 残差 + GELU + MoE)-> 2 颗芯片
+python examples/transformer_block.py   # 完整 decoder 块:decode 1 个 token vs 验证 4 节点草稿树
 python examples/dse_sweep.py        # 扫“每拍装几行权重 × batch”
 python examples/perf_70b.py         # 校验性能模型,并估算 Llama-2-70B / Llama-3-8B
 python examples/specdec_70b.py      # 投机解码各方法(EAGLE-3 / DFlash / DDTree / DSpark / Medusa)的代价
@@ -57,7 +59,9 @@ pytest -q
 | 文件 | 内容 |
 |---|---|
 | `tspc/target.py` | 硬件描述 `Target`:版图、延迟、端口容量、C2C 链路与拓扑 |
-| `tspc/dialect.py` | `tsp` 方言:tensor 层 `requant/add/lut/moe_ffn`;ISA 层 `read/read_ind/write/install/activate/matvec/matvec_out/vxm/route/send/recv`;host 接口 `preload/output` |
+| `tspc/dialect.py` | `tsp` 方言:tensor 层 `requant/add/mul/lut/attention/moe_ffn`;ISA 层 `read/read_ind/write/install/activate/matvec/matvec_out/vxm/route/send/recv/tload/temit/perm`;host 接口 `preload/output` |
+| `tspc/lower_attention.py` | 注意力的降级:q 权重构造、三遍 softmax、概率转置 + AV、拼回输出 |
+| `tspc/models.py` | 常用结构的 MLIR 生成器(注意力、decoder 块、mask) |
 | `tspc/lowering.py` | Pass `tsp-lower`:多芯片切分、需求分析、SRAM 分配、结果投递、MoE 展开 |
 | `tspc/scheduler.py` | Pass `tsp-schedule`:时空调度(编译器核心) |
 | `tspc/sim.py` | 发射 + 事件驱动的多芯片功能/周期级模拟器 + Chrome trace |
@@ -72,10 +76,11 @@ pytest -q
 单芯片一维版图,数据在 stream 上每拍移动一格(东向 +1,西向 −1):
 
 ```
-位置: 0      1        2 ........ 45    46    47 ........ 90    91       92
-     MXM_W  C2C 西口  MEM_W43 .. MEM_W0  VXM  MEM_E0 .. MEM_E43  C2C 东口  MXM_E
-     plane0,1  (偶数号链路)                                    (奇数号链路)  plane2,3
+位置: 0      1             2 ........ 45    46    47 ........ 90    91            92
+     MXM_W  SXM_W+C2C 西口  MEM_W43 .. MEM_W0  VXM  MEM_E0 .. MEM_E43  SXM_E+C2C 东口  MXM_E
+     plane0,1  (偶数号链路)                                          (奇数号链路)    plane2,3
 ```
+SXM:lane 置换(`tsp.perm`)+ 320×320 转置器(`tsp.tload` 写行、`tsp.temit` 读列)。
 多芯片:每 8 片一个 node,node 内全互联;node 之间串成一条链。
 
 | 参数 | 默认值 | 来源 |
@@ -88,6 +93,7 @@ pytest -q
 | SRAM 读 / VXM / MXM / 链路接收延迟 | 3 / 4 / 24 / 1 拍 | **假设** |
 | 单跳链路延迟 | 500 ns(450 拍) | **假设** |
 | 每 slice 每拍读写口 / 索引寄存器 | 1 读 + 1 写 / 64 个 | **假设** |
+| SXM:延迟 / 每拍置换数 / 转置器每拍行数 | 2 拍 / 8 / 8 | **假设** |
 
 标“假设”的项没有公开数据,请按你自己的设计填写。
 
@@ -113,6 +119,15 @@ pytest -q
 - 无论选中哪个专家,数据都从同一个位置出发、在同一拍到达。编译器静态地排 k 个“专家槽”,时序与路由结果无关。测试 `test_moe_timing_independent_of_routing` 验证了这一点。
 - gate 权重 × 专家输出在 VXM 的 float32 累加器里合并。
 
+### 注意力:KV cache 自然布局 + SXM 转置
+- **KV cache 每个位置一行。** 新 token 的 k/v 就是 K/V 投影的输出向量,直接当作新行使用,“追加”不需要任何搬运。
+- **QKᵀ:把 q 装进 MXM 当权重,K 的每一行流过去。** 一拍就得到位置 n 对所有 query head 的分数,结果是转置布局:每个位置一个向量,lane 对应 (token, head)。构造这份 q 权重时,先用 SXM 置换把每个 query 移到所属 kv head 的 lane 上(GQA 即块对角,不匹配的 head 填 0),再经转置器转成权重行。
+- **softmax 分三遍,每遍重算一次 QKᵀ**:`smax` 求最大值 → `ssum` 求指数和 → `sprob` 得到 int8 概率。分数的 lane 本来就对应 query,所以这三遍都是 VXM 上逐 lane 的 float32 运算,**不需要跨 lane 规约**。
+- **AV:概率按 320 个位置一块经 SXM 转置**,变成“每个 query 一个向量”,再与装进 MXM 的 V 行相乘、累加。KV cache 用自然布局时,这一次转置无法避免;这也是 Groq 芯片上设置转置单元的原因。
+- **拼回输出**:各 head 的输出经 SXM 置换移到 `[B, H·hd]` 中自己的位置,VXM 把互不重叠的部分相加。
+- **mask** 支持因果 mask 和树注意力,按转置布局预置进 SRAM。
+- **代价**:一颗芯片上约 `3·L + ⌈L/320⌉·max(40, J) + 450` 拍(L = 位置数,J = token 数 × head 数),与周期级模拟的误差约 2%。其中 **3·L 来自三遍 softmax,不会因为 TP 而减少**。
+
 ### 模拟器
 - 事件驱动:stream 按对角线存储,只在有指令的周期做计算。
 - 独立核对:每个消费者拿到的值编号必须与约定一致;recv 必须恰好在数据到达那一拍执行;端口容量与链路独占不得违反;同一时空点不得写两次。
@@ -121,9 +136,11 @@ pytest -q
 ## 实测结果
 
 ### 测试
-`pytest -q`:**26 个全部通过**,包括:
+`pytest -q`:**38 个全部通过**,包括:
 - 单芯片 / 多芯片(4 级流水线、4 片 TP、4 级 × 2 片 TP、跨 node 的 10 级流水线)的逐字节对拍;
 - padding、残差 + GELU 查表、MoE(含 padding);
+- 注意力:decode、GQA、head 跨 tile 边界、上下文超过 320、kv 分 3 块、树注意力 mask(并验证换 mask 结果会变);
+- **完整 decoder 块**(QKV → 注意力 → O → 残差 → SwiGLU FFN → 残差),单片与双片;
 - MoE 时序与路由无关:同一份二进制,6 组输入选中不同专家组合,周期数完全相同;
 - 反向测试:指令挪后 1 拍、recv 早到 1 拍、硬件延迟改 1 拍,模拟器都报 `Hazard`;
 - PyTorch 前端(1 片、2 片);
@@ -138,6 +155,15 @@ pytest -q
 [对拍] 模拟芯片 vs 量化 IR 参考: 逐字节一致
 [精度] 与 float PyTorch 的余弦相似度 0.9995(朴素 per-tensor int8 PTQ)
 ```
+
+### 完整 decoder 块跑在模拟芯片上
+`python examples/transformer_block.py`:d=640,10 个 query head / 5 个 kv head(GQA),head_dim 64,FFN 960,已有上下文 256。
+```
+[decode 1 个 token   ] 模拟 2118 拍 = 2.353 us | 1 颗芯片 | 24600 条指令 | MXM 计算占用率 9.57% | SXM 指令 607 条 | 逐字节一致
+[验证 4 节点草稿树   ] 模拟 2195 拍 = 2.439 us | 1 颗芯片 | 25344 条指令 | MXM 计算占用率 10.71% | SXM 指令 700 条 | 逐字节一致
+验证 4 个 token 的耗时 = decode 1 个的 1.04 倍
+```
+这是周期级模拟直接测出来的,不是估算:用树注意力一次验证 4 个候选 token,只比 decode 1 个 token 多 4%。
 
 ### 设计空间扫描(单芯片)
 `python examples/dse_sweep.py`:一层 `[B,1280]×[1280,1280]` int8。单元格依次为:总周期 / 每个 batch 向量的平均周期 / MXM 占用率。
@@ -156,21 +182,22 @@ pytest -q
 `python examples/perf_70b.py` 第一部分:10 个用例(单芯片 / 流水线 / TP / 不同 batch 与装权重速率),**平均绝对误差 5.3%,最大 20.0%**。最大误差出在一个很小、各 plane 负载不均的两层用例上;TP 用例误差在 1% 以内。
 
 ### 70B 级模型的单 token decode 估算
-batch=1,上下文 2048,int8 权重。注意力近似为以 KV cache 为“权重”的 matvec,softmax/norm 的延迟未计入。
+batch=1,上下文 2048,int8 权重。注意力核心按 `tsp.attention` 的实现计时(对周期级模拟拟合),norm 的延迟未计入。
 
-| 模型 | 切分 | 芯片数 | 每片权重 | 估算 |
-|---|---|---|---|---|
-| Llama-3-8B | TP=1 | 32 | 235 MB | 放不下(SRAM 231 MB) |
-| Llama-3-8B | TP=2 | 64 | 117 MB | 618 µs/token ≈ 1619 tok/s |
-| Llama-3-8B | TP=8 | 256 | 29 MB | 304 µs/token ≈ 3288 tok/s |
-| Llama-2-70B | TP=4,每 stage 1 层 | 320 | 215 MB | 2492 µs/token ≈ 401 tok/s |
-| Llama-2-70B | TP=8,每 stage 2 层 | 320 | 215 MB | 1415 µs/token ≈ 707 tok/s |
-| Llama-2-70B | TP=8,每 stage 1 层 | 640 | 107 MB | 1415 µs/token ≈ 707 tok/s |
+| 模型 | 切分 | 芯片数 | 每片权重 | 估算 | 其中注意力核心 |
+|---|---|---|---|---|---|
+| Llama-3-8B | TP=1 | 32 | 235 MB | 放不下(SRAM 231 MB) | — |
+| Llama-3-8B | TP=2 | 64 | 117 MB | 820 µs/token ≈ 1219 tok/s | 245 µs |
+| Llama-3-8B | TP=8 | 256 | 29 MB | 513 µs/token ≈ 1951 tok/s | 245 µs |
+| Llama-2-70B | TP=4,每 stage 1 层 | 320 | 215 MB | 2998 µs/token ≈ 334 tok/s | 611 µs |
+| Llama-2-70B | TP=8,每 stage 2 层 | 320 | 215 MB | 1935 µs/token ≈ 517 tok/s | 611 µs |
+| Llama-2-70B | TP=8,每 stage 1 层 | 640 | 107 MB | 1935 µs/token ≈ 517 tok/s | 611 µs |
 
-Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 400 tok/s;8 → 707;16 → 1133;32 → 1133。
+Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 332 tok/s;8 → 517;16 → 715;32 → 715。
 
 几点解读:
-- **batch=1 的延迟取决于每层能同时动用多少个 plane 装权重,而不是总芯片数。** 320 片时 TP=8 比 TP=4 快 1.8 倍;TP=8 用 640 片也没有更快。原因是各 stage 依次执行,多出来的 stage 只增加容量和多用户流水的吞吐。
+- **batch=1 的延迟取决于每层能同时动用多少个 plane 装权重,而不是总芯片数。** 320 片时 TP=8 比 TP=4 快 1.5 倍;TP=8 用 640 片也没有更快。原因是各 stage 依次执行,多出来的 stage 只增加容量和多用户流水的吞吐。
+- **注意力核心占 70B 每个 token 时间的约 32%,而且不随 TP 减少。** softmax 三遍都要把整个上下文流过一遍(3 × 2049 拍/层)。想优化,有两个方向:把位置切到多颗芯片上做(序列并行,需要跨芯片合并 max 和 sum);或者改成两遍 softmax,即先按最大值量化,AV 之后再用 SXM 广播 1/l 做归一化。
 - **r 超过 16 之后不再提速。** 每侧 32 条 stream 由 2 个 plane 分,装权重被 stream 条数封顶。想继续提速,就要同时加 stream。
 - **量级上与 Groq 公开数据一致。** Groq 公开过的 Llama-2-70B 速度约为每用户 300 tok/s(576 片),和本估算同一量级。但这里的硬件参数是假设值、权重精度也未必相同,**不能当作对真实芯片的预测**。
 
@@ -181,31 +208,31 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 400 tok/s;8 → 70
 
 | N | 1 | 4 | 8 | 16 | 32 | 64 |
 |---|---|---|---|---|---|---|
-| 耗时(相对 N=1) | 1.00 | 1.06 | 1.14 | 1.40 | 2.35 | 4.38 |
-| 其中链路(us) | 264 | 339 | 429 | 736 | 1948 | 3928 |
-| 每链路带宽 ×4 时 | 1.00 | — | 1.03 | 1.08 | 1.18 | 1.83 |
+| 耗时(相对 N=1) | 1.00 | 1.00 | 1.01 | 1.11 | 1.61 | 3.00 |
+| 其中链路(us) | 220 | 220 | 220 | 362 | 1244 | 2564 |
+| 每链路带宽 ×4 时 | 1.00 | — | 1.01 | 1.03 | 1.08 | 1.79 |
 
-- N 较小时,N 个 token 共享一次装权重,验证几乎免费。
-- **N 超过约 16 后变贵,原因是芯片间链路,不是计算。** TP 每层要 all-gather 输出,FFN 中间层有 57344 宽,传输量随 N 线性增长。每链路带宽翻 4 倍后,验证 32 个 token 只比验证 1 个多花 18%。
+- N 较小时,N 个 token 共享一次装权重,验证几乎免费。周期级模拟上的 decoder 块也印证了这一点(验证 4 个只多 4%)。
+- **N 超过约 16 后变贵,主要原因是芯片间链路,不是计算。** TP 每层要 all-gather 输出,FFN 中间层有 57344 宽,传输量随 N 线性增长。每链路带宽翻 4 倍后,验证 32 个 token 只比验证 1 个多花 8%。
 - 注意:编译器的 TP 目前对每层都按列切分,并在每层之后做 all-gather。Megatron 式的“列切分 + 行切分 + 规约”能减少一部分流量,但同样受链路带宽约束。
 
 **各方法一步的代价。** τ* 是盈亏平衡点:实测的 τ(每步平均接受的 token 数)必须大于 τ* 才有收益,加速比 = τ / τ*。
 
 | 方法 | 草稿 us | 验证 us | τ* | τ=4 时加速 | τ=6 时加速 | drafter 芯片 |
 |---|---|---|---|---|---|---|
-| EAGLE-3 链(6 步,验 7) | 135 | 1583 | 1.22 | 3.29× | 4.94× | 8 |
-| EAGLE-3 树(深 6,验 32) | 150 | 3327 | 2.46 | 1.63× | 2.44× | 8 |
-| DFlash(块 16,验 16) | 80 | 1984 | 1.46 | 2.74× | 4.11× | 8 |
-| DDTree(块 16,树 32 节点) | 80 | 3327 | 2.41 | 1.66× | 2.49× | 8 |
-| DSpark(验 8) | 80 | 1612 | 1.20 | 3.34× | 5.01× | 8 |
-| DSpark(验 16) | 80 | 1984 | 1.46 | 2.74× | 4.11× | 8 |
-| Medusa-4(验 32) | 7 | 3327 | 2.36 | 1.70× | 2.55× | 32 |
+| EAGLE-3 链(6 步,验 7) | 174 | 1949 | 1.10 | 3.64× | 5.46× | 8 |
+| EAGLE-3 树(深 6,验 32) | 176 | 3113 | 1.70 | 2.35× | 3.53× | 8 |
+| DFlash(块 16,验 16) | 86 | 2142 | 1.15 | 3.47× | 5.21× | 8 |
+| DDTree(块 16,树 32 节点) | 86 | 3113 | 1.65 | 2.42× | 3.63× | 8 |
+| DSpark(验 8) | 86 | 1955 | 1.06 | 3.79× | 5.69× | 8 |
+| DSpark(验 16) | 86 | 2142 | 1.15 | 3.47× | 5.21× | 8 |
+| Medusa-4(验 32) | 7 | 3113 | 1.61 | 2.48× | 3.72× | 32 |
 
-普通自回归为 1415 us/token(707 tok/s)。块扩散 drafter 的层数(3 层)、host 每步开销(2 us)、链路单跳延迟是假设值。
+普通自回归为 1935 us/token(517 tok/s)。块扩散 drafter 的层数(3 层)、host 每步开销(2 us)、链路单跳延迟是假设值。
 
-- **在默认链路带宽下,大树不划算。** 32 节点的树(DDTree、EAGLE-3 树)验证代价是 16 节点链的 1.7 倍。例如 DFlash 实测 τ=5 时,DDTree 要达到约 τ≥8.3 才能赢。
+- **在默认链路带宽下,大树代价偏高。** 32 节点的树(DDTree、EAGLE-3 树)验证代价是 16 节点链的约 1.45 倍。例如 DFlash 实测 τ=5 时,DDTree 要达到约 τ≥7.2 才能赢。
 - **DSpark 的动态验证长度很契合这种芯片。** 验证代价在 8~16 之后陡增,按置信度截短验证长度能省下真实的时间。实现方式是对每档长度各预编译一段静态程序,由 host 选择执行哪一段(`specdec.best_bucket`)。
-- **树方法是否值得,取决于互联带宽。** 链路带宽 ×4 后,N=32 只贵 18%,DDTree 这类大树才能把多接受的 token 变成真正的加速。
+- **树方法是否值得,取决于互联带宽。** 链路带宽 ×4 后,N=32 只贵 8%,DDTree 这类大树才能把多接受的 token 变成真正的加速。
 - **τ 需要实测。** 本模型只给出芯片这一侧的代价。各方法的 τ 取决于 drafter 和数据,可以在 GPU 上测出来再代入。
 
 ## 已知限制 / 路线图
@@ -217,8 +244,10 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 400 tok/s;8 → 70
 - [x] 从 PyTorch 导入(torch.fx;换成 torch-mlir 时,只需把它输出的 linalg 图接到 `tsp-lower` 前)
 - [x] 解析性能模型:经周期级模拟校验,用于 70B 级 DSE
 - [x] 投机解码代价模型:EAGLE-3 / DFlash / DDTree / DSpark / Medusa,盈亏平衡 τ*
-- [ ] 投机解码在周期级模拟器上真跑(draft → 验证 → host 接受):需要先支持注意力,包括树注意力的 mask
-- [ ] **注意力 / softmax / norm**:需要跨 lane 规约和 SXM 转置(QKᵀ 要对 K 做转置),目前只在性能模型里近似
+- [x] **注意力**:GQA、KV cache 追加、因果 / 树注意力 mask;SXM 置换 + 转置器;完整 decoder 块跑通
+- [ ] 投机解码在周期级模拟器上完整跑一轮(drafter → 树验证 → host 接受 → 下一轮):注意力和树 mask 已具备,还差 host 侧循环和 drafter 模型
+- [ ] **norm(RMSNorm / LayerNorm)**:需要跨 lane 求和(可以用转置器或 SXM 规约实现)
+- [ ] 注意力优化:两遍 softmax;序列并行(位置切到多颗芯片);B·H > 320 时按 query 分块
 - [ ] 多跳路由:目前只支持直连链路,包括 node 内全互联,以及 node 间相邻芯片之间的链路
 - [ ] 多操作数到达时间不一致时自动经 SRAM 中转(当前降级策略下层间都经 SRAM,尚未遇到)
 - [ ] 模调度(modulo scheduling):大模型只排一层模板再复用(目前大模型靠解析模型估算)

@@ -21,8 +21,18 @@ def cdiv(a, b):
 class Layer:
     K: int
     N: int
-    B: int = 1             # 该层每个 tile 要过几个向量(GQA 的注意力按组内 head 数算)
+    B: int = 1             # 该层每个 tile 要过几个向量
     name: str = ""
+    fixed: float | None = None   # 不是 matmul 的段(注意力核心):直接给出周期数,输出宽度为 N
+
+
+def attn_cycles(t: Target, NL: int, J: int) -> float:
+    """一颗芯片上注意力核心(tsp.attention 的实现)的周期数,对周期级模拟拟合(误差约 2%):
+    softmax 三遍,每遍 K 的每一行占 1 拍 -> 3·NL;AV 每个 320 位置块装一次 V、过 J 个 query;
+    其余(构造 q 权重、转置、拼回输出、流水延迟)约 450 拍。J = 该芯片上的 query 数 = token 数 × head 数。"""
+    inst = math.ceil(t.vl / min(t.install_rows_per_cycle, t.streams_per_dir // t.mxm_planes_per_side))
+    qtiles = cdiv(J, t.vl)                     # query 超过 320 个时要多块 q 权重,K 要多流几遍
+    return 3 * NL * qtiles + cdiv(NL, t.vl) * max(inst, J) + 450
 
 
 def chain_cycles(layers: list[Layer], t: Target, n_chips: int = 1, tp: int = 1,
@@ -55,19 +65,28 @@ def chain_cycles(layers: list[Layer], t: Target, n_chips: int = 1, tp: int = 1,
             count[(c, p)] += KT
             out_tiles[c] += 1
         end = 0.0
+        if ly.fixed is not None:                 # 注意力核心:占用本 stage 所有 plane,串行
+            end = ready + ly.fixed
+            for c in chips:
+                for p in range(t.n_planes):
+                    plane_free[(c, p)] = end
+            bd["注意力核心"] += ly.fixed
+            count = {k: 0 for k in count}
         for (c, p), n in count.items():
+            if ly.fixed is not None:
+                break
             # 第一个 tile 的权重在上一个 tile 激活后即可开始装(读指令提前发出,不额外等路程)
             start = max(ready + x_to_mxm, plane_free[(c, p)] + inst)
             last_act = start + (n - 1) * Tt
             plane_free[(c, p)] = last_act
             end = max(end, last_act + ly.B)
-        compute = end - ready
+        compute = 0.0 if ly.fixed is not None else end - ready
         ready = end + out_lat
         nxt = stage_of(i + 1) if i + 1 < L else None
         if nxt is not None and (tp > 1 or nxt != s):     # 最后一层的输出留在本芯片,由 host 取走
             # 每颗芯片把自己的输出 tile 发给需要它的芯片;不同目的芯片走不同链路,并行
             n_vec = max(out_tiles.values()) * ly.B
-            span = max(count.values()) * Tt
+            span = (ly.fixed or 0) + max(count.values(), default=0) * Tt
             ready += link_lat + max(0.0, n_vec * t.c2c_ser - span)
             bd["链路"] += link_lat + max(0.0, n_vec * t.c2c_ser - span)
         bd["计算(装权重/matvec)"] += compute
@@ -147,15 +166,15 @@ LLAMA2_70B = DecoderConfig("Llama-2-70B", 80, 8192, 28672, 64, 8, 128, 32000)
 LLAMA3_8B = DecoderConfig("Llama-3-8B", 32, 4096, 14336, 32, 8, 128, 128256)
 
 
-def decoder_layers(cfg: DecoderConfig, ctx: int, batch: int = 1):
-    """一个 transformer 层表示成串行的 matmul 段。注意力近似成两次以 KV cache 为“权重”的 matvec
-    (GQA:一组内的 query head 共用同一份 K/V,相当于 batch = heads/kv_heads);softmax / norm 的延迟忽略。
-    batch = 同时处理的 token 数(投机解码验证 N 个候选时 batch = N;树注意力的 mask 开销忽略)。"""
+def decoder_layers(cfg: DecoderConfig, ctx: int, batch: int = 1, t: Target = Target(), tp: int = 1):
+    """一个 transformer 层表示成串行的段:QKV -> 注意力核心 -> O -> gate+up -> down。
+    注意力核心按 tsp.attention 的实现计时(attn_cycles,经周期级模拟拟合);head 按 TP 均分到各芯片,
+    但 softmax 的三遍要把整个上下文流过一遍,这一项不随 TP 减少。norm 的延迟忽略。
+    batch = 同时处理的 token 数(投机解码验证 N 个候选时 batch = N)。"""
     kvd = cfg.kv_heads * cfg.head_dim
-    g = cfg.heads // cfg.kv_heads
+    J = batch * max(1, cfg.heads // tp)
     return [Layer(cfg.d, cfg.d + 2 * kvd, batch, "QKV"),
-            Layer(cfg.head_dim * cfg.kv_heads, ctx, g * batch, "QK^T"),
-            Layer(ctx, kvd, g * batch, "AV"),
+            Layer(0, cfg.heads * cfg.head_dim, batch, "attn", fixed=attn_cycles(t, ctx + batch, J)),
             Layer(cfg.d, cfg.d, batch, "O"),
             Layer(cfg.d, 2 * cfg.ffn, batch, "gate+up"),
             Layer(cfg.ffn, cfg.d, batch, "down")]
@@ -169,7 +188,7 @@ def decoder_decode(cfg: DecoderConfig, t: Target, tp: int, layers_per_stage: int
     stages = max(1, math.ceil(L / layers_per_stage))
     chain = []
     for _ in range(L):
-        chain += decoder_layers(cfg, ctx, batch)
+        chain += decoder_layers(cfg, ctx, batch, t, tp)
     per_layer = len(decoder_layers(cfg, ctx))
     if lm_head:
         chain.append(Layer(cfg.d, cfg.vocab, batch, "lm_head"))

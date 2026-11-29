@@ -6,14 +6,14 @@ from tspc.specdec import best_bucket, evaluate, verify_curve
 
 def test_verify_nearly_free_for_small_n():
     curve = {n: r for n, _, r, _ in verify_curve(LLAMA2_70B, ns=(1, 4, 8, 32))}
-    assert curve[4] < 1.10 and curve[8] < 1.20      # 小 N:N 个 token 共享一次装权重
-    assert curve[32] > 2.0                           # 大 N:TP all-gather 的链路带宽成为瓶颈
+    assert curve[4] < 1.05 and curve[8] < 1.10      # 小 N:N 个 token 共享一次装权重
+    assert curve[32] > 1.4                           # 大 N:TP all-gather 的链路带宽成为瓶颈
 
 
 def test_faster_links_move_the_knee():
     slow = {n: r for n, _, r, _ in verify_curve(LLAMA2_70B, ns=(1, 32))}
     fast = {n: r for n, _, r, _ in verify_curve(LLAMA2_70B, Target().with_(c2c_gbps=60.0), ns=(1, 32))}
-    assert fast[32] < 0.6 * slow[32]
+    assert fast[32] - 1 < 0.25 * (slow[32] - 1)      # 增量的大头来自链路
 
 
 def test_breakeven_and_bucket_choice():

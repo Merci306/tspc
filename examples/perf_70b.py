@@ -17,7 +17,8 @@ def main():
     print(f"  平均绝对误差 {sum(errs) / len(errs) * 100:.1f}%,最大 {max(errs) * 100:.1f}%\n")
 
     print("== batch=1 单 token decode 估算(上下文 2048,int8 权重)==")
-    print("  注意:装权重速率、各单元延迟、链路延迟都是假设参数;注意力用 matvec 近似,softmax/norm 延迟未计入")
+    print("  注意:装权重速率、各单元延迟、链路延迟都是假设参数;注意力核心按 tsp.attention 的实现计时"
+          "(对周期级模拟拟合),norm 未计入")
     t = Target()
     for cfg, plans in [(LLAMA3_8B, [(1, 1), (2, 1), (4, 1), (8, 1)]),
                        (LLAMA2_70B, [(4, 1), (8, 2), (8, 1)])]:

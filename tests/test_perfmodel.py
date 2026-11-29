@@ -11,6 +11,20 @@ def test_model_tracks_cycle_sim():
     assert sum(errs) / len(errs) < 0.06, rows
 
 
+def test_attention_formula_tracks_cycle_sim():
+    from tspc import compile_mlir, random_inputs, run
+    from tspc.models import attn_text, causal_mask
+    from tspc.perfmodel import attn_cycles
+    for B, H, KVH, hd, Lc in [(1, 8, 8, 40, 300), (1, 8, 2, 128, 700), (16, 8, 8, 40, 300)]:
+        text = attn_text(B, H, KVH, hd, Lc)
+        c = compile_mlir(text)
+        x = random_inputs(text)
+        x["mask"] = causal_mask(B, Lc)
+        _, st = run(c, x)
+        model = attn_cycles(Target(), Lc + B, B * H)
+        assert abs(model - st.cycles) / st.cycles < 0.05, (B, H, Lc, model, st.cycles)
+
+
 def test_70b_needs_enough_chips():
     r = decoder_decode(LLAMA2_70B, Target(), tp=4, layers_per_stage=1)
     assert r["fits"] and r["chips"] == 320
