@@ -20,7 +20,7 @@ from xdsl.dialects.builtin import (
 from xdsl.ir import Block, Dialect, ParametrizedAttribute, Region, TypeAttribute
 from xdsl.irdl import (
     IRDLOperation, irdl_attr_definition, irdl_op_definition, operand_def, opt_prop_def,
-    prop_def, region_def, result_def, traits_def, var_operand_def, opt_result_def,
+    prop_def, region_def, result_def, traits_def, var_operand_def, opt_result_def, opt_operand_def,
 )
 from xdsl.traits import NoTerminator
 
@@ -67,9 +67,10 @@ class LinkType(ParametrizedAttribute, TypeAttribute):
 # ======================= tensor 层 =======================
 @irdl_op_definition
 class RequantOp(IRDLOperation):
-    """y = clip(rint(x * scale), -128, 127),可选 relu。"""
+    """y = clip(rint((x + bias) * scale), -128, 127),可选 relu;bias 是可选的 int32 [N]。"""
     name = "tsp.requant"
     inp = operand_def(TensorType)
+    bias = opt_operand_def(TensorType)
     res = result_def(TensorType)
     scale = prop_def(FloatAttr)
     relu = opt_prop_def(UnitAttr)
@@ -141,8 +142,10 @@ class _HostIO(IRDLOperation):
 
 @irdl_op_definition
 class PreloadOp(_HostIO):
-    """host 在运行前把 tensor[index] 这一行(320 个元素,越界部分补 0)写到 slice[addr]。"""
+    """host 在运行前把 tensor[index] 这一行(320 个元素,越界部分补 0)写到 slice[addr]。
+    byte = b 表示取 int32 张量的第 b 个字节平面(int32 向量拆成 4 个字节平面存在 4 个 slice 上)。"""
     name = "tsp.preload"
+    byte = opt_prop_def(IntegerAttr)
 
 
 @irdl_op_definition
@@ -249,7 +252,7 @@ class MatvecOutOp(_Isa):
 @irdl_op_definition
 class VxmOp(_Isa):
     """VXM 运算。fn:
-        requant / requant_relu (int32 -> int8, scale)
+        requant / requant_relu (int32 -> int8, scale;可再带 4 个 bias 字节平面作为操作数)
         add2   (两个 int8,scale / scale_b)
         lut    (int8 查表,table)
         copy   (原样输出,用于把数据搬到另一个 slice)

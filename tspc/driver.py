@@ -62,16 +62,15 @@ def compile_mlir(text: str, target: Target = Target(), n_chips: int = 1, tp: int
     return Compiled(target, module, prog, stats, emit(prog), n_chips)
 
 
-def _row(arr, index, V):
-    """取 arr[index[:-1]] 这一行的第 index[-1] 个 320 宽 tile,越界部分补 0(自动 padding)。"""
+def _row(arr, index, V, byte=None):
+    """取 arr[index[:-1]] 这一行的第 index[-1] 个 320 宽 tile,越界部分补 0(自动 padding)。
+    byte 不为 None 时,arr 是 int32,取该 tile 的第 byte 个字节平面。"""
     *lead, tile = index
-    out = np.zeros(V, np.int8)
-    if any(i >= s for i, s in zip(lead, arr.shape)):
-        return out
-    row = arr[tuple(lead)]
-    seg = row[tile * V:(tile + 1) * V]
-    out[:len(seg)] = seg
-    return out
+    out = np.zeros(V, np.int32 if byte is not None else np.int8)
+    if not any(i >= s for i, s in zip(lead, arr.shape)):
+        seg = arr[tuple(lead)][tile * V:(tile + 1) * V]
+        out[:len(seg)] = seg
+    return nm.int32_byte_plane(out, byte) if byte is not None else out
 
 
 def run(c: Compiled, inputs: dict, hw: Target | None = None) -> tuple[dict, SimStats]:
@@ -79,8 +78,8 @@ def run(c: Compiled, inputs: dict, hw: Target | None = None) -> tuple[dict, SimS
     t = hw or c.target
     V = t.vl
     sim = Simulator(t)
-    for chip, s, a, name, index in c.binary.preloads:
-        sim.preload(chip, s, a, _row(np.asarray(inputs[name]), index, V))
+    for chip, s, a, name, index, byte in c.binary.preloads:
+        sim.preload(chip, s, a, _row(np.asarray(inputs[name]), index, V, byte))
     stats = sim.run(c.binary)
     result = {}
     for chip, s, a, name, (b, tt), shape in c.binary.outputs:
@@ -103,7 +102,10 @@ def reference(text: str, inputs: dict) -> np.ndarray:
             x, w = (env[v].astype(np.int64) for v in o.inputs)
             env[o.results[0]] = x @ w
         elif isinstance(o, RequantOp):
-            env[o.res] = nm.requant(env[o.inp], o.scale.value.data, o.relu is not None)
+            acc = env[o.inp].astype(np.int64)
+            if o.bias is not None:
+                acc = acc + env[o.bias].astype(np.int64)
+            env[o.res] = nm.requant(acc, o.scale.value.data, o.relu is not None)
         elif isinstance(o, AddOp):
             env[o.res] = nm.add2(env[o.a], env[o.b], o.scale_a.value.data, o.scale_b.value.data)
         elif isinstance(o, LutOp):
@@ -125,5 +127,11 @@ def random_inputs(text: str, seed: int = 0) -> dict:
     m = parse(text)
     f = next(o for o in m.ops if isinstance(o, func.FuncOp))
     rng = np.random.default_rng(seed)
-    return {a.name_hint: rng.integers(-128, 128, size=list(a.type.get_shape()), dtype=np.int8)
-            for a in f.body.block.args}
+    out = {}
+    for a in f.body.block.args:
+        shape = list(a.type.get_shape())
+        if a.type.element_type.width.data == 32:          # bias
+            out[a.name_hint] = rng.integers(-2 ** 18, 2 ** 18, size=shape, dtype=np.int32)
+        else:
+            out[a.name_hint] = rng.integers(-128, 128, size=shape, dtype=np.int8)
+    return out

@@ -45,7 +45,7 @@ class Instr:
 @dataclass
 class Binary:
     instrs: list
-    preloads: list       # [(chip, slice, addr, tensor, index)]
+    preloads: list       # [(chip, slice, addr, tensor, index, byte)]
     outputs: list        # [(chip, slice, addr, tensor, index, shape)]
 
 
@@ -72,7 +72,8 @@ def emit(prog) -> Binary:
     instrs, preloads, outputs = [], [], []
     for op in prog.body.block.ops:
         if isinstance(op, PreloadOp):
-            preloads.append(_host(op))
+            byte = op.byte.value.data if op.byte is not None else None
+            preloads.append(_host(op) + (byte,))
             continue
         if isinstance(op, OutputOp):
             outputs.append(_host(op) + (tuple(a.value.data for a in op.shape.data),))
@@ -242,7 +243,10 @@ class Simulator:
     def _vxm(self, ch, a, opnd, who, cycle):
         fn = a["fn"]
         if fn in ("requant", "requant_relu"):
-            return nm.requant(opnd[0], a["scale"], fn == "requant_relu")
+            acc = opnd[0].astype(np.int64)
+            if len(opnd) == 5:                       # 带 bias:4 个字节平面拼回 int32
+                acc = acc + nm.int32_from_planes(opnd[1:5])
+            return nm.requant(acc, a["scale"], fn == "requant_relu")
         if fn == "add2":
             return nm.add2(opnd[0], opnd[1], a["scale"], a["scale_b"])
         if fn == "lut":

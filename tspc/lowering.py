@@ -129,8 +129,8 @@ class _Lowerer:
         self.blk.add_op(op)          # xDSL 的 add_op 返回 None,包一层以便取 .res
         return op
 
-    def preload(self, chip, s, a, name, index):
-        self.preloads.append(PreloadOp(s, a, name, index, chip=chip))
+    def preload(self, chip, s, a, name, index, byte=None):
+        self.preloads.append(PreloadOp(s, a, name, index, chip=chip, byte=byte))
 
     def interleave(self, work: dict):
         keys = sorted(work)
@@ -202,7 +202,9 @@ class _Lowerer:
                 mm = pending.pop(o.inp, None)
                 if mm is None:
                     raise LoweringError("tsp.requant 的输入必须直接来自 linalg.matmul")
-                nodes.append(Node("matmul", o, [mm.inputs[0]], o.res, mm=mm))
+                n = Node("matmul", o, [mm.inputs[0]], o.res, mm=mm)
+                n.bias = o.bias
+                nodes.append(n)
             elif isinstance(o, AddOp):
                 nodes.append(Node("add", o, [o.a, o.b], o.res))
             elif isinstance(o, LutOp):
@@ -219,7 +221,7 @@ class _Lowerer:
 
     def weight_operands(self, n):
         if n.kind == "matmul":
-            return [n.mm.inputs[1]]
+            return [n.mm.inputs[1]] + ([n.bias] if n.bias is not None else [])
         if n.kind == "moe":
             return [n.op.wg, n.op.w1, n.op.w2]
         return []
@@ -336,6 +338,20 @@ class _Lowerer:
                     s, a = self.alloc.alloc(c, t.plane_side(p))
                     wloc[(kt, r, nt)] = (s, a)
                     self.preload(c, s, a, wname, (kt * V + r, nt))
+        # bias:int32 拆成 4 个字节平面,放在 plane 对侧的 4 个不同 slice 上(同拍读出、互不抢读口,
+        # 也不会和本组里读 x 的那个 slice 冲突)
+        bloc = {}
+        if n.bias is not None:
+            bname = self.names[n.bias]
+            for nt in range(NT):
+                c, p = self.chip_plane(n, nt)
+                other = "E" if t.plane_side(p) == "W" else "W"
+                used = set()
+                for byte in range(4):
+                    s, a = self.alloc.alloc(c, other, avoid=used)
+                    used.add(s)
+                    bloc[(nt, byte)] = (s, a)
+                    self.preload(c, s, a, bname, (nt,), byte=byte)
         for (c, p), (nt, kt) in self.interleave(work):
             side = t.plane_side(p)
             self.install_tile(c, p, lambda r: wloc[(kt, r, nt)])
@@ -345,7 +361,9 @@ class _Lowerer:
                     self.emit(MatvecOp(xr.res, p, b, kt == 0, chip=c))
                     continue
                 mv = self.emit(MatvecOutOp(xr.res, p, b, kt == 0, V, chip=c))
-                self.deliver(lambda mv=mv, c=c: self.vxm([mv.res], fn, c, scale=scale), out, b, nt, c)
+                extra = [self.emit(ReadOp(*bloc[(nt, byte)], V, chip=c)).res for byte in range(4)] if bloc else []
+                self.deliver(lambda mv=mv, c=c, extra=extra: self.vxm([mv.res, *extra], fn, c, scale=scale),
+                             out, b, nt, c)
 
     def read_operands(self, c, b, tt, acts):
         """读逐元素算子的多个操作数;若两个操作数恰好在同一个 slice(读口冲突且必须同拍到达),

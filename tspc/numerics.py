@@ -15,6 +15,17 @@ def requant(x, scale: float, relu: bool = False) -> np.ndarray:
     return np.clip(y, -128, 127).astype(np.int8)
 
 
+def int32_byte_plane(x, byte: int) -> np.ndarray:
+    """int32 向量的第 byte 个字节平面(小端),按 int8 存储。"""
+    return np.ascontiguousarray(np.asarray(x, "<i4")).view(np.uint8).reshape(-1, 4)[:, byte].view(np.int8)
+
+
+def int32_from_planes(planes) -> np.ndarray:
+    """4 个 int8 字节平面拼回 int32 向量(VXM 的行为)。"""
+    b = np.stack([np.asarray(p, np.int8).view(np.uint8) for p in planes], axis=-1)
+    return np.ascontiguousarray(b).view("<i4").reshape(-1).astype(np.int32)
+
+
 def add2(a, b, scale_a: float, scale_b: float) -> np.ndarray:
     y = np.rint(np.asarray(a, np.float64) * scale_a + np.asarray(b, np.float64) * scale_b)
     return np.clip(y, -128, 127).astype(np.int8)
