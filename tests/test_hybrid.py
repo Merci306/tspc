@@ -44,8 +44,8 @@ def test_hybrid_byte_exact(hyb):
 def test_hybrid_fp8_close_to_float(hyb):
     """FP8 + float32 状态的整段前向(零初始状态)与 float 前向的 logits 接近。
     阈值比纯注意力模型(cos ≈ 0.99)宽:排查结论(给定相同输入时芯片上的 GDN 与 float64 一致到 cos ≥ 0.9994)
-    是 GDN 层本身对 q/k 的精度很敏感 —— 状态 S 在 q 方向上相消时 o 很小,输出端逐 head 的 RMSNorm
-    又把这个小量放大回满幅,q 上 ~10% 的累积误差可让该层输出的 cos 掉到 0.6。部署时 GDN 的 q/k 宜用比 FP8 更高的精度。"""
+    是输出端逐 head 的门控 RMSNorm:eps = 1e-6 时它在 o≈0 附近近似阶跃函数,输入一点噪声就能让整个 head 翻符号。
+    把 eps 改成 1e-3,全部 FP8 就能到 cos 0.99;反过来全部激活 16 位、eps 不变,最差的位置仍只有 0.87。"""
     S, W, qm = hyb
     toks = list(np.random.default_rng(6).integers(0, S.vocab, 8))
     ref_f = float_forward(S, W, toks)
