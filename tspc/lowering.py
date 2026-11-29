@@ -27,7 +27,7 @@ from .dialect import (
     PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RequantPcOp, RmsNormOp, RopeOp, RouteOp, SendOp, ShuffleOp,
     VxmOp, WriteOp, _i, vec,
 )
-from xdsl.dialects.builtin import Float8E4M3FNType, Float8E5M2Type
+from xdsl.dialects.builtin import BFloat16Type, Float8E4M3FNType, Float8E5M2Type
 
 from .numerics import NVFP4_BLOCK, SQ_FMT, UNIT_SHIFT, rope_partner
 
@@ -39,6 +39,8 @@ def fmt_of(v) -> str:
         return "e4m3"
     if isinstance(el, Float8E5M2Type):
         return "e5m2"
+    if isinstance(el, BFloat16Type):          # 16 位激活:本芯片用“双 E4M3”(hi + lo/16)表示,见 numerics.split16
+        return "e4m3x2"
     return "i8"
 
 
@@ -105,10 +107,25 @@ class Act:
     needs: dict = field(default_factory=lambda: defaultdict(set))
     loc: dict = field(default_factory=dict)
     prod: object = None          # tile -> 生产它的芯片;None 表示 host 预置的输入
+    x2: bool = False             # 16 位激活:物理 tile 是 [T1 个 hi | T1 个 lo]
+
+    @property
+    def T1(self):
+        """逻辑 tile 数。"""
+        return cdiv(self.N, 320)
 
     @property
     def T(self):
-        return cdiv(self.N, 320)
+        """物理 tile 数(16 位时是两组)。"""
+        return self.T1 * (2 if self.x2 else 1)
+
+    def lt(self, tt):
+        """物理 tile -> 逻辑 tile。"""
+        return tt % self.T1
+
+    def tiles(self, tt):
+        """逻辑 tile tt 对应的物理 tile:8 位是 [tt],16 位是 [tt, T1 + tt](hi、lo)。"""
+        return [tt, self.T1 + tt] if self.x2 else [tt]
 
 
 @dataclass(eq=False)          # 按身份哈希(层模板复用里用作字典键)
@@ -309,24 +326,26 @@ class _Lowerer:
         used = {v for n in nodes for v in n.ins}
         for a in f.body.block.args:
             if a not in weights and a in used:
-                B, N = _shape(a)
-                self.acts[a] = Act(self.names[a], B, N)
+                self.acts[a] = self.new_act(self.names[a], a)
         produced = {n.res for n in nodes}
         for n in nodes:
             for v in n.ins:
                 if v not in produced and v not in self.acts:
-                    B, N = _shape(v)
-                    self.acts[v] = Act(f"__in{len(self.acts)}", B, N)
+                    self.acts[v] = self.new_act(f"__in{len(self.acts)}", v)
         for n in nodes:
-            B, N = _shape(n.res)
-            act = Act(ret_name.get(n.res, f"t{len(self.acts)}"), B, N)
+            act = self.new_act(ret_name.get(n.res, f"t{len(self.acts)}"), n.res)
             if n.kind == "matmul":
-                act.prod = (lambda node: lambda nt: self.chip_plane(node, nt)[0])(n)
+                act.prod = (lambda node, a_: lambda nt: self.chip_plane(node, a_.lt(nt))[0])(n, act)
             elif n.kind in (("moe", "attn", "sattn", "topk", "norm", "rope", "shuffle", "conv", "gdn")):
                 act.prod = (lambda c: lambda nt: c)(n.chips[0])
             else:
-                act.prod = (lambda node: lambda tt: node.chips[tt % len(node.chips)])(n)
+                act.prod = (lambda node, a_: lambda tt: node.chips[a_.lt(tt) % len(node.chips)])(n, act)
             self.acts[n.res] = act
+        for n in nodes:                               # 16 位激活目前用于:残差加、RMSNorm 的输入输出、矩阵乘的输出(如 logits)
+            if n.kind == "matmul" and self.acts[n.ins[0]].x2:
+                raise LoweringError("矩阵乘的输入暂不支持 16 位(bf16)激活")
+            if n.kind not in ("add", "norm", "matmul") and any(self.acts[v].x2 for v in [*n.ins, n.res] if v in self.acts):
+                raise LoweringError(f"{n.op.name} 暂不支持 16 位(bf16)激活")
 
         self.analyze_needs(nodes, list(ret_name))
         if seg is not None:
@@ -351,7 +370,8 @@ class _Lowerer:
                 for tt in range(out.T):
                     c = out.prod(tt)
                     s, a = out.loc[(c, "W", b, tt)]
-                    self.outputs.append(OutputOp(s, a, name, (b, tt), chip=c,
+                    self.outputs.append(OutputOp(s, a, name, (b, out.lt(tt)), chip=c,
+                                                 byte=(tt // out.T1) if out.x2 else None,
                                                  shape=ArrayAttr([IntegerAttr(out.B, i64), IntegerAttr(out.N, i64)])))
         first = self.blk.first_op
         for p in self.preloads:
@@ -361,6 +381,10 @@ class _Lowerer:
         self.prog.attributes["sram_bytes_used"] = IntegerAttr(self.alloc.used_bytes(), i64)
         self.prog.attributes["n_chips"] = IntegerAttr(self.n_chips, i64)
         return self.prog
+
+    def new_act(self, name, v):
+        B, N = _shape(v)
+        return Act(name, B, N, x2=fmt_of(v) == "e4m3x2")
 
     def collect(self, f):
         return collect_nodes(f)
@@ -423,8 +447,8 @@ class _Lowerer:
                 for v in n.ins:
                     a = self.acts[v]
                     for b in range(a.B):
-                        for tt in range(a.T):
-                            a.needs[(b, tt)].add((n.chips[tt % len(n.chips)], "W"))
+                        for tt in range(a.T):            # 16 位的 hi、lo 两个 tile 放在同一颗芯片上
+                            a.needs[(b, tt)].add((n.chips[a.lt(tt) % len(n.chips)], "W"))
             elif n.kind == "moe":
                 x = self.acts[n.ins[0]]
                 F = _shape(n.op.w1)[2]
@@ -473,8 +497,8 @@ class _Lowerer:
                     else:
                         s, a = self.alloc.alloc(c, side)
                         act.loc[key] = (s, a)
-                        if act.prod is None:          # 函数输入:host 预置
-                            self.preload(c, s, a, act.name, (b, tt))
+                        if act.prod is None:          # 函数输入:host 预置(16 位按字节平面:0 = hi,1 = lo)
+                            self.preload(c, s, a, act.name, (b, act.lt(tt)), byte=(tt // act.T1) if act.x2 else None)
 
     def patch_carry(self):
         """帧大小 = 本段在每个 slice 上分配的地址数;出口地址 = 入口地址 + 帧大小(落在下一帧的入口上)。"""
@@ -615,8 +639,8 @@ class _Lowerer:
                     continue
                 mv = self.emit(MatvecOutOp(xr.res, p, b, kt == 0, V, chip=c, fmt=xf))
                 extra = [self.emit(ReadOp(*loc, V, chip=c)).res for key, _ in extras for loc in planes[(nt, key)]]
-                self.deliver(lambda mv=mv, c=c, extra=extra: self.vxm(
-                    [mv.res, *extra], fn, c, scale=scale, pc=pc, fo=_f(fo), ush=ush or None), out, b, nt, c)
+                self.deliver_parts(lambda part, mv=mv, c=c, extra=extra: self.vxm(
+                    [mv.res, *extra], fn, c, scale=scale, pc=pc, fo=_f(fo), ush=ush or None, part=part), out, b, nt, c)
 
     def read_operands(self, c, b, tt, acts):
         """读逐元素算子的多个操作数;若两个操作数恰好在同一个 slice(读口冲突且必须同拍到达),
@@ -632,16 +656,33 @@ class _Lowerer:
             locs[1] = (s2, a2)
         return [self.emit(ReadOp(s, a, self.V, chip=c)).res for s, a in locs]
 
+    def read_tiles(self, c, b, tt, acts):
+        """读逐元素算子各操作数的逻辑 tile tt(16 位操作数读 hi、lo 两个);同组读口冲突的先搬走。"""
+        locs = [a.loc[(c, "W", b, p)] for a in acts for p in a.tiles(tt)]
+        if len(locs) == 2 and locs[0] == locs[1]:          # 同一个值用两次:读一次
+            rd = self.emit(ReadOp(*locs[0], self.V, chip=c)).res
+            return [rd, rd]
+        locs = self.distinct(c, locs, ["W"] * len(locs))
+        return [self.emit(ReadOp(s, a, self.V, chip=c)).res for s, a in locs]
+
+    def deliver_parts(self, make, out, b, tt, c):
+        """输出 16 位时 hi、lo 各一条 VXM 指令(part = 0 / 1),分别投递到物理 tile tt 和 T1 + tt。"""
+        if not out.x2:
+            self.deliver(lambda: make(None), out, b, tt, c)
+            return
+        for part in (0, 1):
+            self.deliver(lambda part=part: make(part), out, b, out.tiles(tt)[part], c)
+
     def lower_add(self, n):
         a, b_, out = self.acts[n.op.a], self.acts[n.op.b], self.acts[n.res]
         sa, sb = n.op.scale_a.value.data, n.op.scale_b.value.data
         fk = dict(fa=_f(fmt_of(n.op.a)), fb=_f(fmt_of(n.op.b)), fo=_f(fmt_of(n.res)))
         for b in range(out.B):
-            for tt in range(out.T):
+            for tt in range(out.T1):
                 c = out.prod(tt)
-                ra, rb = self.read_operands(c, b, tt, [a, b_])
-                self.deliver(lambda ra=ra, rb=rb, c=c: self.vxm([ra, rb], "add2", c, scale=sa, scale_b=sb, **fk),
-                             out, b, tt, c)
+                rd = self.read_tiles(c, b, tt, [a, b_])
+                self.deliver_parts(lambda part, rd=rd, c=c: self.vxm(rd, "add2", c, scale=sa, scale_b=sb, part=part,
+                                                                     **fk), out, b, tt, c)
 
     def lower_mul(self, n):
         a, b_, out = self.acts[n.op.a], self.acts[n.op.b], self.acts[n.res]
@@ -699,7 +740,7 @@ class _Lowerer:
         c = n.chips[0]
         x, out = self.acts[n.op.x], self.acts[n.res]
         D = _shape(n.op.x)[1]
-        T = x.T
+        T = x.T1                                     # 逻辑 tile 数(16 位输入每个逻辑 tile 读 hi、lo 两个)
         wname = self.names[n.op.w]
         s_in, s_out, eps = (getattr(n.op, k).value.data for k in ("scale_in", "scale_out", "eps"))
         # 全 1 矩阵:准备 8 行全 1 向量放在不同 slice 上,装权重时轮流读,避免抢同一个读口
@@ -721,10 +762,11 @@ class _Lowerer:
         fa, fo = fmt_of(n.op.x), fmt_of(n.res)
         for b in range(x.B):
             for tt in range(T):
-                rx = self.emit(ReadOp(*x.loc[(c, "W", b, tt)], V, chip=c)).res
+                rxs = self.read_tiles(c, b, tt, [x])
+                rx = rxs[0]
                 if fa != "i8":
-                    # FP8:x² / SQ_SCALE 编码成 E4M3,经全 1 矩阵(plane 0)求和
-                    sq = self.vxm([rx], "sqf", c, fa=fa)
+                    # FP8 / 16 位:x² / SQ_SCALE 编码成 E4M3,经全 1 矩阵(plane 0)求和
+                    sq = self.vxm(rxs, "sqf", c, fa=fa)
                     if tt < T - 1:
                         self.emit(MatvecOp(sq, 0, b, tt == 0, chip=c, fmt=SQ_FMT))
                         continue
@@ -741,10 +783,10 @@ class _Lowerer:
                 ml = self.emit(MatvecOutOp(lo, 1, b, tt == 0, V, chip=c)).res
                 self.vxm([mh, ml], "rms", c, result=False, slot=vs + b, scale=s_in, scale_b=eps, dim=D, lanes=T * V)
             for tt in range(T):
-                rx = self.emit(ReadOp(*x.loc[(c, "W", b, tt)], V, chip=c)).res
+                rxs = self.read_tiles(c, b, tt, [x])
                 rw = self.emit(ReadOp(*wloc[tt], V, chip=c)).res
-                self.deliver(lambda rx=rx, rw=rw: self.vxm([rx, rw], "rmsmul", c, slot=vs + b, scale=s_out,
-                                                            fa=_f(fa), fo=_f(fo)), out, b, tt, c)
+                self.deliver_parts(lambda part, rxs=rxs, rw=rw: self.vxm(rxs + [rw], "rmsmul", c, slot=vs + b, scale=s_out,
+                                                                         fa=_f(fa), fo=_f(fo), part=part), out, b, tt, c)
 
     def lower_shuffle(self, n):
         """每个输出 tile:来源 tile 各经一次 SXM 置换(互不重叠的 lane),VXM 把它们相加(码字与 0 相加不变)。"""

@@ -179,10 +179,12 @@ def run(c: Compiled, inputs: dict, hw: Target | None = None) -> tuple[dict, SimS
     for name, arr in list(result.items()):
         result[name] = arr[:, :next(o[5][1] for o in c.binary.outputs if o[3] == name)]
     for name, ((B, N), pl) in planes.items():
-        out = np.zeros((B, -(-N // V) * V), np.float32)
+        nb = 1 + max(k[2] for k in pl)                        # 2 个平面 = 16 位码字;4 个 = float32
+        out = np.zeros((B, -(-N // V) * V), np.int16 if nb == 2 else np.float32)
         for (b, tt, byte) in pl:
             if byte == 0:
-                out[b, tt * V:(tt + 1) * V] = nm.float32_from_planes([pl[(b, tt, j)] for j in range(4)])
+                seg = ([pl[(b, tt, j)] for j in range(nb)])
+                out[b, tt * V:(tt + 1) * V] = nm.pair16(*seg) if nb == 2 else nm.float32_from_planes(seg)
         result[name] = out[:, :N]
     return result, stats
 

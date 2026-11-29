@@ -498,6 +498,7 @@ class VxmOp(_Isa):
     masked = opt_prop_def(UnitAttr)
     dim = opt_prop_def(IntegerAttr)
     lanes = opt_prop_def(IntegerAttr)
+    part = opt_prop_def(IntegerAttr)     # 输出 16 位(双 E4M3)时:0 = 输出 hi 字节平面,1 = lo
     pc = opt_prop_def(UnitAttr)
     fa = opt_prop_def(StringAttr)        # 第一个码字类操作数的格式(省略 = i8)
     fb = opt_prop_def(StringAttr)        # 第二个码字类操作数的格式

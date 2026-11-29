@@ -2,7 +2,7 @@
 
 τ 只取决于数值(numpy 参考实现与模拟芯片逐字节一致),而每段静态程序的周期数是固定的,
 所以这里用参考实现跑解码,周期数 = 每种 N 的调用次数 × 该程序在模拟芯片上的周期数(编译一次得到)。
-用法:python examples/specdec_tau.py [--weights i8|nvfp4] [--n-new 32]
+用法:python examples/specdec_tau.py [--weights i8|nvfp4] [--resid act|bf16] [--logits act|bf16] [--n-new 32]
 """
 import argparse
 import os
@@ -45,11 +45,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--weights", default="i8", choices=["i8", "nvfp4"])
     ap.add_argument("--n-new", type=int, default=32)
+    ap.add_argument("--resid", default="act", choices=["act", "bf16"], help="残差流格式(bf16 = 16 位双 E4M3)")
+    ap.add_argument("--logits", default="act", choices=["act", "bf16"], help="logits 格式")
     a = ap.parse_args()
     qs = {}
     for name in ("JackFram/llama-160m", "JackFram/llama-68m"):
         S, W, tok, m = load_hf(name)
-        qs[name] = quantize(S, W, tok(CAL).input_ids, lmax=64, weight_fmt=a.weights)
+        qs[name] = quantize(S, W, tok(CAL).input_ids, lmax=64, weight_fmt=a.weights, resid_fmt=a.resid,
+                              out_fmt=a.logits)
     target, drafter = CountLM(qs["JackFram/llama-160m"]), CountLM(qs["JackFram/llama-68m"])
     rows = {"贪心": [], "链式 k=3": [], "树式 深 3 × 宽 2": []}
     for p in PROMPTS:
@@ -61,7 +64,7 @@ def main():
             r = fn()
             rows[label].append((r.tau, r.cycles, r.tokens == g.tokens))
     base = np.mean([c for _, c, _ in rows["贪心"]])
-    print(f"权重 {a.weights}:{len(PROMPTS)} 个 prompt,各生成 {a.n_new} 个 token;"
+    print(f"权重 {a.weights}、残差流 {a.resid}、logits {a.logits}:{len(PROMPTS)} 个 prompt,各生成 {a.n_new} 个 token;"
           f"单 token 程序 {target.makespan(1)} 拍(目标)/ {drafter.makespan(1)} 拍(drafter)")
     for label, rs in rows.items():
         taus = [t for t, _, _ in rs]

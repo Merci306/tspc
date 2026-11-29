@@ -265,7 +265,27 @@ class Simulator:
             raise Hazard(f"有 {len(self.links)} 个链路上的向量没有被接收")
         return SimStats(end, len(binary.instrs), len(chips), dict(busy))
 
+    # 这些 VXM 运算的前几个操作数是码字(依次按 fa、fb 的格式);16 位格式占两个操作数(hi、lo)
+    _CODE_OPS = {"add2": 2, "mul2": 2, "rmsmul": 1, "sqf": 1}
+
     def _vxm(self, ch, a, opnd, who, cycle):
+        fn = a["fn"]
+        if fn in self._CODE_OPS:
+            ops, merged, i = list(opnd), [], 0
+            for f in (a.get("fa", "i8"), a.get("fb", "i8"))[:self._CODE_OPS[fn]]:
+                if f == "e4m3x2":
+                    merged.append(nm.pair16(ops[i], ops[i + 1]))
+                    i += 2
+                else:
+                    merged.append(ops[i])
+                    i += 1
+            opnd = merged + ops[i:]
+        r = self._vxm_core(ch, a, opnd, who, cycle)
+        if a.get("fo") == "e4m3x2" and r is not None:          # 16 位输出:按 part 取 hi 或 lo 字节平面
+            return nm.plane16(r, a["part"])
+        return r
+
+    def _vxm_core(self, ch, a, opnd, who, cycle):
         fn = a["fn"]
         fa, fb, fo = a.get("fa", "i8"), a.get("fb", "i8"), a.get("fo", "i8")
         sh = 2.0 ** -a.get("ush", 0)                 # MXM 整数单位 -> 实数

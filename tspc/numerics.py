@@ -80,7 +80,28 @@ def decode(codes, fmt: str) -> np.ndarray:
     c = np.asarray(codes)
     if fmt == "i8":
         return c.astype(np.float64)
+    if fmt == "e4m3x2":                         # 16 位:低字节 hi、高字节 lo,值 = hi + lo/16
+        hi, lo = split16(c)
+        return _DEC["e4m3"][hi.view(np.uint8)] + _DEC["e4m3"][lo.view(np.uint8)] / 16.0
     return _DEC[fmt][c.astype(np.int8).view(np.uint8)]
+
+
+# ---- 16 位激活(“双 E4M3”,IR 里写作 bf16):x ≈ hi + lo/16,hi = E4M3(x),lo = E4M3(16·(x − hi))
+#      约 8 位有效位(与 BF16 相当),保留 FP8 的动态范围;存储 / 传输是两个 8 位平面(两个 tile 组)
+def split16(codes):
+    c = np.asarray(codes).astype(np.int64) & 0xFFFF
+    return (c & 0xFF).astype(np.uint8).view(np.int8), (c >> 8).astype(np.uint8).view(np.int8)
+
+
+def pair16(hi, lo) -> np.ndarray:
+    """两个 8 位平面 -> 16 位码字(int16 存放)。"""
+    h = np.asarray(hi, np.int8).view(np.uint8).astype(np.int64)
+    l_ = np.asarray(lo, np.int8).view(np.uint8).astype(np.int64)
+    return (h | (l_ << 8)).astype(np.uint16).view(np.int16)
+
+
+def plane16(codes, part: int) -> np.ndarray:
+    return split16(codes)[part]
 
 
 def units(codes, fmt: str) -> np.ndarray:
@@ -95,6 +116,10 @@ def encode(x, fmt: str) -> np.ndarray:
     x = np.asarray(x, np.float64)
     if fmt == "i8":
         return np.clip(np.rint(x), -128, 127).astype(np.int8)
+    if fmt == "e4m3x2":
+        hi = encode(x, "e4m3")
+        lo = encode((x - _DEC["e4m3"][hi.view(np.uint8)]) * 16.0, "e4m3")
+        return pair16(hi, lo)
     r = fp_round(x, fmt)
     vals, codes = _POS[fmt]
     c = codes[np.searchsorted(vals, np.abs(r))]

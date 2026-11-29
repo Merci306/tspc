@@ -134,10 +134,12 @@ class QuantLlama:
     emb: np.ndarray = None
     act_fmt: str = "e4m3"
     weight_fmt: str = "i8"                       # "i8"(逐通道 int8)或 "nvfp4"(E2M1 + 每 16 个一个 E4M3 块 scale)
+    resid_fmt: str = "act"                       # 残差流的格式:"act"(与激活相同)或 "bf16"(16 位,双 E4M3)
+    out_fmt: str = "act"                         # logits 的格式:"act" 或 "bf16"(FP8 logits 的前几名常被舍成同一个值,argmax 失真)
 
     @property
     def logits_fmt(self):
-        return self.act_fmt
+        return "e4m3x2" if self.out_fmt == "bf16" else self.act_fmt
 
     @property
     def n_layers(self):
@@ -152,7 +154,7 @@ class QuantLlama:
 
     def step_inputs(self, tokens, positions):
         S = self.S
-        x = encode(self.emb[list(tokens)] / self.act["h0"], self.act_fmt)
+        x = encode(self.emb[list(tokens)] / self.act["h0"], "e4m3x2" if self.resid_fmt == "bf16" else self.act_fmt)
         cq, sq = rope_tables(positions, S.heads, S.head_dim, S.theta)
         ck, sk = rope_tables(positions, S.kv_heads, S.head_dim, S.theta)
         return {"x": x, "cos": cq, "sin": sq, "cosk": ck, "sink": sk}
@@ -163,21 +165,23 @@ class QuantLlama:
         d, H, KVH, hd, F, Vv, kvd, Lm = S.d, S.heads, S.kv_heads, S.head_dim, S.ffn, S.vocab, S.kvd, self.lmax
         AT = ACT_TYPE[self.act_fmt][0]
         T = lambda n, e=AT: f"tensor<{N}x{n}x{e}>"            # noqa: E731   激活默认用 act_fmt
+        RT = "bf16" if self.resid_fmt == "bf16" else AT        # 残差流的元素类型
         body, cnt = ["  %c0 = arith.constant 0 : i32"], [0]
-        args = [f"%x: {T(d)}", f"%mask: tensor<{N}x{Lm + N}xi8>", f"%cos: {T(H * hd, 'i8')}", f"%sin: {T(H * hd, 'i8')}",
+        args = [f"%x: {T(d, RT)}", f"%mask: tensor<{N}x{Lm + N}xi8>", f"%cos: {T(H * hd, 'i8')}", f"%sin: {T(H * hd, 'i8')}",
                 f"%cosk: {T(kvd, 'i8')}", f"%sink: {T(kvd, 'i8')}"]
 
         def fresh(p):
             cnt[0] += 1
             return f"%{p}{cnt[0]}"
 
-        def lin(x, K, wname, Nn):
+        def lin(x, K, wname, Nn, OT=None):
             e, z, acc, y = fresh("e"), fresh("z"), fresh("a"), fresh("y")
+            YT = T(Nn, OT) if OT else T(Nn)                      # 输出类型(默认与激活相同)
             if self.weight_fmt == "nvfp4":
                 body.extend([
                     f'  {acc} = "tsp.matmul_nvfp4"({x}, %wq{wname}, %ws{wname}) : ({T(K)}, tensor<{K // 2}x{Nn}xi8>, '
                     f'tensor<{K // 16}x{Nn}xf8E4M3FN>) -> {T(Nn, "i32")}',
-                    f'  {y} = "tsp.requant_pc"({acc}, %s{wname}) : ({T(Nn, "i32")}, tensor<{Nn}xf32>) -> {T(Nn)}'])
+                    f'  {y} = "tsp.requant_pc"({acc}, %s{wname}) : ({T(Nn, "i32")}, tensor<{Nn}xf32>) -> {YT}'])
                 args.extend([f"%wq{wname}: tensor<{K // 2}x{Nn}xi8>", f"%ws{wname}: tensor<{K // 16}x{Nn}xf8E4M3FN>",
                              f"%s{wname}: tensor<{Nn}xf32>"])
                 return y
@@ -185,21 +189,21 @@ class QuantLlama:
                 f"  {e} = tensor.empty() : {T(Nn, 'i32')}",
                 f"  {z} = linalg.fill ins(%c0 : i32) outs({e} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",
                 f"  {acc} = linalg.matmul ins({x}, %w{wname} : {T(K)}, tensor<{K}x{Nn}xi8>) outs({z} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",
-                f'  {y} = "tsp.requant_pc"({acc}, %s{wname}) : ({T(Nn, "i32")}, tensor<{Nn}xf32>) -> {T(Nn)}'])
+                f'  {y} = "tsp.requant_pc"({acc}, %s{wname}) : ({T(Nn, "i32")}, tensor<{Nn}xf32>) -> {YT}'])
             args.extend([f"%w{wname}: tensor<{K}x{Nn}xi8>", f"%s{wname}: tensor<{Nn}xf32>"])
             return y
 
         def norm(x, wname, s_in, s_out):
             y = fresh("n")
             body.append(f'  {y} = "tsp.rmsnorm"({x}, %{wname}) <{{scale_in = {s_in:.10e} : f64, '
-                        f'scale_out = {s_out:.10e} : f64, eps = {S.eps:.6e} : f64}}> : ({T(d)}, tensor<{d}xi8>) -> {T(d)}')
+                        f'scale_out = {s_out:.10e} : f64, eps = {S.eps:.6e} : f64}}> : ({T(d, RT)}, tensor<{d}xi8>) -> {T(d)}')
             args.append(f"%{wname}: tensor<{d}xi8>")
             return y
 
         def add(x, y, sa, sb):
             z = fresh("r")
             body.append(f'  {z} = "tsp.add"({x}, {y}) <{{scale_a = {sa:.10e} : f64, scale_b = {sb:.10e} : f64}}> '
-                        f": ({T(d)}, {T(d)}) -> {T(d)}")
+                        f": ({T(d, RT)}, {T(d)}) -> {T(d, RT)}")
             return z
 
         def rope(x, D, c, s):
@@ -239,20 +243,25 @@ class QuantLlama:
             kv_out += [(k, kvd), (v, kvd)]
         sl = a[f"h{L}"]
         f = norm(h, "nf", sl, sl * self.weights["nfs"] / a["f"])
-        logits = lin(f, d, "lm", Vv)
+        LT = "bf16" if self.out_fmt == "bf16" else None        # logits 的元素类型(None = 与激活相同)
+        logits = lin(f, d, "lm", Vv, OT=LT)
         rets = [(logits, Vv)] + kv_out
-        body.append(f"  func.return {', '.join(r for r, _ in rets)} : {', '.join(T(n) for _, n in rets)}")
-        return (f"func.func @llama({', '.join(args)}) -> ({', '.join(T(n) for _, n in rets)}) {{\n"
+        rt = [T(Vv, LT) if LT else T(Vv)] + [T(n) for _, n in kv_out]
+        body.append(f"  func.return {', '.join(r for r, _ in rets)} : {', '.join(rt)}")
+        return (f"func.func @llama({', '.join(args)}) -> ({', '.join(rt)}) {{\n"
                 + "\n".join(body) + "\n}\n")
 
 
-def quantize(S: LlamaShape, W, calib_tokens, lmax=64, act_fmt="e4m3", weight_fmt="i8") -> QuantLlama:
-    """在 calib_tokens 上跑 float 前向做校准,再把权重量化(int8 逐通道,或 NVFP4);激活格式默认 FP8 E4M3。"""
+def quantize(S: LlamaShape, W, calib_tokens, lmax=64, act_fmt="e4m3", weight_fmt="i8", resid_fmt="act",
+             out_fmt="act", headroom=1.0) -> QuantLlama:
+    """在 calib_tokens 上跑 float 前向做校准,再把权重量化(int8 逐通道,或 NVFP4);激活格式默认 FP8 E4M3。
+    headroom:激活 scale 在校准最大值之上留的余量(新文本常超出校准范围,FP8 饱和会截断)。"""
     rec = {}
     float_forward(S, W, calib_tokens, rec)
     qmax = ACT_TYPE[act_fmt][1]
-    act = {k: max(v, 1e-6) / qmax for k, v in rec.items()}
-    qm = QuantLlama(S, lmax, act=act, emb=W["emb"].astype(np.float64), act_fmt=act_fmt, weight_fmt=weight_fmt)
+    act = {k: max(v, 1e-6) * headroom / qmax for k, v in rec.items()}
+    qm = QuantLlama(S, lmax, act=act, emb=W["emb"].astype(np.float64), act_fmt=act_fmt, weight_fmt=weight_fmt,
+                    resid_fmt=resid_fmt, out_fmt=out_fmt)
 
     def qw(name, m):                              # 线性层权重 [out, in] -> 存进 qm.weights,返回每个输出通道的 scale
         if weight_fmt == "nvfp4":
