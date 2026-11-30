@@ -63,7 +63,8 @@ class LMConfig:
     ffn: int = 640
     vocab: int = 640
     lmax: int = 48               # KV cache 的静态容量(多余的行用 mask 屏蔽)
-    res_scale: tuple = (1.0, 0.5, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25)   # 各层残差分支的权重
+    res_scale: tuple = (1.0, 0.5, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25)   # 各层残差分支的权重(层数更多时循环使用)
+    attn_shards: int = 1         # 注意力的序列并行段数(> 1 时位置切到 stage 内多颗芯片)
 
     @property
     def kvd(self):
@@ -116,15 +117,16 @@ def lm_text(cfg: LMConfig, N: int, n_layers: int | None = None) -> str:
         q, k, v = mm(a, d, f"%wq{P}", H * hd), mm(a, d, f"%wk{P}", kvd), mm(a, d, f"%wv{P}", kvd)
         att = fresh("att")
         body.append(f'  {att} = "tsp.attention"({q}, %kc{P}, %vc{P}, {k}, {v}, %mask) <{{heads = {H} : i64, '
-                    f'kv_heads = {KVH} : i64, head_dim = {hd} : i64, scale_qk = 5.0e-05 : f64, scale_out = 7.874e-03 : f64}}> : '
+                    f'kv_heads = {KVH} : i64, head_dim = {hd} : i64, scale_qk = 5.0e-05 : f64, scale_out = 7.874e-03 : f64'
+                    f'{f", seq_shards = {cfg.attn_shards} : i64" if cfg.attn_shards > 1 else ""}}}> : '
                     f'({T(H * hd)}, tensor<{Lm}x{kvd}xi8>, tensor<{Lm}x{kvd}xi8>, {T(kvd)}, {T(kvd)}, tensor<{N}x{Lm + N}xi8>) -> {T(H * hd)}')
-        h = add(h, mm(att, H * hd, f"%wo{P}", d), cfg.res_scale[l])
+        h = add(h, mm(att, H * hd, f"%wo{P}", d), cfg.res_scale[l % len(cfg.res_scale)])
         f2 = norm(h, f"%n2{P}")
         g, u = mm(f2, d, f"%wg{P}", ffn), mm(f2, d, f"%wu{P}", ffn)
         sg, gu = fresh("sg"), fresh("gu")
         body.append(f'  {sg} = "tsp.lut"({g}) <{{table = array<i8: {silu}>}}> : ({T(ffn)}) -> {T(ffn)}')
         body.append(f'  {gu} = "tsp.mul"({sg}, {u}) <{{scale = 1.0e-02 : f64}}> : ({T(ffn)}, {T(ffn)}) -> {T(ffn)}')
-        h = add(h, mm(gu, ffn, f"%wd{P}", d), cfg.res_scale[l])
+        h = add(h, mm(gu, ffn, f"%wd{P}", d), cfg.res_scale[l % len(cfg.res_scale)])
         kv_out += [(k, kvd), (v, kvd)]
     args += [f"%nf: tensor<{d}xi8>", f"%wl: tensor<{d}x{V}xi8>"]
     logits = mm(norm(h, "%nf"), d, "%wl", V, 3e-4)

@@ -153,6 +153,7 @@ class Segment:
     extra_needs: dict = field(default_factory=dict)
     base: dict = field(default_factory=dict)
     needs_only: bool = False
+    chips: list = None                # 全部节点放在这组芯片上(层模板复用的“跨 stage 边界层”用;不按流水线切分)
 
 
 _PH = 1 << 30          # 帧出口的占位地址(降级结束、帧大小已知后改成真实地址)
@@ -319,6 +320,9 @@ class _Lowerer:
             for i, r in enumerate(rets):
                 ret_name.setdefault(r, "out" if i == 0 else f"out{i}")
         self.partition(nodes)
+        if seg is not None and seg.chips is not None:
+            for n in nodes:
+                n.chips = list(seg.chips[:1] if n.kind == "moe" else seg.chips)
         weights = {v for n in nodes for v in self.weight_operands(n)}
 
         # 激活张量:函数参数(没被本段用到的参数直接忽略),以及段外产生的输入(段的边界)
@@ -521,10 +525,8 @@ class _Lowerer:
             if c == p:
                 by_dir[+1 if side == "E" else -1].append(("w", side))
         for c in sorted({c for c, _ in need if c != p}):
-            l = t.find_link(p, c)
-            if l is None:
-                raise LoweringError(f"芯片 {p} 到 {c} 没有直连链路(多跳路由尚未实现)")
-            by_dir[+1 if t.link_pos(l) > t.vxm_pos else -1].append(("s", c, l))
+            path = self.route(p, c)
+            by_dir[+1 if t.link_pos(path[0][1]) > t.vxm_pos else -1].append(("s", c, path))
         for d in (-1, +1):
             if not by_dir[d]:
                 continue
@@ -534,13 +536,41 @@ class _Lowerer:
                     s, a = act.loc[(p, item[1], b, tt)]
                     self.emit(WriteOp(v, s, a, chip=p))
                     continue
-                _, c, l = item
-                snd = self.emit(SendOp(v, l, chip=p))
-                c2, l2 = t.link_peer(p, l)
-                rcv = self.emit(RecvOp(snd.res, l2, self.V, chip=c2))
-                for side in sorted(s for cc, s in need if cc == c2):
-                    s_, a_ = act.loc[(c2, side, b, tt)]
-                    self.emit(WriteOp(rcv.res, s_, a_, chip=c2))
+                _, c, path = item
+                val = v
+                for k, (frm, l) in enumerate(path):
+                    if k:                          # 中转芯片:收到的值经 VXM 转到下一条链路(无需落 SRAM)
+                        val = self.vxm([val], "copy", frm)
+                    snd = self.emit(SendOp(val, l, chip=frm))
+                    nxt, l2 = t.link_peer(frm, l)
+                    val = self.emit(RecvOp(snd.res, l2, self.V, chip=nxt)).res
+                for side in sorted(s for cc, s in need if cc == c):
+                    s_, a_ = act.loc[(c, side, b, tt)]
+                    self.emit(WriteOp(val, s_, a_, chip=c))
+
+    def route(self, a, b):
+        """芯片 a 到 b 的最短链路路径 [(发送芯片, 链路号), ...](node 内全互联,node 间只有 7 号芯片 -> 下一个 node 的 0 号芯片)。"""
+        if not hasattr(self, "_routes"):
+            self._routes = {}
+        if (a, b) not in self._routes:
+            t, prev, frontier = self.t, {a: None}, [a]
+            while frontier and b not in prev:
+                nxt = []
+                for c in frontier:
+                    for l in range(16):
+                        pe = t.link_peer(c, l)
+                        if pe is not None and pe[0] not in prev and 0 <= pe[0] < max(self.n_chips, a + 1, b + 1):
+                            prev[pe[0]] = (c, l)
+                            nxt.append(pe[0])
+                frontier = nxt
+            if b not in prev:
+                raise LoweringError(f"芯片 {a} 到 {b} 没有链路可达")
+            path, c = [], b
+            while prev[c] is not None:
+                path.append(prev[c])
+                c = prev[c][0]
+            self._routes[(a, b)] = path[::-1]
+        return self._routes[(a, b)]
 
     def vxm(self, ins, fn, chip, result=True, **kw):
         op = self.emit(VxmOp(ins, fn, vec(i8, self.V) if result else None, chip=chip, **kw))

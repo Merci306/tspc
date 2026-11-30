@@ -42,6 +42,35 @@ PATCH = {
 }
 PATCHABLE = {k: {a for m in v.values() for a in m.values()} for k, v in PATCH.items()}
 
+
+def _gdn_sc(op):
+    s = [float(x) for x in op.scales.get_values()]           # s_q, s_k, s_v, s_a, s_b, s_z, s_w, s_o, s_out, eps
+    return s, float(op.dk.value.data), float(op.dv.value.data)
+
+
+# 标量分散在几条指令的 fs 数组里的节点:用函数从节点属性算出各条指令的参数(与降级时的写法一致)
+PATCH_FN = {
+    "gdn": {"gdn_acc": lambda op: {"fs": [_gdn_sc(op)[0][1], _gdn_sc(op)[0][0]]},
+            "gdn_gate": lambda op: {"fs": _gdn_sc(op)[0][3:5]},
+            "gdn_mix": lambda op: {"fs": [_gdn_sc(op)[0][2], _gdn_sc(op)[1]]},
+            "gdn_sq": lambda op: {"fs": [_gdn_sc(op)[0][7]]},
+            "gdn_norm": lambda op: {"fs": [_gdn_sc(op)[0][i] for i in (7, 9)] + [_gdn_sc(op)[2]]
+                                    + [_gdn_sc(op)[0][i] for i in (5, 6, 8)]},
+            "gdn_upd": lambda op: {"fs": [_gdn_sc(op)[0][1]]}},
+    "conv": {"conv": lambda op: {"fs": [op.scale_x.value.data, op.scale_w.value.data, op.scale_out.value.data,
+                                        1.0 if op.silu is not None else 0.0]}},
+}
+PATCHABLE.update({"gdn": {"scales"}, "conv": {"scale_x", "scale_w", "scale_out"}})
+
+
+def _patch_values(node, fn) -> dict:
+    """节点 node 产生的 fn 指令上,随层变化的立即数:{参数: 值}。"""
+    f = PATCH_FN.get(node.kind, {}).get(fn)
+    if f is not None:
+        return f(node.op)
+    return {arg: _pyval(node.op.properties[attr]) for arg, attr in PATCH.get(node.kind, {}).get(fn, {}).items()
+            if attr in node.op.properties}
+
 # 段 B 放在已放置的段 A 之后时,B 的某类资源首次使用必须晚于 A 的哪些资源的最后一次使用
 _AFTER = {"inst": ("act",), "act": ("inst", "mv"), "macc": ("macc",), "vslot": ("vslot",), "reg": ("reg",),
           "tr": ("tr",), "rd": ("wr",), "wr": ("rd", "wr")}
@@ -74,6 +103,7 @@ class Plan:
     t_outputs: dict       # 模板值 -> 输出名
     h_outputs: dict       # head 值 -> 输出名
     h_inputs: dict        # head 用到的末层值 -> 对应的模板值
+    period: int = 1       # 模板包含几个原始层(混合层型时 > 1)
 
 
 def plan(f) -> Plan:
@@ -103,9 +133,23 @@ def plan(f) -> Plan:
     ids = sorted({l for l in layer.values() if l != HEAD})
     if any(l < 0 for l in ids):
         raise NotStackable("第一层之前还有算子")
-    L = len(ids)
-    if L < 2 or ids != list(range(L)):
+    L0 = len(ids)
+    if L0 < 2 or ids != list(range(L0)):
         raise NotStackable("少于两层,或层号不连续")
+    # 各层结构不全相同时(如 3 层 GDN + 1 层注意力),找最小的周期 P:每 P 层合成一个“超级层”当模板
+    err = None
+    for P in [p for p in range(1, L0 // 2 + 1) if L0 % p == 0]:
+        try:
+            return _plan_period(f, nodes, rets, names, per_layer, prod, layer, L0, P)
+        except NotStackable as e:
+            err = err or e
+    raise err or NotStackable("找不到重复的层结构")
+
+
+def _plan_period(f, nodes, rets, names, raw_per_layer, prod, raw_layer, L0, P) -> "Plan":
+    per_layer = {a: (base, l // P) for a, (base, l) in raw_per_layer.items()}
+    layer = {n: (l if l == HEAD else l // P) for n, l in raw_layer.items()}
+    L = L0 // P
     by = [[n for n in nodes if layer[n] == l] for l in range(L)]
     head = [n for n in nodes if layer[n] == HEAD]
     idx = {n: i for l in range(L) for i, n in enumerate(by[l])}
@@ -182,7 +226,7 @@ def plan(f) -> Plan:
                     raise NotStackable("head 读了非末层的值")
                 h_inputs[v] = by[0][idx[prod[v]]].res
     carry = {by[0][j].res: x for x, j in carry_idx.items()}
-    return Plan(f, by, head, names, name_map, carry, out_map, t_outputs, h_outputs, h_inputs)
+    return Plan(f, by, head, names, name_map, carry, out_map, t_outputs, h_outputs, h_inputs, P)
 
 
 # ============================ 段的资源画像 ============================
@@ -260,17 +304,10 @@ def profile(binary: Binary, t: Target, iface=frozenset()) -> Profile:
     return Profile(plist, tracks, first, last, end)
 
 
-def _shift_mem(prof: Profile, off: dict) -> Profile:
-    """把画像里的接口地址按帧平移(off: (chip, slice) -> 地址偏移)。"""
-    def mv(d):
-        return {(k[0], k[1], k[2], k[3] + off.get((k[1], k[2]), 0)) if k[0] in ("rd", "wr") else k: v
-                for k, v in d.items()}
-    return Profile(prof.ports, prof.tracks, mv(prof.first), mv(prof.last), prof.makespan)
-
-
 # ============================ 5. 段级调度 ============================
 class Image:
-    """已放置的各段的资源占用(绝对周期)。"""
+    """已放置的各段的资源占用(绝对周期)。段可以带芯片偏移 dc 与地址偏移 off((模板芯片, slice) -> 偏移)放置,
+    不必为每份拷贝重建画像。"""
 
     def __init__(self, t: Target):
         self.cap = t.port_capacity()
@@ -281,60 +318,76 @@ class Image:
         self.last = {}
         self.makespan = 0
 
-    def lower_bound(self, prof):
+    @staticmethod
+    def _key(key, dc, off):
+        """资源键按芯片偏移(以及接口地址的帧偏移)平移;键的第 2 项都是芯片号。"""
+        if key[0] in ("rd", "wr"):
+            return (key[0], key[1] + dc, key[2], key[3] + (off or {}).get((key[1], key[2]), 0))
+        return (key[0], key[1] + dc) + key[2:]
+
+    def lower_bound(self, prof, dc=0, off=None):
         lb = 0
         for key, f in prof.first.items():
+            k = self._key(key, dc, off)
             for k2 in _AFTER.get(key[0], ()):
-                la = self.last.get((k2,) + key[1:])
+                la = self.last.get((k2,) + k[1:])
                 if la is not None:
                     lb = max(lb, la - f + 1)
         return lb
 
-    def _port_bump(self, prof, d):
+    def _port_bump(self, prof, d, dc):
         bump = d
         for key3, c, n in prof.ports:
             if d + c > self.port_end:
                 break
+            k3 = (key3[0] + dc, key3[1], key3[2])
             x, cap = d + c, self.cap[key3[2]]
-            while self.slots.get((key3, x), 0) + n > cap:
+            while self.slots.get((k3, x), 0) + n > cap:
                 x += 1
             if x != d + c:
                 bump = max(bump, x - c)
         return bump
 
-    def _stream_conflict(self, prof, d):
+    def _stream_conflict(self, prof, d, dc):
         for ch, dd, s, k, lo, hi, t0, _ in prof.tracks:
             if d + t0 > self.track_end:
                 break
-            for a, b in self.streams.get((ch, dd, s, k - dd * d), ()):
+            for a, b in self.streams.get((ch + dc, dd, s, k - dd * d), ()):
                 if not (hi < a or lo > b):
                     return True
         return False
 
-    def place(self, prof) -> int:
-        d = self.lower_bound(prof)
+    def place(self, prof, dc=0, off=None) -> int:
+        d = self.lower_bound(prof, dc, off)
         while True:
-            nd = self._port_bump(prof, d)
+            nd = self._port_bump(prof, d, dc)
             if nd != d:
                 d = nd
-            elif self._stream_conflict(prof, d):
+            elif self._stream_conflict(prof, d, dc):
                 d += 1
             else:
                 return d
 
-    def commit(self, prof, d):
+    def commit(self, prof, d, dc=0, off=None):
         for key3, c, n in prof.ports:
-            k = (key3, c + d)
+            k = ((key3[0] + dc, key3[1], key3[2]), c + d)
             self.slots[k] = self.slots.get(k, 0) + n
         if prof.ports:
             self.port_end = max(self.port_end, d + prof.ports[-1][1])
         for ch, dd, s, k, lo, hi, _, t1 in prof.tracks:
-            self.streams[(ch, dd, s, k - dd * d)].append((lo, hi))
+            self.streams[(ch + dc, dd, s, k - dd * d)].append((lo, hi))
             self.track_end = max(self.track_end, d + t1)
         for key, c in prof.last.items():
-            if c + d > self.last.get(key, -1):
-                self.last[key] = c + d
+            k = self._key(key, dc, off)
+            if c + d > self.last.get(k, -1):
+                self.last[k] = c + d
         self.makespan = max(self.makespan, d + prof.makespan)
+
+    def drop_chips(self, chips):
+        """这些芯片以后不会再被用到(前面的流水线 stage 已经排完):丢掉它们的端口与 stream 占用,省内存。"""
+        chips = set(chips)
+        self.slots = {k: v for k, v in self.slots.items() if k[0][0] not in chips}
+        self.streams = defaultdict(list, {k: v for k, v in self.streams.items() if k[0] not in chips})
 
 
 # ============================ 主流程 ============================
@@ -358,144 +411,223 @@ def _patch_table(p: Plan, bin_t: Binary):
         if ins.src is None:
             continue
         n0 = p.layers[0][ins.src]
-        for arg, attr in PATCH.get(n0.kind, {}).get(_instr_fn(ins), {}).items():
-            if attr in n0.op.properties and ins.args.get(arg) != _pyval(n0.op.properties[attr]):
-                raise AssertionError(f"层模板:{n0.kind} 的 {attr} 与指令参数 {arg} 对不上(PATCH 表需更新)")
+        for arg, val in _patch_values(n0, _instr_fn(ins)).items():
+            if ins.args.get(arg) != val:
+                raise AssertionError(f"层模板:{n0.kind} 的指令参数 {arg} 与节点属性对不上(PATCH 表需更新)")
     table = []
     for nodes in p.layers:
         tb = {}
         for i, fn in used:
             n = nodes[i]
-            m = {arg: _pyval(n.op.properties[attr]) for arg, attr in PATCH.get(n.kind, {}).get(fn, {}).items()
-                 if attr in n.op.properties}
+            m = _patch_values(n, fn)
             if m:
                 tb[(i, fn)] = m
         table.append(tb)
     return table
 
 
-def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: int = 1):
-    """层模板复用编译。不适用时抛 NotStackable(由调用方回退到整体编译)。"""
+def _stamp(bin_, d, dc, off, vo, tb=None):
+    """一份拷贝的指令:周期 +d、芯片 +dc、地址 +off[(模板芯片, slice)]、vid +vo、立即数按 tb 替换。"""
+    out = []
+    for ins in bin_.instrs:
+        a = ins.args
+        o = off.get((ins.chip, a["slice"]), 0) if "slice" in a else 0
+        if o and ins.op in ("tsp.read", "tsp.write"):
+            a = dict(a, addr=a["addr"] + o)
+        elif o and ins.op == "tsp.read_ind":
+            a = dict(a, base=a["base"] + o)
+        if tb is not None and ins.src is not None:
+            m = tb.get((ins.src, _instr_fn(ins)))
+            if m:
+                a = dict(a, **m)
+        out.append(Instr(ins.cycle + d, ins.chip + dc, ins.unit, ins.port, ins.op, a,
+                         [(v + vo, dd, ss) for v, dd, ss in ins.ins],
+                         None if ins.out is None else (ins.out[0] + vo,) + tuple(ins.out[1:]),
+                         None if ins.link_in is None else ins.link_in + vo,
+                         None if ins.link_out is None else ins.link_out + vo))
+    return out
+
+
+def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: int = 1, materialize: bool = True):
+    """层模板复用编译。不适用时抛 NotStackable(由调用方回退到整体编译)。
+    多个流水线 stage(n_chips > tp)时:层按顺序均分到各 stage;stage 内的层用“内部模板”(残差流出口留在本组芯片
+    的下一帧),每个 stage 的最后一层用“边界模板”(出口经链路送到下一组芯片第 0 帧的入口);模板按芯片平移到各 stage。
+    materialize=False:只算出精确的调度(各段起始周期、总周期),不展开整张指令表 —— 用于 70B 级这种
+    展开后有上亿条指令、模拟不动的模型(拼接的正确性由小模型的逐字节对拍保证)。"""
     from .driver import Compiled, parse
-    if n_chips != tp:
-        raise NotStackable("层模板复用目前只支持单个流水线 stage(n_chips == tp)")
+    if n_chips % tp:
+        raise NotStackable("芯片数必须是 tp 的整数倍")
+    stages = n_chips // tp
+    if stages > 1 and not (n_chips <= target.chips_per_node or tp % target.chips_per_node == 0):
+        raise NotStackable("跨 stage 盖章要求按芯片平移后链路拓扑不变(全部在一个 node 内,或 tp 是 node 大小的整数倍)")
     t0 = time.time()
     module = parse(text)
     f = next(iter(module.ops))
     p = plan(f)
     L = len(p.layers)
+    if stages > L:
+        raise NotStackable("流水线 stage 比层多")
     V = target.vl
+    st_of = [l * stages // L for l in range(L)]
+    members = [[l for l in range(L) if st_of[l] == s] for s in range(stages)]
+    ops0 = {n.op for n in p.layers[0]}
 
-    # head 需要末层把它的输入放在哪些 (chip, side)
+    # head 需要末层把它的输入放在哪些 (chip, side)(head 放在最后一个 stage,按模板芯片 0..tp-1 编译后平移)
     head_needs = {}
     if p.head:
-        hl = _Lowerer(target, n_chips, tp)
+        hl = _Lowerer(target, tp, tp)
         hl.run(f, Segment(ops={n.op for n in p.head}, outputs=p.h_outputs, needs_only=True))
         head_needs = {p.h_inputs[v]: dict(hl.acts[v].needs) for v in p.h_inputs}
 
-    # 3. 模板 = 第 0 层
-    tl = _Lowerer(target, n_chips, tp)
+    # 3. 内部模板 = 第 0 层(芯片 0..tp-1)
+    tl = _Lowerer(target, tp, tp)
     tl.tag_src = True
-    prog_t = tl.run(f, Segment(ops={n.op for n in p.layers[0]}, outputs=p.t_outputs, carry=p.carry,
-                               extra_needs=head_needs))
+    prog_t = tl.run(f, Segment(ops=ops0, outputs=p.t_outputs, carry=p.carry, extra_needs=head_needs))
     U = {k: n for k, n in tl.alloc.next.items() if n}               # 帧大小
     sched_t = schedule_program(prog_t, target)
     bin_t = emit(prog_t)
     t_tmpl = time.time() - t0
+    xin = {x: dict(tl.acts[x].loc) for x in p.carry.values()}       # 入口在帧内的位置
 
-    # head:输入钉在末层写出的位置(模板位置 + (L-1) 帧),分配从所有帧之后开始
-    def shift(loc, c, k):
-        s, a = loc
-        return s, a + k * U.get((c, s), 0)
-    pins, top = {}, {cs: L * n for cs, n in U.items()}
+    # 边界模板:同样一层,入口钉在内部模板的入口位置,出口送到芯片 +tp 的第 0 帧入口
+    bin_b, sched_b, Ub = None, None, {}
+    if stages > 1:
+        pins_b, extra_b, base_b = {}, {}, {}
+        for out_v, in_v in p.carry.items():
+            pins_b[in_v] = xin[in_v]
+            pins_b[out_v] = {(c + tp, sd, b, tt): loc for (c, sd, b, tt), loc in xin[in_v].items()}
+            need = defaultdict(set)
+            for (c, sd, b, tt) in xin[in_v]:
+                need[(b, tt)].add((c + tp, sd))
+            extra_b[out_v] = dict(need)
+            for (c, sd, b, tt), (s, a) in xin[in_v].items():
+                base_b[(c, s)] = max(base_b.get((c, s), 0), a + 1)
+        bl = _Lowerer(target, 2 * tp, tp)
+        bl.tag_src = True
+        prog_b = bl.run(f, Segment(ops=ops0, outputs=p.t_outputs, pins=pins_b, extra_needs=extra_b, base=base_b,
+                                   chips=list(range(tp))))
+        Ub = {k: n for k, n in bl.alloc.next.items() if n and k[0] < tp}
+        sched_b = schedule_program(prog_b, target)
+        bin_b = emit(prog_b)
+
+    # 各份拷贝:(层号, stage, 类型, 帧号)
+    copies = []
+    for s, ls in enumerate(members):
+        for k, l in enumerate(ls):
+            boundary = s < stages - 1 and k == len(ls) - 1
+            copies.append((l, s, "b" if boundary else "t", k))
+
+    def off_of(kind, k):
+        return {cs: k * n for cs, n in U.items()}
+
+    # head:输入钉在最后一个 stage 末层写出的位置,分配从这个 stage 的所有帧之后开始
+    nl = len(members[-1])
+    pins, top_h = {}, {cs: nl * n for cs, n in U.items()}
     for hv, tv in p.h_inputs.items():
-        pins[hv] = {key: shift(loc, key[0], L - 1) for key, loc in tl.acts[tv].loc.items()}
+        pins[hv] = {key: (s, a + (nl - 1) * U.get((key[0], s), 0)) for key, (s, a) in tl.acts[tv].loc.items()}
         for key, (s, a) in pins[hv].items():
-            top[(key[0], s)] = max(top.get((key[0], s), 0), a + 1)
+            top_h[(key[0], s)] = max(top_h.get((key[0], s), 0), a + 1)
     bin_h, sched_h = None, None
     if p.head:
-        hl = _Lowerer(target, n_chips, tp)
-        prog_h = hl.run(f, Segment(ops={n.op for n in p.head}, outputs=p.h_outputs, pins=pins, base=dict(top)))
+        hl = _Lowerer(target, tp, tp)
+        prog_h = hl.run(f, Segment(ops={n.op for n in p.head}, outputs=p.h_outputs, pins=pins, base=dict(top_h)))
         sched_h = schedule_program(prog_h, target)
         bin_h = emit(prog_h)
         for cs, n in hl.alloc.next.items():
-            top[cs] = max(top.get(cs, 0), n)
+            top_h[cs] = max(top_h.get(cs, 0), n)
+
+    # SRAM:每个 stage 的帧 + 边界帧(+ 最后一个 stage 的 head)
+    top = {}
+    for s, ls in enumerate(members):
+        n_int = len(ls) - (1 if s < stages - 1 else 0)
+        for (c, sl), n in U.items():
+            top[(c + s * tp, sl)] = max(top.get((c + s * tp, sl), 0), n_int * n)
+        if s < stages - 1:
+            for (c, sl), n in Ub.items():
+                top[(c + s * tp, sl)] = max(top.get((c + s * tp, sl), 0), n_int * U.get((c, sl), 0) + n)
+    for (c, sl), n in top_h.items():
+        key = (c + (stages - 1) * tp, sl)
+        top[key] = max(top.get(key, 0), n)
     for (c, s), n in top.items():
         if n > target.mem_words:
-            raise NotStackable(f"芯片 {c} 的 slice {s} 放不下 {L} 层(需要 {n} 个地址)")
+            raise NotStackable(f"芯片 {c} 的 slice {s} 放不下(需要 {n} 个地址)")
 
-    # 接口地址:层入口、层出口、head 读的末层值(模板内的帧内地址)
+    # 接口地址(模板芯片、帧内地址):层入口、层出口、head 读的末层值;边界模板还有对面芯片上的入口
     iface = set()
     for tv in list(p.carry) + list(p.carry.values()) + list(p.h_inputs.values()):
         for key, (s, a) in tl.acts[tv].loc.items():
             iface.add((key[0], s, a))
     prof_t = profile(bin_t, target, frozenset(iface))
+    prof_b = None
+    if bin_b is not None:
+        ib = {(key[0], s, a) for in_v in p.carry.values() for key, (s, a) in xin[in_v].items()}
+        ib |= {(key[0] + tp, s, a) for in_v in p.carry.values() for key, (s, a) in xin[in_v].items()}
+        prof_b = profile(bin_b, target, frozenset(ib))
 
-    # 5. 段级调度
+    # 5. 段级调度(各 stage 依次;一个 stage 排完就丢掉它的端口占用以省内存)
     img, offs = Image(target), []
-    for l in range(L):
-        pr = _shift_mem(prof_t, {cs: l * n for cs, n in U.items()})
-        d = img.place(pr)
-        img.commit(pr, d)
+    cur = 0
+    for (l, s, kind, k) in copies:
+        if s != cur:
+            img.drop_chips(range(cur * tp, s * tp))
+            cur = s
+        pr = prof_b if kind == "b" else prof_t
+        off = off_of(kind, k)
+        d = img.place(pr, s * tp, off)
+        img.commit(pr, d, s * tp, off)
         offs.append(d)
     dh = None
     if bin_h is not None:
         hif = frozenset((key[0], s, a) for locs in pins.values() for key, (s, a) in locs.items())
         prof_h = profile(bin_h, target, hif)
-        dh = img.place(prof_h)
-        img.commit(prof_h, dh)
+        dh = img.place(prof_h, (stages - 1) * tp)
+        img.commit(prof_h, dh, (stages - 1) * tp)
 
-    # 4. 盖章:平移地址、换名、换立即数、平移 vid
+    n_t, n_b = len(bin_t.instrs), len(bin_b.instrs) if bin_b else 0
+    n_instr = sum(n_b if kind == "b" else n_t for (_, _, kind, _) in copies) + (len(bin_h.instrs) if bin_h else 0)
+    busy = defaultdict(int)
+    for (l, s, kind, k) in copies:
+        for (c, u, pt), v in (sched_b if kind == "b" else sched_t).busy.items():
+            busy[(c + s * tp, u, pt)] += v
+    if sched_h is not None:
+        for (c, u, pt), v in sched_h.busy.items():
+            busy[(c + (stages - 1) * tp, u, pt)] += v
+    n_groups = sum((sched_b if kind == "b" else sched_t).n_groups for (_, _, kind, _) in copies)
+    stats = ScheduleStats(img.makespan, n_instr, n_groups + (sched_h.n_groups if sched_h else 0), dict(busy))
+    info = {"layers": L, "period": p.period, "stages": stages, "offsets": offs, "head_offset": dh,
+            "layer_cycles": prof_t.makespan, "template_instr": n_t, "boundary_instr": n_b,
+            "head_instr": len(bin_h.instrs) if bin_h else 0, "template_s": t_tmpl, "total_s": time.time() - t0}
+    if not materialize:
+        info["total_s"] = time.time() - t0
+        return Compiled(target, None, None, stats, None, n_chips, sum(top.values()) * V, info=info)
+
+    # 4. 盖章:平移周期 / 芯片 / 地址 / vid,换参数名与立即数
     patches = _patch_table(p, bin_t)
     carry_names = {p.names[x] for x in p.carry.values()}
-    nv = _nvids(bin_t)
+    nv = max(_nvids(bin_t), _nvids(bin_b) if bin_b else 0)
     instrs, preloads, outputs = [], [], []
-    for l, d in enumerate(offs):
-        vo, tb = l * nv, patches[l]
-        for ins in bin_t.instrs:
-            a = ins.args
-            if l and ins.op in ("tsp.read", "tsp.write"):
-                a = dict(a, addr=a["addr"] + l * U[(ins.chip, a["slice"])])
-            elif l and ins.op == "tsp.read_ind":
-                a = dict(a, base=a["base"] + l * U[(ins.chip, a["slice"])])
-            if ins.src is not None:
-                m = tb.get((ins.src, _instr_fn(ins)))
-                if m:
-                    a = dict(a, **m)
-            instrs.append(Instr(ins.cycle + d, ins.chip, ins.unit, ins.port, ins.op, a,
-                                [(v + vo, dd, ss) for v, dd, ss in ins.ins],
-                                None if ins.out is None else (ins.out[0] + vo,) + tuple(ins.out[1:]),
-                                None if ins.link_in is None else ins.link_in + vo,
-                                None if ins.link_out is None else ins.link_out + vo))
+    for i, ((l, s, kind, k), d) in enumerate(zip(copies, offs)):
+        b_ = bin_b if kind == "b" else bin_t
+        off = off_of(kind, k)
+        dc = s * tp
+        instrs += _stamp(b_, d, dc, off, i * nv, patches[l])
         nm = p.name_map[l]
-        for (c, s, a, name, index, byte, xform) in bin_t.preloads:
-            if l and name in carry_names:
-                continue                     # 入口由上一层写入
-            preloads.append((c, s, a + l * U.get((c, s), 0), nm.get(name, name), index, byte, xform))
-        for (c, s, a, name, index, shape, byte) in bin_t.outputs:
-            outputs.append((c, s, a + l * U.get((c, s), 0), p.out_map[l][name], index, shape, byte))
+        first_copy = (l == 0)
+        for (c, sl, a, name, index, byte, xform) in b_.preloads:
+            if name in carry_names and not first_copy:
+                continue                     # 入口由上一层(或上一个 stage 的边界层)写入
+            preloads.append((c + dc, sl, a + off.get((c, sl), 0), nm.get(name, name), index, byte, xform))
+        if kind == "b" and first_copy:       # 第 0 层恰好是边界层:入口由 host 预置(位置同内部模板第 0 帧)
+            preloads += [pr for pr in bin_t.preloads if pr[3] in carry_names]
+        for (c, sl, a, name, index, shape, byte) in b_.outputs:
+            outputs.append((c + dc, sl, a + off.get((c, sl), 0), p.out_map[l][name], index, shape, byte))
     if bin_h is not None:
-        vo = L * nv
-        for ins in bin_h.instrs:
-            instrs.append(Instr(ins.cycle + dh, ins.chip, ins.unit, ins.port, ins.op, ins.args,
-                                [(v + vo, dd, ss) for v, dd, ss in ins.ins],
-                                None if ins.out is None else (ins.out[0] + vo,) + tuple(ins.out[1:]),
-                                None if ins.link_in is None else ins.link_in + vo,
-                                None if ins.link_out is None else ins.link_out + vo))
-        preloads += bin_h.preloads
-        outputs += bin_h.outputs
+        dc = (stages - 1) * tp
+        instrs += _stamp(bin_h, dh, dc, {}, len(copies) * nv)
+        preloads += [(c + dc,) + tuple(pr[1:]) for pr in bin_h.preloads for c in [pr[0]]]
+        outputs += [(c + dc,) + tuple(o[1:]) for o in bin_h.outputs for c in [o[0]]]
     instrs.sort(key=lambda i: i.cycle)
-
-    busy = defaultdict(int)
-    for k, v in sched_t.busy.items():
-        busy[k] += v * L
-    if sched_h is not None:
-        for k, v in sched_h.busy.items():
-            busy[k] += v
-    stats = ScheduleStats(img.makespan, len(instrs),
-                          sched_t.n_groups * L + (sched_h.n_groups if sched_h else 0), dict(busy))
-    info = {"layers": L, "offsets": offs, "head_offset": dh, "layer_cycles": prof_t.makespan,
-            "template_instr": len(bin_t.instrs), "head_instr": len(bin_h.instrs) if bin_h else 0,
-            "template_s": t_tmpl, "total_s": time.time() - t0}
+    stats.n_instr = len(instrs)
+    info["total_s"] = time.time() - t0
     return Compiled(target, None, None, stats, Binary(instrs, preloads, outputs), n_chips,
                     sum(top.values()) * V, info=info)
