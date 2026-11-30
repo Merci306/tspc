@@ -108,16 +108,21 @@ def attn_needs(L, n, t):
     KT = cdiv(KVH * hd, t.vl)
     G = head_shards(op)
     if G > 1:                                         # 按 head 切:第 g 组只要自己那几个 head 的 q 列、kv 列
-        V = t.vl
-        for g, c in enumerate(head_chips(n, G)):
+        V, S = t.vl, n_shards(op)                     # 每组再按位置切 S 段:q 在组内每颗芯片上都要,新 k/v 只在持有新位置的那段
+        ranges = shard_ranges(attn_prefix(op) + Lc + B, S)
+        for g in range(G):
+            cg = n.chips[g * S:(g + 1) * S]
             (q0, q1), (k0, k1) = head_group_cols(op, g, G)
             kts = [kt for kt in range(KT) if kt * V < k1 and (kt + 1) * V > k0]
             sides = {t.plane_side(kt) for kt in kts}
             for b in range(B):
-                for qt in range(q.T):
-                    if qt * V < q1 and (qt + 1) * V > q0:
-                        for s in sides:
-                            q.needs[(b, qt)].add((c, s))
+                for c in cg:
+                    for qt in range(q.T):
+                        if qt * V < q1 and (qt + 1) * V > q0:
+                            for s in sides:
+                                q.needs[(b, qt)].add((c, s))
+                p = attn_prefix(op) + Lc + b
+                c = cg[next(i for i, (lo, hi) in enumerate(ranges) if lo <= p < hi)]
                 for kt in kts:
                     kn.needs[(b, kt)].add((c, t.plane_side(kt)))
                     vn.needs[(b, kt)].add((c, t.plane_side(kt)))
@@ -397,13 +402,16 @@ def lower_attention(L, n):
                         continue
                     L.deliver(lambda perms=perms: L.vxm(perms, "sum", c), dest, b, ot, c, only)
 
+    def sp_group(chips_s, hs, reps, extern, lane_ok):
+        _sp_group_impl(L, n, core, out, B, H, hd, NL, V, t, fo, chips_s, hs, reps, extern, lane_ok, sparse)
+
     G = head_shards(op)
-    if G > 1:                                         # 按 head 切:第 g 组 head 在 chips[g] 上对全部位置做注意力
-        if S > 1 or sparse:
-            raise AttentionLoweringError("按 head 切暂不能与序列并行 / 稀疏注意力同时用")
-        Hg = H // G
-        if H % G or Hg % grp:
-            raise AttentionLoweringError(f"按 head 切成 {G} 组:每组必须是整组 kv head(heads={H}, kv_heads={KVH})")
+    if G > 1 and sparse:
+        raise AttentionLoweringError("按 head 切暂不能与稀疏注意力同时用")
+    Hg = H // G
+    if G > 1 and (H % G or Hg % grp):
+        raise AttentionLoweringError(f"按 head 切成 {G} 组:每组必须是整组 kv head(heads={H}, kv_heads={KVH})")
+    if G > 1 and S == 1:                              # 只按 head 切:第 g 组 head 在 chips[g] 上对全部位置做注意力
         hchips = head_chips(n, G)
         for g in range(G):
             core(hchips[g], list(range(NL)), out, None, hs=(g * Hg, Hg), only={hchips[g]})
@@ -411,35 +419,60 @@ def lower_attention(L, n):
     if S == 1:
         core(n.chips[0], list(range(NL)), out, None)
         return
-
-    # ---------- 序列并行:各段在自己的芯片上算;合并在每颗要用输出的芯片上各做一遍 ----------
-    # (部分结果本来就要过一跳链路;各自合并之后输出就在本地,省掉“合并完再广播给 o_proj 各芯片”那一跳)
-    chips = shard_chips(n, S)
+    if S > t.sxm_perms_per_cycle:
+        raise AttentionLoweringError(f"序列并行 {S} 段超过 SXM 每拍置换数")
+    if G * S > len(n.chips):
+        raise AttentionLoweringError(f"按 head 切 {G} 组 × 序列并行 {S} 段需要 {G * S} 颗芯片,这一层只有 {len(n.chips)} 颗")
     users = {c for need in out.needs.values() for c, _ in need}
-    reps = [c for c in n.chips if c in users] or [chips[0]]
-    extern = users - set(reps)
+    if G == 1:                                        # 纯序列并行:合并在每颗要用输出的芯片上各做一遍,投递全部列
+        chips = shard_chips(n, S)
+        reps = [c for c in n.chips if c in users] or [chips[0]]
+        sp_group(chips, (0, H), reps, users - set(reps), lambda c0, gl: True)
+        return
+    # 按 head 切 G 组 × 每组序列并行 S 段:第 g 组在 chips[g·S .. g·S+S-1] 上;组内合并,每颗芯片只投递本组列的 1/S
+    # (o_proj 按 k_block = 本组列数 / S 行切分,正好用到这一段;其余列为 0,部分和精确)
+    sub = Hg * hd // S
+    if Hg * hd % S:
+        raise AttentionLoweringError(f"按 head 切 × 序列并行:每组的 {Hg * hd} 列分不成 {S} 段")
+    for g in range(G):
+        cg = n.chips[g * S:(g + 1) * S]
+        lo0 = g * Hg * hd
+        sp_group(cg, (g * Hg, Hg), list(cg), set(),
+                 lambda c0, gl, cg=cg, lo0=lo0: lo0 + cg.index(c0) * sub <= gl < lo0 + (cg.index(c0) + 1) * sub)
+
+
+def _sp_group_impl(L, n, core, out, B, H, hd, NL, V, t, fo, chips_s, hs, reps, extern, lane_ok, sparse=False):
+    """序列并行(可只算一组 head):位置均分到 chips_s,第 i 段在 chips_s[i] 上算;各段输出与 lse 送到 reps,
+    每个 rep 合并一份,只投递 lane_ok(rep, 列号) 为真的列(其余列的合并权重为 0,输出 0)。"""
+    from .lowering import Act, _f
+    emit, alloc = L.emit, L.alloc
+    h0, Hg = hs
+    Sx = len(chips_s)
+    Jg = B * Hg
+    QGg = [(j0, min(Jg, j0 + V)) for j0 in range(0, Jg, V)]       # 与 core 里的分组一致
+    if sparse:
+        QGg = [(b * Hg, (b + 1) * Hg) for b in range(B)]
+    otiles = [ot for ot in range(out.T) if ot * V < (h0 + Hg) * hd and (ot + 1) * V > h0 * hd]
     parts, lses = [], []
-    for i, (lo, hi) in enumerate(shard_ranges(NL, S)):
-        ci = chips[i]
-        part = Act(f"{out.name}_sp{i}", B, out.N)
+    for i, (lo, hi) in enumerate(shard_ranges(NL, Sx)):
+        ci = chips_s[i]
+        part = Act(f"{out.name}_sp{h0}_{i}", B, out.N)
         part.prod = (lambda ci: lambda tt: ci)(ci)
         for b in range(B):
-            for ot in range(out.T):
+            for ot in otiles:
                 part.needs[(b, ot)] = {(r, "W") for r in reps}
                 for r in reps:
                     part.loc[(r, "W", b, ot)] = alloc.alloc(r, "W")
-        lse = Act(f"{out.name}_lse{i}", 4, J)
+        lse = Act(f"{out.name}_lse{h0}_{i}", 4, Jg)
         lse.prod = part.prod
         for byte in range(4):
-            for gi in range(len(QG)):                # 每组 query 一个 tile
+            for gi in range(len(QGg)):               # 每组 query 一个 tile
                 lse.needs[(byte, gi)] = {(r, "W") for r in reps}
                 for r in reps:
                     lse.loc[(r, "W", byte, gi)] = alloc.alloc(r, "W")
-        core(ci, list(range(lo, hi)), part, lse)
+        core(ci, list(range(lo, hi)), part, lse, hs=hs)
         parts.append(part)
         lses.append(lse)
-    if S > t.sxm_perms_per_cycle:
-        raise AttentionLoweringError(f"序列并行 {S} 段超过 SXM 每拍置换数")
 
     for ri, c0 in enumerate(reps):
         only = ({c0} | extern) if ri == 0 else {c0}
@@ -452,31 +485,38 @@ def lower_attention(L, n):
 
         # 合并权重:M = max_i lse_i,s = Σ exp(lse_i - M),w_i = rint(127·exp(lse_i - M)/s)(每个 query 一个 lane,每组一个 tile)
         wloc = {}
-        for gi in range(len(QG)):
+        for gi in range(len(QGg)):
             slot = L.vslot
             L.vslot += 1
             locs = dist0([ls.loc[(c0, "W", byte, gi)] for ls in lses for byte in range(4)])
-            L.vxm([read0(l) for l in locs], "spm", c0, result=False, slot=slot, alus=min(3 * S, t.vxm_alus))
+            L.vxm([read0(l) for l in locs], "spm", c0, result=False, slot=slot, alus=min(3 * Sx, t.vxm_alus))
             for i, ls in enumerate(lses):
                 locs = dist0([ls.loc[(c0, "W", byte, gi)] for byte in range(4)])
                 w = L.vxm([read0(l) for l in locs], "spw", c0, slot=slot, alus=3)
                 wloc[(i, gi)] = alloc.alloc(c0, "W")
                 emit(WriteOp(w, *wloc[(i, gi)], chip=c0))
         for b in range(B):
-            for ot in range(out.T):
+            for ot in otiles:
                 if not any(c in only for c, _ in out.needs[(b, ot)]):
                     continue
-                # 输出 lane (h, d) 用 query j = b·H + h 的权重:SXM 把权重从 lane j 广播过去
-                js = [b * H + (ot * V + i) // hd if ot * V + i < H * hd else -1 for i in range(V)]
+                # 输出 lane (h, d) 用 query j = b·Hg + (h - h0) 的权重:SXM 把权重从 lane j 广播过去;
+                # 不属于本组 head、或这个 rep 不投递的列,权重置 0(输出 0)
+                js = []
+                for i in range(V):
+                    gl = ot * V + i
+                    h = gl // hd
+                    js.append(b * Hg + h - h0 if gl < H * hd and h0 <= h < h0 + Hg and lane_ok(c0, gl) else -1)
+                if all(j < 0 for j in js):
+                    continue
                 gs = sorted({j // V for j in js if j >= 0})          # 这个输出 tile 用到哪几组 query 的权重
                 perm = [gs.index(j // V) * V + j % V if j >= 0 else -1 for j in js]
-                locs = dist0([parts[i].loc[(c0, "W", b, ot)] for i in range(S)] + [wloc[(i, g)] for i in range(S) for g in gs])
-                ys = [read0(l) for l in locs[:S]]
-                wl = locs[S:]
+                locs = dist0([parts[i].loc[(c0, "W", b, ot)] for i in range(Sx)] + [wloc[(i, g)] for i in range(Sx) for g in gs])
+                ys = [read0(l) for l in locs[:Sx]]
+                wl = locs[Sx:]
                 ws = [emit(PermOp([read0(l) for l in wl[i * len(gs):(i + 1) * len(gs)]], "SXM_W", _perm(perm), V,
-                                   chip=c0)).res for i in range(S)]
+                                   chip=c0)).res for i in range(Sx)]
                 # 合并只算一次、先写进 SRAM,再用廉价的 copy 投递(投递往东西两侧各要一条 VXM 指令,
                 # 合并本身占满 16 个 ALU,两份同拍会超过容量)
                 tmp = alloc.alloc(c0, "W")
-                emit(WriteOp(L.vxm(ys + ws, "spcomb", c0, fa=_f(fo), fo=_f(fo), alus=min(2 * S, t.vxm_alus)), *tmp, chip=c0))
+                emit(WriteOp(L.vxm(ys + ws, "spcomb", c0, fa=_f(fo), fo=_f(fo), alus=min(2 * Sx, t.vxm_alus)), *tmp, chip=c0))
                 L.deliver(lambda tmp=tmp, c0=c0: L.vxm([read0(tmp, c0)], "copy", c0), out, b, ot, c0, only)

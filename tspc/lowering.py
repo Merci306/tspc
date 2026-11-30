@@ -487,14 +487,14 @@ class _Lowerer:
     def mark_local_cols(self, nodes):
         """按 head 切的注意力:q、k、v 的投影改成“谁要谁算”—— 每个输出列 tile 在需要它的每颗芯片上各算一份
         (跨两组的 tile 两边都算),省掉 QKV 的 all-gather。owner(nt) 是包含该 tile 第一列的那组所在的芯片。"""
-        from .lower_attention import head_chips, head_shards, kv_ops
+        from .lower_attention import head_shards, kv_ops, n_shards
         pnode = {n.res: n for n in nodes}
         for n in nodes:
             if n.kind != "attn" or head_shards(n.op) <= 1:
                 continue
             op, G = n.op, head_shards(n.op)
             H, hd, KVH = op.heads.value.data, op.head_dim.value.data, kv_ops(op)[4]
-            hch = head_chips(n, G)
+            hch = [n.chips[g * n_shards(op)] for g in range(G)]      # 第 g 组的第一颗芯片(组内各芯片按需各算一份)
             for v, per in ((op.q, H // G), (op.k_new, KVH // G), (op.v_new, KVH // G)):
                 m = pnode.get(v)
                 if m is None or m.kind != "matmul" or kshards(m):
@@ -542,9 +542,9 @@ class _Lowerer:
                 sides = {t.plane_side(self.kplane(n, nt)) for nt in range(cdiv(_shape(n.res)[1], self.V))}
                 src = pnode.get(n.ins[0])
                 if kb and src is not None and src.kind == "attn":
-                    from .lower_attention import head_shards
-                    G = head_shards(src.op)
-                    if G == S and src.op.heads.value.data // G * src.op.head_dim.value.data == kb:
+                    from .lower_attention import head_shards, n_shards
+                    G, Sa = head_shards(src.op), n_shards(src.op)      # 按 head 切 G 组 × 每组序列并行 Sa 段
+                    if G > 1 and G * Sa == S and src.op.heads.value.data // G * src.op.head_dim.value.data == kb * Sa:
                         n.kblock_ok = (S, kb)
                 for s in range(S):
                     for kt in kshard_tiles(K, S, s, self.V, kb):

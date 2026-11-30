@@ -146,8 +146,9 @@ def lm_text(cfg: LMConfig, N: int, n_layers: int | None = None) -> str:
                     f'{f", seq_shards = {cfg.attn_shards} : i64" if cfg.attn_shards > 1 else ""}'
                     f'{f", head_shards = {cfg.head_shards} : i64" if cfg.head_shards > 1 else ""}}}> : '
                     f'({T(H * hd)}, tensor<{Lm}x{kvd}xi8>, tensor<{Lm}x{kvd}xi8>, {T(kvd)}, {T(kvd)}, tensor<{N}x{Lm + N}xi8>) -> {T(H * hd)}')
-        if cfg.head_shards > 1:                       # 按 head 切:o_proj 按 head 组行切分(每段正好是本组的列)
-            o = mm(att, H * hd, f"%wo{P}", d, ks=cfg.head_shards, kb=H // cfg.head_shards * hd)
+        if cfg.head_shards > 1:                       # 按 head 切:o_proj 按 head 组行切分(每段正好是本组的列;再按位置切时是 1/S)
+            sp_ = max(1, cfg.attn_shards)
+            o = mm(att, H * hd, f"%wo{P}", d, ks=cfg.head_shards * sp_, kb=H // cfg.head_shards * hd // sp_)
         else:
             o = mm(att, H * hd, f"%wo{P}", d, ks=cfg.row_shards if cfg.row_o else 0)
         h = add(h, o, cfg.res_scale[l % len(cfg.res_scale)])

@@ -40,3 +40,24 @@ def test_headsplit_same_attention_numerics():
     x = lm_inputs(a, 1)
     d = np.abs(reference_all(lm_text(a, 1), x)["out"].astype(int) - reference_all(lm_text(b, 1), x)["out"].astype(int))
     assert d.max() <= 1
+
+
+@pytest.mark.parametrize("G,S,tp,fmt", [(2, 2, 4, ""), (4, 2, 8, "e4m3x2"), (2, 4, 8, "")])
+def test_headsplit_x_seqpar(G, S, tp, fmt):
+    """按 head 切 G 组 × 每组序列并行 S 段:组内合并,每颗芯片只投递本组列的 1/S(o_proj 按 k_block = 本组列数 / S
+    行切分)。G = 4、S = 2 时每颗芯片只投递 80 列,落在 320 列 tile 的中间。"""
+    cfg = cfg_of(2, G, 4, fmt)
+    cfg.attn_shards = S
+    text = lm_text(cfg, 1)
+    assert f"seq_shards = {S}" in text and f"head_shards = {G}" in text
+    c = compile_mlir(text, n_chips=tp, tp=tp, reuse_layers=False, cache=False)
+    check(text, lm_inputs(cfg, 1), c)
+
+
+def test_headsplit_x_seqpar_multi_token_pipeline():
+    cfg = cfg_of(4, 2, 4, "e4m3x2")
+    cfg.attn_shards = 2
+    text = lm_text(cfg, 3)
+    c = compile_mlir(text, n_chips=8, tp=4, reuse_layers=True, cache=False)
+    assert c.info is not None and c.info["stages"] == 2
+    check(text, lm_inputs(cfg, 3), c)
