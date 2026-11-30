@@ -861,7 +861,8 @@ class _Lowerer:
                                  result=False, slot=slot, first=(i == 0), alus=2, fb=_f(kf) if kf else None,
                                  fs=_farr([kshard_headroom(S)]) if kf else None)
                     extra = [self.emit(ReadOp(*l, V, chip=c)).res for l in scale_planes(c, nt)] if pc and not kf else []
-                    self.emit_out(n, c, b, nt, extra, fn, dict(slot=slot, scale=scale, pc=pc and not kf, fo=_f(fo)), only)
+                    self.emit_out(n, c, b, nt, extra, fn, dict(slot=slot, scale=scale, pc=pc and not kf, fo=_f(fo)), only,
+                                  avoid={l[0] for l in scale_planes(c, nt)} if pc and not kf else ())
 
     def lower_matmul(self, n):
         S = kshards(n)
@@ -940,7 +941,7 @@ class _Lowerer:
                 extra = [self.emit(ReadOp(*loc, V, chip=c)).res for key, _ in extras for loc in planes[(nt, c, key)]]
                 rs = self.r_slot[(rr, c)] + b if rr is not None else None
                 self.emit_out(n, c, b, nt, [mv.res, *extra], fn, dict(scale=scale, pc=pc, fo=_f(fo), ush=ush or None, slot=rs),
-                              only_of.get((nt, c)))
+                              only_of.get((nt, c)), avoid={l[0] for key, _ in extras for l in planes[(nt, c, key)]})
 
     def read_operands(self, c, b, tt, acts):
         """读逐元素算子的多个操作数;若两个操作数恰好在同一个 slice(读口冲突且必须同拍到达),
@@ -956,16 +957,17 @@ class _Lowerer:
             locs[1] = (s2, a2)
         return [self.emit(ReadOp(s, a, self.V, chip=c)).res for s, a in locs]
 
-    def read_tiles(self, c, b, tt, acts):
-        """读逐元素算子各操作数的逻辑 tile tt(16 位操作数读 hi、lo 两个);同组读口冲突的先搬走。"""
+    def read_tiles(self, c, b, tt, acts, avoid=()):
+        """读逐元素算子各操作数的逻辑 tile tt(16 位操作数读 hi、lo 两个);同组读口冲突的先搬走。
+        avoid:同一组里别的读已经占用的 slice。"""
         locs = [a.loc[(c, "W", b, p)] for a in acts for p in a.tiles(tt)]
-        if len(locs) == 2 and locs[0] == locs[1]:          # 同一个值用两次:读一次
+        if len(locs) == 2 and locs[0] == locs[1] and locs[0][0] not in avoid:     # 同一个值用两次:读一次
             rd = self.emit(ReadOp(*locs[0], self.V, chip=c)).res
             return [rd, rd]
-        locs = self.distinct(c, locs, ["W"] * len(locs))
+        locs = self.distinct(c, locs, ["W"] * len(locs), avoid)
         return [self.emit(ReadOp(s, a, self.V, chip=c)).res for s, a in locs]
 
-    def emit_out(self, M, c, b, tt, ins, fn, kw, only=None):
+    def emit_out(self, M, c, b, tt, ins, fn, kw, only=None, avoid=()):
         """矩阵乘输出的那条 VXM 指令(重量化)。M 融了残差加时:同一条指令顺带读残差 tile、做加法,
         投递的是加法的结果(指令归到加法节点名下,层模板复用据此替换各层的残差系数)。"""
         fz = getattr(M, "fuse", None)
@@ -974,7 +976,7 @@ class _Lowerer:
             return
         A, ai, other, first = fz
         saved, self.cur_src = self.cur_src, ai
-        resid = self.read_tiles(c, b, tt, [self.acts[other]])
+        resid = self.read_tiles(c, b, tt, [self.acts[other]], avoid)     # 避开本组 bias / scale 字节平面占用的 slice
         relu = fn.endswith("_relu")
         base = fn[:-5] if relu else fn
         ffn = {"requant": "rqadd", "requant_r": "rqadd", "kout": "koadd", "prq": "pqadd"}[base]
@@ -1036,9 +1038,10 @@ class _Lowerer:
     def lower_attn(self, n):
         lower_attention(self, n)
 
-    def distinct(self, c, locs, sides):
-        """同一刚性组里的多个读如果落在同一个 slice 上(读口冲突且必须同拍发出),先把冲突的搬到别的 slice。"""
-        used, out = set(), []
+    def distinct(self, c, locs, sides, avoid=()):
+        """同一刚性组里的多个读如果落在同一个 slice 上(读口冲突且必须同拍发出),先把冲突的搬到别的 slice。
+        avoid:本组别的读已经占用的 slice。"""
+        used, out = set(avoid), []
         for loc, sd in zip(locs, sides):
             if loc[0] in used:
                 s2, a2 = self.alloc.alloc(c, sd, avoid=used)
@@ -1392,7 +1395,7 @@ class _Lowerer:
         P = 0
         self.install_tile(c, P, lambda r: blk[r])
         vbase = self.vslot
-        self.vslot += 9 * T
+        self.vslot += 9 * T * out.B                  # 每个 token 各一组 slot:下一个 token 的递推不必等这个 token 的输出端 norm
         ush = UNIT_SHIFT[SQ_FMT]
 
         def tiles_of(act, gl):                      # 一组全局 lane -> (需要的源 tile 列表, 每个 lane 在拼接后的下标)
@@ -1401,7 +1404,7 @@ class _Lowerer:
 
         for bb in range(out.B):
             for tt in range(T):
-                base = vbase + 9 * tt
+                base = vbase + 9 * (bb * T + tt)
                 gl = [tt * V + l for l in range(V) if tt * V + l < lanes]
                 heads = [g // dv for g in gl]
                 # k、q 的源 tile 每个 token 只整理一次(保证同组读不撞 slice)
