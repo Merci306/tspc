@@ -30,7 +30,8 @@ HEAD = 1 << 30
 
 # 允许逐层不同的标量属性:节点种类 -> {指令的 fn: {指令参数: 节点属性}}
 PATCH = {
-    "matmul": {"requant": {"scale": "scale"}, "requant_relu": {"scale": "scale"}},
+    "matmul": {"requant": {"scale": "scale"}, "requant_relu": {"scale": "scale"}, "prq": {"scale": "scale"}, "kstore": {"scale": "scale"},
+               "prq_relu": {"scale": "scale"}},
     "add": {"add2": {"scale": "scale_a", "scale_b": "scale_b"}},
     "mul": {"mul2": {"scale": "scale"}},
     "lut": {"lut": {"table": "table"}},

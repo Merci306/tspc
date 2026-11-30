@@ -133,6 +133,49 @@ def matmul_real(x, fx: str, w, fw: str) -> np.ndarray:
     return acc.astype(np.float64) * 2.0 ** -(UNIT_SHIFT[fx] + UNIT_SHIFT[fw])
 
 
+def matmul_kshards(x, fx: str, w, fw: str, S: int, tile: int = 320) -> np.ndarray:
+    """行切分(Megatron 式)矩阵乘的累加值:K 按 tile 行一块,第 kt 块归第 kt % S 段;每段的精确部分和
+    舍入成 float32,再按段的顺序用 float32 相加。返回 float64 数组(值是那个 float32 和)。"""
+    xu, wu = units(x, fx), units(w, fw)
+    sh = 2.0 ** -(UNIT_SHIFT[fx] + UNIT_SHIFT[fw])
+    K = wu.shape[0]
+    total = None
+    for s in range(S):
+        rows = [k for k in range(K) if (k // tile) % S == s]
+        if not rows:                                # K 不足 S 块时这一段没有数据,不参与求和
+            continue
+        part = ((xu[:, rows] @ wu[rows]).astype(np.float64) * sh).astype(np.float32)
+        total = part if total is None else (total + part).astype(np.float32)
+    return total.astype(np.float64)
+
+
+KFMT_PLANES = {"e4m3x2": 2, "e4m3": 1}
+
+
+def kshard_headroom(S: int) -> float:
+    """各段部分和编码前先除以 H = 2^ceil(log2 S):只保证 S 段之和在输出格式的范围内,单段可能大到 S 倍(互相抵消)。"""
+    return float(2 ** max(0, (S - 1).bit_length()))
+
+
+def kshard_out(x, fx: str, w, fw: str, S: int, scale, relu: bool, fo: str, pf: str, tile: int = 320) -> np.ndarray:
+    """行切分、部分和用低精度传输:每段 v_s = 精确部分和 × scale(scale 是标量或逐通道向量),编码成 pf
+    (先除以 H = kshard_headroom(S) 防饱和;e4m3x2 两个字节平面 / e4m3 一个),解码后乘回 H、按段的顺序用 float32 相加,
+    最后 relu、编码成输出格式。"""
+    xu, wu = units(x, fx), units(w, fw)
+    sh = 2.0 ** -(UNIT_SHIFT[fx] + UNIT_SHIFT[fw])
+    sc = np.asarray(scale, np.float32).astype(np.float64) if np.ndim(scale) else float(scale)
+    H = kshard_headroom(S)
+    total = None
+    for s in range(S):
+        rows = [k for k in range(wu.shape[0]) if (k // tile) % S == s]
+        if not rows:
+            continue
+        v = (xu[:, rows] @ wu[rows]).astype(np.float64) * sh * sc
+        part = (decode(encode(v / H, pf), pf) * H).astype(np.float32)
+        total = part if total is None else (total + part).astype(np.float32)
+    return requant(total.astype(np.float64), 1.0, relu, fo)
+
+
 def quant_fp(x, fmt: str, scale: float) -> np.ndarray:
     """按张量缩放的低精度浮点量化:返回量化后再反量化的值。"""
     return fp_round(np.asarray(x, np.float64) / scale, fmt) * scale

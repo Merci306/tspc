@@ -31,6 +31,7 @@ class Target:
     streams_per_dir: int = 32        # [论文] 每个方向 32 条 stream
     mxm_planes_per_side: int = 2     # [论文] 共 4 个 MXM plane,东西各 2
     install_rows_per_cycle: int = 8  # [假设] 每 plane 每拍装几行权重(装满 320 行 = 40 拍)
+    shadow_depth: int = 1            # [假设] 每个 plane 的影子权重缓冲个数(1 = 双缓冲:activate 之前只能预装 1 个 tile)
     vxm_alus: int = 16               # [论文] VXM 每拍最多 16 条向量指令
     mem_reads_per_cycle: int = 1     # [假设] 每个 slice 每拍 1 读
     mem_writes_per_cycle: int = 1    # [假设] 每个 slice 每拍 1 写

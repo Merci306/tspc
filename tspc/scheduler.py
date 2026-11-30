@@ -34,7 +34,7 @@ from .dialect import (
 )
 
 _VACC_FNS = ("gacc", "gout", "smax", "ssum", "sprob", "rms", "rmsmul",
-             "gdn_acc", "gdn_gate", "gdn_mix", "gdn_sq", "gdn_norm", "gdn_upd", "iacc", "ikey", "sexp", "lsum", "anorm", "lsep", "spm", "spw", "cacc", "cfin", "lnsx", "lnst", "lnmul", "accp", "accadd")     # 使用 VXM 累加器 slot 的函数
+             "gdn_acc", "gdn_gate", "gdn_mix", "gdn_sq", "gdn_norm", "gdn_upd", "iacc", "ikey", "sexp", "lsum", "anorm", "lsep", "spm", "spw", "cacc", "cfin", "lnsx", "lnst", "lnmul", "accp", "accadd", "padd", "prq", "prq_relu", "fstore", "kstore", "kplane", "kadd", "kout", "kout_relu")     # 使用 VXM 累加器 slot 的函数
 from .target import Target
 
 
@@ -118,6 +118,7 @@ class _Scheduler:
         self.full = {}                         # 已占满的 (chip, unit, port, cycle) -> 下一个候选周期(并查集式跳转)
         self.streams = defaultdict(list)       # (chip, d, s, k) -> [(lo, hi)]
         self.plane = defaultdict(lambda: {"activate": -1, "install": -1, "mv": -1})
+        self.acts = defaultdict(list)                # (chip, plane) -> 各次 activate 的周期(影子缓冲多于 1 个时用)
         self.mem = defaultdict(lambda: [-1, -1])     # (chip, slice, addr) -> [last_write, last_read]
         self.regs = defaultdict(lambda: {"route": -1, "use": -1})   # (chip, reg)
         self.vacc = defaultdict(lambda: -1)          # (chip, slot) -> 最后一次访问
@@ -160,6 +161,9 @@ class _Scheduler:
     def lower_bound(self, op) -> int:
         ch = chip_of(op)
         if isinstance(op, (InstallOp, Install4Op)):
+            if op.tile is not None:            # 多个影子缓冲:第 j 个 tile 等第 j - shadow_depth 个 tile 激活(腾出缓冲)
+                j, acts = op.tile.value.data - self.t.shadow_depth, self.acts[(ch, op.plane.value.data)]
+                return acts[j] + 1 if j >= 0 else 0
             return self.plane[(ch, op.plane.value.data)]["activate"] + 1
         if isinstance(op, ActivateOp):
             s = self.plane[(ch, op.plane.value.data)]
@@ -203,6 +207,7 @@ class _Scheduler:
             s = self.plane[(ch, op.plane.value.data)]; s["install"] = max(s["install"], c)
         elif isinstance(op, ActivateOp):
             self.plane[(ch, op.plane.value.data)]["activate"] = c
+            self.acts[(ch, op.plane.value.data)].append(c)
         elif isinstance(op, (MatvecOp, MatvecOutOp)):
             s = self.plane[(ch, op.plane.value.data)]; s["mv"] = max(s["mv"], c)
             k = (ch, op.plane.value.data, op.slot.value.data)

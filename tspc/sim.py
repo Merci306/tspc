@@ -207,14 +207,29 @@ class Simulator:
                 if "byte" in a:                        # 32 位值(4 条 stream)的一个字节平面
                     v = nm.int32_byte_plane(np.asarray(v, np.float32).view(np.int32), a["byte"])
                 self.sram[(ch, a["slice"], a["addr"])] = np.asarray(v, np.int8)
-            elif op == "tsp.install":
-                self.planes[(ch, a["plane"])]["shadow"][a["row"]] = nm.units(opnd[0], a.get("fmt", "i8"))
-            elif op == "tsp.install4":                 # NVFP4:一个向量装两行
-                sh = self.planes[(ch, a["plane"])]["shadow"]
-                sh[a["row"]], sh[a["row"] + 1] = nm.nvfp4_row_units(opnd[0], opnd[1])
+            elif op in ("tsp.install", "tsp.install4"):
+                pl = self.planes[(ch, a["plane"])]
+                if "tile" in a:                        # 多个影子缓冲:每个待激活的 tile 一个,最多 shadow_depth 个
+                    pend = pl.setdefault("pend", {})
+                    if a["tile"] not in pend:
+                        if len(pend) >= t.shadow_depth:
+                            raise Hazard(f"{who} @ 第 {ins.cycle} 拍: 影子缓冲已满({t.shadow_depth} 个 tile 待激活)")
+                        pend[a["tile"]] = pl["active"].copy()
+                    sh = pend[a["tile"]]
+                else:
+                    sh = pl["shadow"]
+                if op == "tsp.install":
+                    sh[a["row"]] = nm.units(opnd[0], a.get("fmt", "i8"))
+                else:                                  # NVFP4:一个向量装两行
+                    sh[a["row"]], sh[a["row"] + 1] = nm.nvfp4_row_units(opnd[0], opnd[1])
             elif op == "tsp.activate":
                 pl = self.planes[(ch, a["plane"])]
-                pl["active"], pl["shadow"] = pl["shadow"], pl["active"].copy()
+                if "tile" in a:
+                    if a["tile"] not in pl.get("pend", {}):
+                        raise Hazard(f"{who} @ 第 {ins.cycle} 拍: 激活的 tile {a['tile']} 没有装过")
+                    pl["active"] = pl["pend"].pop(a["tile"])
+                else:
+                    pl["active"], pl["shadow"] = pl["shadow"], pl["active"].copy()
             elif op in ("tsp.matvec", "tsp.matvec_out"):
                 pl = self.planes[(ch, a["plane"])]
                 y = nm.units(opnd[0], a.get("fmt", "i8")) @ pl["active"]       # 整数单位精确累加
@@ -391,6 +406,44 @@ class Simulator:
             return nm.index_key(self.vacc[(ch, a["slot"])], opnd[0])
         if fn == "sum":
             return np.clip(np.sum([np.asarray(v, np.int16) for v in opnd], axis=0), -128, 127).astype(np.int8)
+        if fn == "kstore":                           # 行切分(低精度部分和):精确部分和 × scale,编码成 fb 格式,解码值存进 slot
+            sc = nm.float32_from_planes(opnd[1:5]).astype(np.float64) if "pc" in a else a["scale"]
+            v = np.asarray(opnd[0]).astype(np.int64).astype(np.float64) * sh * sc
+            self.vacc[(ch, a["slot"])] = nm.decode(nm.encode(v / a["fs"][0], fb), fb).astype(np.float32)   # 先除以余量 H
+            return None
+        if fn == "kplane":                           # 低精度部分和的第 dim 个字节平面(e4m3x2:0 = hi,1 = lo)
+            code = nm.encode(self.vacc[(ch, a["slot"])].astype(np.float64), fb)
+            return nm.plane16(code, a["dim"]) if fb == "e4m3x2" else code
+        if fn == "kadd":                             # 归约:slot += 一段解码后的部分和(float32,按段的顺序)
+            key = (ch, a["slot"])
+            code = nm.pair16(opnd[0], opnd[1]) if fb == "e4m3x2" else opnd[0]
+            val = (nm.decode(code, fb) * a["fs"][0]).astype(np.float32)          # 乘回余量 H(2 的幂,精确)
+            if "first" in a:
+                self.vacc[key] = val
+            elif key not in self.vacc:
+                raise Hazard(f"{who} @ 第 {cycle} 拍: 行切分累加器 {a['slot']} 未初始化")
+            else:
+                self.vacc[key] = (self.vacc[key] + val).astype(np.float32)
+            return None
+        if fn in ("kout", "kout_relu"):
+            return nm.requant(self.vacc[(ch, a["slot"])].astype(np.float64), 1.0, fn == "kout_relu", fo)
+        if fn == "fstore":                           # 行切分:本段部分和(MXM 整数单位)舍入成 float32 存进累加器 slot
+            self.vacc[(ch, a["slot"])] = (np.asarray(opnd[0]).astype(np.int64).astype(np.float64) * sh).astype(np.float32)
+            return None
+        if fn == "padd":                             # 行切分:累加器 += 一段的 float32 部分和(4 个字节平面),按段的顺序
+            key, val = (ch, a["slot"]), nm.float32_from_planes(opnd)
+            if "first" in a:
+                self.vacc[key] = val
+            elif key not in self.vacc:
+                raise Hazard(f"{who} @ 第 {cycle} 拍: 行切分累加器 {a['slot']} 未初始化")
+            else:
+                self.vacc[key] = (self.vacc[key] + val).astype(np.float32)
+            return None
+        if fn in ("prq", "prq_relu"):                # 行切分:各段加完之后重量化(可带逐通道 scale 的 4 个字节平面)
+            acc = self.vacc[(ch, a["slot"])].astype(np.float64)
+            if "pc" in a:
+                return nm.requant_pc(acc, nm.float32_from_planes(opnd[-4:]), fn == "prq_relu", fo)
+            return nm.requant(acc, a["scale"], fn == "prq_relu", fo)
         if fn == "accp":                             # 累加器 slot(float32)的第 dim 个字节平面(专家张量并行的部分和)
             key = (ch, a["slot"])
             if key not in self.vacc:

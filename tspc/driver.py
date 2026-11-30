@@ -196,6 +196,15 @@ def reference(text: str, inputs: dict) -> np.ndarray:
     return reference_all(text, inputs)["out"]
 
 
+def _kshard_acc(o, env, F):
+    """带 k_shards 的重量化:累加值按行切分的语义重算(各段 float32 部分和按段的顺序相加)。"""
+    mm = o.inp.owner
+    if not isinstance(mm, MatmulOp):
+        raise ValueError("k_shards 只能用在矩阵乘的输出上")
+    x, w = mm.inputs
+    return nm.matmul_kshards(env[x], F(x), env[w], F(w), o.k_shards.value.data)
+
+
 def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
     """同上,返回所有返回值:{"out": ..., "out1": ..., ...}(与模拟器输出的命名一致)。
     env_out 不为 None 时,把每个中间值按 SSA 名(去掉 %)存进去,便于逐个中间量排查。"""
@@ -207,9 +216,17 @@ def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
         if isinstance(o, MatmulOp):
             x, w = o.inputs
             env[o.results[0]] = nm.matmul_real(env[x], F(x), env[w], F(w))      # 实数累加值(精确)
+        elif isinstance(o, (RequantOp, RequantPcOp)) and o.k_fmt is not None:
+            mm = o.inp.owner
+            x, w = mm.inputs
+            sc = o.scale.value.data if isinstance(o, RequantOp) else env[o.scales]
+            env[o.res] = nm.kshard_out(env[x], F(x), env[w], F(w), o.k_shards.value.data, sc, o.relu is not None,
+                                       F(o.res), o.k_fmt.data)
         elif isinstance(o, RequantOp):
-            acc = env[o.inp]
+            acc = _kshard_acc(o, env, F) if o.k_shards is not None else env[o.inp]
             if o.bias is not None:
+                if o.k_shards is not None:
+                    raise ValueError("行切分(k_shards)暂不支持 bias")
                 acc = acc + env[o.bias].astype(np.int64)
             env[o.res] = nm.requant(acc, o.scale.value.data, o.relu is not None, F(o.res))
         elif isinstance(o, AddOp):
@@ -220,7 +237,8 @@ def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
         elif isinstance(o, MulOp):
             env[o.res] = nm.mul2(env[o.a], env[o.b], o.scale.value.data, F(o.a), F(o.b), F(o.res))
         elif isinstance(o, RequantPcOp):
-            env[o.res] = nm.requant_pc(env[o.inp], env[o.scales], o.relu is not None, F(o.res))
+            acc = _kshard_acc(o, env, F) if o.k_shards is not None else env[o.inp]
+            env[o.res] = nm.requant_pc(acc, env[o.scales], o.relu is not None, F(o.res))
         elif isinstance(o, RopeOp):
             env[o.res] = nm.rope(env[o.x], env[o.cos], env[o.sin], o.head_dim.value.data, F(o.x), F(o.res))
         elif isinstance(o, RmsNormOp):

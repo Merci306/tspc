@@ -94,7 +94,8 @@ class RequantOp(IRDLOperation):
     res = result_def(TensorType)
     scale = prop_def(FloatAttr)
     relu = opt_prop_def(UnitAttr)
-    shards = opt_prop_def(IntegerAttr)   # 专家张量并行:F 按 320 列一块、连续均分到 shards 颗芯片,各片的 float32 部分和按芯片顺序相加
+    k_shards = opt_prop_def(IntegerAttr)  # 行切分(Megatron 式):见 numerics.matmul_kshards
+    k_fmt = opt_prop_def(StringAttr)      # 行切分时各段部分和的传输格式:省略 = float32;e4m3x2 / e4m3 = 先乘 scale 再编码(见 numerics.kshard_out)
 
 
 @irdl_op_definition
@@ -105,6 +106,8 @@ class RequantPcOp(IRDLOperation):
     scales = operand_def(TensorType)
     res = result_def(TensorType)
     relu = opt_prop_def(UnitAttr)
+    k_shards = opt_prop_def(IntegerAttr)
+    k_fmt = opt_prop_def(StringAttr)
 
 
 @irdl_op_definition
@@ -421,6 +424,7 @@ class InstallOp(_Isa):
     plane = prop_def(IntegerAttr)
     row = prop_def(IntegerAttr)
     fmt = opt_prop_def(StringAttr)       # 权重码字的格式(省略 = i8)
+    tile = opt_prop_def(IntegerAttr)     # 影子缓冲多于 1 个时:这一行属于本 plane 的第几个 tile(按程序顺序)
 
     def __init__(self, val, plane, row, chip=0, fmt=None):
         super().__init__(operands=[val], properties=_props(chip, plane=plane, row=row,
@@ -436,6 +440,7 @@ class Install4Op(_Isa):
     scale = operand_def(VectorType)
     plane = prop_def(IntegerAttr)
     row = prop_def(IntegerAttr)
+    tile = opt_prop_def(IntegerAttr)
 
     def __init__(self, val, scale, plane, row, chip=0):
         super().__init__(operands=[val, scale], properties=_props(chip, plane=plane, row=row))
@@ -443,9 +448,11 @@ class Install4Op(_Isa):
 
 @irdl_op_definition
 class ActivateOp(_Isa):
-    """交换影子缓冲与工作缓冲(双缓冲):装好的权重从这一拍起生效。"""
+    """交换影子缓冲与工作缓冲(双缓冲):装好的权重从这一拍起生效。
+    影子缓冲多于 1 个时(Target.shadow_depth):按 tile 号取出那个装好的缓冲。"""
     name = "tsp.activate"
     plane = prop_def(IntegerAttr)
+    tile = opt_prop_def(IntegerAttr)
 
     def __init__(self, plane, chip=0):
         super().__init__(properties=_props(chip, plane=plane))

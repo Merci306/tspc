@@ -136,6 +136,8 @@ class QuantLlama:
     weight_fmt: str = "i8"                       # "i8"(逐通道 int8)或 "nvfp4"(E2M1 + 每 16 个一个 E4M3 块 scale)
     resid_fmt: str = "act"                       # 残差流的格式:"act"(与激活相同)或 "bf16"(16 位,双 E4M3)
     out_fmt: str = "act"                         # logits 的格式:"act" 或 "bf16"(FP8 logits 的前几名常被舍成同一个值,argmax 失真)
+    down_shards: int = 0                         # > 0:FFN 的 down 按行切分(Megatron 式,k_shards)
+    down_fmt: str = ""                           # 行切分部分和的传输格式:"" = float32;"e4m3x2" / "e4m3"
 
     @property
     def logits_fmt(self):
@@ -174,8 +176,11 @@ class QuantLlama:
             cnt[0] += 1
             return f"%{p}{cnt[0]}"
 
-        def lin(x, K, wname, Nn, OT=None):
+        def lin(x, K, wname, Nn, OT=None, ks=0):
             e, z, acc, y = fresh("e"), fresh("z"), fresh("a"), fresh("y")
+            kp = ""                                               # 行切分(只用于 down)
+            if ks:
+                kp = f" <{{k_shards = {ks} : i64" + (f', k_fmt = "{self.down_fmt}"' if self.down_fmt else "") + "}>"
             YT = T(Nn, OT) if OT else T(Nn)                      # 输出类型(默认与激活相同)
             if self.weight_fmt == "nvfp4":
                 body.extend([
@@ -189,7 +194,7 @@ class QuantLlama:
                 f"  {e} = tensor.empty() : {T(Nn, 'i32')}",
                 f"  {z} = linalg.fill ins(%c0 : i32) outs({e} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",
                 f"  {acc} = linalg.matmul ins({x}, %w{wname} : {T(K)}, tensor<{K}x{Nn}xi8>) outs({z} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",
-                f'  {y} = "tsp.requant_pc"({acc}, %s{wname}) : ({T(Nn, "i32")}, tensor<{Nn}xf32>) -> {YT}'])
+                f'  {y} = "tsp.requant_pc"({acc}, %s{wname}){kp} : ({T(Nn, "i32")}, tensor<{Nn}xf32>) -> {YT}'])
             args.extend([f"%w{wname}: tensor<{K}x{Nn}xi8>", f"%s{wname}: tensor<{Nn}xf32>"])
             return y
 
@@ -238,7 +243,7 @@ class QuantLlama:
             body.append(f'  {sg} = "tsp.lut"({g}) <{{table = array<i8: {", ".join(map(str, silu))}>}}> : ({T(F)}) -> {T(F)}')
             body.append(f'  {gu} = "tsp.mul"({sg}, {u}) <{{scale = {a[f"sg{l}"] * a[f"u{l}"] / a[f"gu{l}"]:.10e} : f64}}> '
                         f": ({T(F)}, {T(F)}) -> {T(F)}")
-            dn = lin(gu, F, f"d{P}", d)
+            dn = lin(gu, F, f"d{P}", d, ks=self.down_shards)
             h = add(h, dn, a[f"hm{l}"] / a[f"h{l + 1}"], a[f"dn{l}"] / a[f"h{l + 1}"])
             kv_out += [(k, kvd), (v, kvd)]
         sl = a[f"h{L}"]

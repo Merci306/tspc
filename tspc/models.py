@@ -65,6 +65,9 @@ class LMConfig:
     lmax: int = 48               # KV cache 的静态容量(多余的行用 mask 屏蔽)
     res_scale: tuple = (1.0, 0.5, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25)   # 各层残差分支的权重(层数更多时循环使用)
     attn_shards: int = 1         # 注意力的序列并行段数(> 1 时位置切到 stage 内多颗芯片)
+    row_shards: int = 0          # > 0:o_proj 与 down 按行切分(Megatron 式,k_shards),部分和一跳 all-reduce
+    row_o: bool = True           # 行切分时 o_proj 也切(False:只切 FFN 的 down)
+    row_fmt: str = ""            # 行切分部分和的传输格式:"" = float32;"e4m3x2" / "e4m3"
 
     @property
     def kvd(self):
@@ -86,13 +89,13 @@ def lm_text(cfg: LMConfig, N: int, n_layers: int | None = None) -> str:
         cnt[0] += 1
         return f"%{p}{cnt[0]}"
 
-    def mm(x, K, w, Nn, scale=6e-4):
+    def mm(x, K, w, Nn, scale=6e-4, ks=0):
         e, z, a, y = fresh("e"), fresh("z"), fresh("a"), fresh("y")
         body.extend([
             f"  {e} = tensor.empty() : {T(Nn, 'i32')}",
             f"  {z} = linalg.fill ins(%c0 : i32) outs({e} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",
             f"  {a} = linalg.matmul ins({x}, {w} : {T(K)}, tensor<{K}x{Nn}xi8>) outs({z} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",
-            f'  {y} = "tsp.requant"({a}) <{{scale = {scale:.6e} : f64}}> : ({T(Nn, "i32")}) -> {T(Nn)}'])
+            f'  {y} = "tsp.requant"({a}) <{{scale = {scale:.6e} : f64{f", k_shards = {ks} : i64" if ks else ""}{f", k_fmt = \"{cfg.row_fmt}\"" if ks and cfg.row_fmt else ""}}}> : ({T(Nn, "i32")}) -> {T(Nn)}'])
         return y
 
     def norm(x, w):
@@ -120,13 +123,13 @@ def lm_text(cfg: LMConfig, N: int, n_layers: int | None = None) -> str:
                     f'kv_heads = {KVH} : i64, head_dim = {hd} : i64, scale_qk = 5.0e-05 : f64, scale_out = 7.874e-03 : f64'
                     f'{f", seq_shards = {cfg.attn_shards} : i64" if cfg.attn_shards > 1 else ""}}}> : '
                     f'({T(H * hd)}, tensor<{Lm}x{kvd}xi8>, tensor<{Lm}x{kvd}xi8>, {T(kvd)}, {T(kvd)}, tensor<{N}x{Lm + N}xi8>) -> {T(H * hd)}')
-        h = add(h, mm(att, H * hd, f"%wo{P}", d), cfg.res_scale[l % len(cfg.res_scale)])
+        h = add(h, mm(att, H * hd, f"%wo{P}", d, ks=cfg.row_shards if cfg.row_o else 0), cfg.res_scale[l % len(cfg.res_scale)])
         f2 = norm(h, f"%n2{P}")
         g, u = mm(f2, d, f"%wg{P}", ffn), mm(f2, d, f"%wu{P}", ffn)
         sg, gu = fresh("sg"), fresh("gu")
         body.append(f'  {sg} = "tsp.lut"({g}) <{{table = array<i8: {silu}>}}> : ({T(ffn)}) -> {T(ffn)}')
         body.append(f'  {gu} = "tsp.mul"({sg}, {u}) <{{scale = 1.0e-02 : f64}}> : ({T(ffn)}, {T(ffn)}) -> {T(ffn)}')
-        h = add(h, mm(gu, ffn, f"%wd{P}", d), cfg.res_scale[l % len(cfg.res_scale)])
+        h = add(h, mm(gu, ffn, f"%wd{P}", d, ks=cfg.row_shards), cfg.res_scale[l % len(cfg.res_scale)])
         kv_out += [(k, kvd), (v, kvd)]
     args += [f"%nf: tensor<{d}xi8>", f"%wl: tensor<{d}x{V}xi8>"]
     logits = mm(norm(h, "%nf"), d, "%wl", V, 3e-4)
