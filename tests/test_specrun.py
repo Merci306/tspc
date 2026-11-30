@@ -32,3 +32,19 @@ def test_tree_matches_greedy():
     g = greedy(target, PROMPT, N_NEW)
     s = spec_tree(target, drafter, PROMPT, N_NEW, depth=3, width=2)
     assert s.tokens == g.tokens
+
+
+def test_buckets_and_parallel_compile():
+    """按 N 分桶:链式投机解码每次验证的 token 数不同,都补到 {1, 2, 4, 8} 中的一档;补的行接在后面、
+    真实的行看不到。各档程序用多进程并行编译。输出与不分桶时逐 token 一致,编译过的程序只有这几档。"""
+    from tspc.models import LMConfig, lm_weights
+    from tspc.specrun import LM, ToyModel, greedy, spec_chain
+    cfg = LMConfig(n_layers=2)
+    m = ToyModel(cfg, lm_weights(cfg))
+    ref = greedy(LM(m, backend="ref"), [1, 2, 3], 8)
+    tgt = LM(m, buckets=(1, 2, 4, 8))
+    tgt.precompile(workers=4)
+    assert {k[2] for k in tgt.cache} == {1, 2, 4, 8}
+    r = spec_chain(tgt, LM(m, n_layers=1, buckets=(1, 2, 4, 8)), [1, 2, 3], 8, k=2)      # 验证 3 个 -> 补到 4
+    assert r.tokens == ref.tokens
+    assert {k[2] for k in tgt.cache} == {1, 2, 4, 8}

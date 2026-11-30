@@ -7,7 +7,7 @@
       --Simulator-->     结果 + 周期数
 """
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from xdsl.context import Context
@@ -23,7 +23,7 @@ from xdsl.dialects.builtin import Float32Type
 
 from .lowering import LowerToISA, fmt_of
 from .scheduler import ScheduleStats, schedule_program
-from .sim import Binary, Simulator, SimStats, emit
+from .sim import Binary, Hazard, Simulator, SimStats, emit
 from .target import Target
 
 
@@ -194,6 +194,38 @@ def run(c: Compiled, inputs: dict, hw: Target | None = None) -> tuple[dict, SimS
 def reference(text: str, inputs: dict) -> np.ndarray:
     """直接在 tensor 层 IR 上用 numpy 解释执行,作为对拍基准。返回第一个返回值。"""
     return reference_all(text, inputs)["out"]
+
+
+def verify(c: Compiled, hw: Target | None = None) -> SimStats:
+    """静态校验:按指令表重放时序(值编号、stream 时空点、端口容量、链路收发、SRAM 读前已写、影子缓冲、
+    累加器清零),不做数值运算。比完整模拟快得多,能校验展开后上千万条指令的大程序。"""
+    t = hw or c.target
+    sim = Simulator(t, dry=True)
+    for pr in c.binary.preloads:
+        sim.sram[(pr[0], pr[1], pr[2])] = None
+    st = sim.run(c.binary)
+    if st.cycles != c.sched.makespan:
+        raise Hazard(f"校验得到 {st.cycles} 拍,编译器算的是 {c.sched.makespan} 拍")
+    return st
+
+
+def _compile_worker(args):
+    text, target, n_chips, tp, reuse_layers = args
+    c = compile_mlir(text, target, n_chips, tp, cache=False, reuse_layers=reuse_layers)
+    return replace(c, module=None, program=None)          # IR 对象不能跨进程传,只带回调度结果与指令表
+
+
+def compile_many(texts, target: Target = Target(), n_chips: int = 1, tp: int = 1, reuse_layers: bool | None = None,
+                 workers: int | None = None) -> list:
+    """并行编译多段程序(多进程;xDSL 的降级与调度是纯 Python,只有进程才能真正并行)。
+    用于按 N 分桶时一次把各档程序都编译好。"""
+    from concurrent.futures import ProcessPoolExecutor
+    texts = list(texts)
+    workers = min(len(texts), workers or (os.cpu_count() or 1))
+    if workers <= 1:
+        return [compile_mlir(t, target, n_chips, tp, cache=False, reuse_layers=reuse_layers) for t in texts]
+    with ProcessPoolExecutor(workers) as ex:
+        return list(ex.map(_compile_worker, [(t, target, n_chips, tp, reuse_layers) for t in texts]))
 
 
 def _kshard_acc(o, env, F):

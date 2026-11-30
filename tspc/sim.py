@@ -125,8 +125,10 @@ class SimStats:
 
 
 class Simulator:
-    def __init__(self, t: Target):
+    def __init__(self, t: Target, dry: bool = False):
         self.t = t
+        self.dry = dry                                  # 只核对时序与资源(不做数值运算):静态校验大程序用
+        self.dry_pend, self.dry_acc = defaultdict(set), defaultdict(set)
         V = t.vl
         self.sram = {}                                  # (chip, slice, addr) -> int8[V]
         self.lanes = defaultdict(list)                  # (chip, d, s, k) -> [(pos, vid, data)]
@@ -169,6 +171,43 @@ class Simulator:
                 raise Hazard(f"{who} @ 第 {enter} 拍 位置 {pos}: stream {s} 同一时空点被写两次")
             self.lanes[key].append((pos, vid, data))
 
+    def _dry(self, ch, ins, a, op, who):
+        """只核对时序的执行:SRAM 读前已初始化、影子缓冲容量与激活的 tile、MXM 累加器先清零再累加、
+        链路收发;值编号、stream 时空点、端口容量照常在 run 里核对。数值一律不算。"""
+        t = self.t
+        if op == "tsp.read":
+            if (ch, a["slice"], a["addr"]) not in self.sram:
+                raise Hazard(f"{who} @ 第 {ins.cycle} 拍: 读未初始化地址 {(ch, a['slice'], a['addr'])}")
+        elif op == "tsp.write":
+            self.sram[(ch, a["slice"], a["addr"])] = None
+        elif op in ("tsp.install", "tsp.install4") and "tile" in a:
+            pend = self.dry_pend[(ch, a["plane"])]
+            if a["tile"] not in pend:
+                if len(pend) >= t.shadow_depth:
+                    raise Hazard(f"{who} @ 第 {ins.cycle} 拍: 影子缓冲已满({t.shadow_depth} 个 tile 待激活)")
+                pend.add(a["tile"])
+        elif op == "tsp.activate" and "tile" in a:
+            pend = self.dry_pend[(ch, a["plane"])]
+            if a["tile"] not in pend:
+                raise Hazard(f"{who} @ 第 {ins.cycle} 拍: 激活的 tile {a['tile']} 没有装过")
+            pend.discard(a["tile"])
+        elif op in ("tsp.matvec", "tsp.matvec_out"):
+            accs = self.dry_acc[(ch, a["plane"])]
+            if "first" in a:
+                accs.add(a["slot"])
+            elif a["slot"] not in accs:
+                raise Hazard(f"{who} @ 第 {ins.cycle} 拍: 累加器 slot {a['slot']} 未初始化")
+        elif op == "tsp.send":
+            peer = t.link_peer(ch, a["link"])
+            if peer is None:
+                raise Hazard(f"{who}: 链路 {a['link']} 没有连接")
+            self.links[(peer[0], peer[1], ins.cycle + t.c2c_ser + t.c2c_latency)] = (ins.link_out, None)
+        elif op == "tsp.recv":
+            got = self.links.pop((ch, a["link"], ins.cycle), None)
+            if got is None or got[0] != ins.link_in:
+                raise Hazard(f"{who} @ 第 {ins.cycle} 拍: 链路 {a['link']} 上没有期望的数据 v{ins.link_in}")
+        return None
+
     # ---------- 执行 ----------
     def run(self, binary: Binary) -> SimStats:
         t = self.t
@@ -196,7 +235,9 @@ class Simulator:
             opnd = [self._fetch(ch, x, pos, ins.cycle, who) for x in ins.ins]
             result = None
             op = ins.op
-            if op == "tsp.read" or op == "tsp.read_ind":
+            if self.dry:
+                result = self._dry(ch, ins, a, op, who)
+            elif op == "tsp.read" or op == "tsp.read_ind":
                 addr = a["addr"] if op == "tsp.read" else a["base"] + self.idx[(ch, a["reg"])] * a["stride"]
                 k = (ch, a["slice"], addr)
                 if k not in self.sram:
@@ -316,9 +357,9 @@ class Simulator:
         scales = None
         if "pc" in a:                                # 逐通道 scale:最后 4 个字节平面拼回 float32
             scales, rest = nm.float32_from_planes(rest[-4:]), rest[:-4]
-        if len(rest) == 4:                           # 带 bias:4 个字节平面拼回 int32
-            acc = acc + nm.int32_from_planes(rest)
         acc = acc.astype(np.float64) * sh
+        if len(rest) == 4:                           # 带 bias:4 个字节平面拼回 int32,加在实数累加值上(FP8 时 MXM 单位是 2^-9)
+            acc = acc + nm.int32_from_planes(rest).astype(np.int64)
         if use_r:                                    # norm 融进矩阵乘:乘上本芯片 slot 里每个 token 的 r
             st = self.attn.get((ch, a["slot"]))
             if st is None or "r" not in st:

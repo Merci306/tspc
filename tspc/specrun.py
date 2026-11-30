@@ -43,8 +43,9 @@ class LM:
     backend = "sim" 在模拟芯片上执行;"ref" 只用 numpy 参考实现(不编译,用于快速评估量化精度)。"""
 
     def __init__(self, model, n_layers: int | None = None, target: Target = Target(), check: bool = False,
-                 cache=None, backend: str = "sim"):
+                 cache=None, backend: str = "sim", buckets=None):
         self.m, self.t = model, target
+        self.buckets = sorted(buckets) if buckets else None     # 按 N 分桶:N 个 token 补到不小于 N 的最小一档
         self.L = model.n_layers if n_layers is None else n_layers
         self.check, self.backend = check, backend
         self.cache = cache if cache is not None else {}          # (模型, 层数, N) -> (text, Compiled)
@@ -70,6 +71,16 @@ class LM:
         self.calls = 0
         self._lastN = 0
 
+    def precompile(self, workers=None):
+        """按 N 分桶时:把各档(链式)程序一次并行编译好(多进程)。"""
+        from .driver import compile_many
+        if self.backend != "sim" or not self.buckets:
+            return
+        todo = [b_ for b_ in self.buckets if (id(self.m), self.L, b_, None) not in self.cache]
+        texts = [self.m.mlir(b_, self.L) for b_ in todo]
+        for b_, text, c in zip(todo, texts, compile_many(texts, self.t, workers=workers)):
+            self.cache[(id(self.m), self.L, b_, None)] = (text, c)
+
     def program(self, N, parents=None):
         key = (id(self.m), self.L, N, tuple(parents) if parents is not None else None)
         if key not in self.cache:
@@ -81,6 +92,17 @@ class LM:
         """tokens:N 个新 token;anc[i]:token i 能看到的新 token 下标(含自己);
         visible[i]:token i 能看到的 cache 行(布尔数组),默认是前 length 行;
         positions:各 token 的位置(RoPE 用),默认 length, length+1, ……"""
+        N0 = len(tokens)
+        if positions is None:
+            positions = [self.length + i for i in range(N0)]
+        if self.buckets:                               # 补到档位:补的行接在后面,真实的行看不到它们,结果只取前 N0 行
+            Nb = next((b_ for b_ in self.buckets if b_ >= N0), N0)
+            chain = all(list(a_) == list(range(i + 1)) for i, a_ in enumerate(anc))
+            anc = list(anc) + [list(range(i + 1)) if chain else [i] for i in range(N0, Nb)]
+            tokens = list(tokens) + [tokens[-1]] * (Nb - N0)
+            positions = list(positions) + [positions[-1]] * (Nb - N0)
+            if visible is not None:
+                visible = list(visible) + [visible[-1]] * (Nb - N0)
         N, Lm = len(tokens), self.m.lmax
         # 带定长状态的模型做树式验证:GDN 的状态、短卷积的窗口要沿父节点走,程序按树的形状编译
         parents = [a_[-2] if len(a_) > 1 else -1 for a_ in anc]
@@ -92,8 +114,6 @@ class LM:
             mask[i, :Lm] = (np.arange(Lm) < self.length) if visible is None else visible[i]
             for a in anc[i]:
                 mask[i, Lm + a] = 1
-        if positions is None:
-            positions = [self.length + i for i in range(N)]
         inputs = dict(self.static)
         inputs.update(self.m.step_inputs(tokens, positions))
         inputs["mask"] = mask
@@ -112,7 +132,7 @@ class LM:
             self.calls += 1
         new = {nm: out[f"out{1 + j}"] for j, (nm, *_) in enumerate(self.spec)}
         logits = decode(out["out"], getattr(self.m, "logits_fmt", "i8"))   # 码字 -> 实数,再取 argmax
-        return logits, new
+        return logits[:N0], new
 
     def append(self, new, rows):
         """接受本步第 rows 个 token:KV cache 追加这些行;定长状态整体替换;短卷积历史保留最近 K-1 行。"""
