@@ -79,3 +79,34 @@ def test_llama_bf16_residual():
         q = lg * qm.act["logits"]
         errs.append(np.mean([1 - np.dot(a, b) / np.linalg.norm(a) / np.linalg.norm(b) for a, b in zip(q, f)]))
     assert errs[1] < errs[0], errs
+
+
+@pytest.mark.parametrize("chips,tp", [(2, 2), (4, 2)])
+def test_bf16_residual_multichip(chips, tp):
+    """16 位残差流跨芯片投递:hi、lo 两条 VXM 同在一个刚性组、同拍出结果,lo 发往别的芯片要先落 SRAM 另起一组
+    (否则同一条链路同一拍要两个发送口)。d = 640(两个 tile)时才会出现,逐字节对拍。"""
+    import math
+    from tspc.frontend_hf import LlamaShape
+    rng = np.random.default_rng(11)
+    d, H, KVH, hd, F, V = 640, 5, 1, 128, 640, 320
+    S = LlamaShape(2, d, H, KVH, hd, F, V, 1e-6, 1e6, qk_norm=True)
+    n = lambda o, i: rng.normal(0, 1 / math.sqrt(i), (o, i))      # noqa: E731
+    W = {"emb": rng.normal(0, 1, (V, d)), "lm": n(V, d), "nf": 1 + 0.2 * rng.normal(size=d)}
+    for l in range(S.n_layers):
+        W[l] = {"n1": 1 + 0.2 * rng.normal(size=d), "n2": 1 + 0.2 * rng.normal(size=d), "q": n(H * hd, d),
+                "k": n(KVH * hd, d), "v": n(KVH * hd, d), "o": n(d, H * hd), "qn": 1 + 0.3 * rng.normal(size=hd),
+                "kn": 1 + 0.3 * rng.normal(size=hd), "g": n(F, d), "u": n(F, d), "d": n(d, F)}
+    q = quantize(S, W, rng.integers(0, V, 16), lmax=16, resid_fmt="bf16", out_fmt="bf16")
+    x = dict(q.weights_for(S.n_layers))
+    x.update(q.step_inputs([5], [3]))
+    x["mask"] = np.concatenate([(np.arange(q.lmax) < 3)[None].astype(np.int8), np.ones((1, 1), np.int8)], 1)
+    for l in range(S.n_layers):
+        x[f"kcL{l}"] = encode(rng.normal(0, 30, (q.lmax, S.kvd)), "e4m3")
+        x[f"vcL{l}"] = encode(rng.normal(0, 30, (q.lmax, S.kvd)), "e4m3")
+    text = q.mlir(1)
+    c = compile_mlir(text, n_chips=chips, tp=tp, cache=False)
+    out, st = run(c, x)
+    ref = reference_all(text, x)
+    for k in ref:
+        assert np.array_equal(out[k], ref[k]), k
+    assert st.cycles == c.sched.makespan

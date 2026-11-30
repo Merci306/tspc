@@ -722,6 +722,40 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 387 tok/s;8 → 65
 - **树方法是否值得,取决于互联带宽。** 链路带宽 ×4 后,N=32 只贵 8%,DDTree 这类大树才能把多接受的 token 变成真正的加速。
 - **τ 需要实测。** 本模型只给出芯片这一侧的代价。各方法的 τ 取决于 drafter 和数据,可以在 GPU 上测出来再代入。
 
+### DFlash 真跑:Qwen3-8B + z-lab 的块扩散 drafter
+设计规格(写给新手)见 [`docs/dflash_spec.md`](docs/dflash_spec.md)。
+
+**配置**:
+
+- 目标模型 Qwen3-8B 与 drafter z-lab/Qwen3-8B-DFlash-b16 都是 FP8 激活 + int8 逐通道权重 + 16 位残差流;
+- drafter 拆成两段程序：上下文特征 → 每层 K/V 的 ctx 程序;块内双向注意力的块程序;
+- 目标模型额外输出第 1/9/17/25/33 层的特征;
+- 8 个 prompt,每个至多 256 个 token;
+- 数值用参考实现，矩阵乘在 GPU 上逐位精确地算(`tspc/gpu_ref.py`)。周期用层模板编译得到。
+
+| | GPU bf16 浮点 | 芯片数值 |
+|---|---|---|
+| 平均 τ(8 个 prompt) | 3.48 | **3.56** |
+| 逐 prompt τ | 5.02 / 2.38 / 2.41 / 8.00 / 1.86 / 3.23 / 2.74 / 2.22 | 5.95 / 2.30 / 2.52 / 7.62 / 1.95 / 3.17 / 2.77 / 2.22 |
+
+| 程序(上下文 512) | 芯片 | 周期 |
+|---|---|---|
+| 目标模型单 token decode | 288 片(36 stage × TP 8) | 463 µs |
+| 目标模型验证 16 个 token(带特征输出) | 288 片 | 1053 µs(2.27×) |
+| drafter 块程序(16 行) | 48 片(5 个层 stage + lm_head 一个) | 156 µs |
+| drafter ctx 程序(1 ~ 16 行) | 8 片 | 8 ~ 10 µs |
+
+- **量化没有拉低 τ**:芯片数值 3.56,GPU 浮点 3.48,逐 prompt 也接近。
+- **但按周期只快 1.23×**:一轮(起草 + 验证 + ctx)是 2.63 个单 token decode,平均每轮出 3.25 个 token。8 个 prompt 里 4 个 τ 低于 2.63,反而变慢。
+- **验证 16 个 token 比上面 70B 的估算贵得多**(2.27× 对 1.34×)。8B 每个 stage 只有 1 层，每颗芯片装的权重少，多出来的 15 行每行都要再过一遍 MXM/VXM,这部分固定开销占比更大。
+  16 位残差流在 N=16 时也多花约 21%:FP8 残差是 867 µs。
+- **坑:attention sink**。Qwen3-8B 的首 token 从第 7 层起残差约 22000,其余 token 最大几百。按张量的 FP8 scale 会把其余 token 压进次正规数甚至 0,模型输出直接变乱码。
+  对策：首 token 单独一段程序、单独一套 scale,两段程序共用 KV cache。
+- **顺带修了两个编译器 bug**:
+  - 融合残差加时，读口冲突的搬运指令排到了组后面，组里的读跑到搬运的写之前;
+  - 16 位激活的高、低两半同拍发往同一条链路，撞了发送口。
+  以前的测试都没覆盖到这两种情况，现在各有回归测试。
+
 ## 已知限制 / 路线图
 
 ### 已完成
@@ -757,6 +791,7 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 387 tok/s;8 → 65
 
 **推理流程、前端与分析工具**
 - [x] 投机解码(链式、树式)在模拟芯片上完整运行,输出与贪心解码逐 token 一致;含 GDN 的混合模型做链式投机解码(状态按接受长度回滚)
+- [x] DFlash 块扩散 drafter 上模拟芯片:Qwen3(逐 head q/k norm)+ 目标模型特征输出 + ctx / 块两段 drafter 程序 + host 循环;Qwen3-8B 上芯片数值 τ = 3.56、按周期 1.23×(见上文与 `docs/dflash_spec.md`)
 - [x] HuggingFace LLaMA 导入 + 校准量化;PyTorch 前端(torch.fx;换成 torch-mlir 时只需把 linalg 图接到 `tsp-lower` 前)
 - [x] 单 token 时间拆解(按指令类别 / 来源算子,含不展开指令表的大模型);8B 周期级编译与性能模型逐项对照;空闲按结束它的指令归类;关键路径(按刚性组回溯);硬件参数扫描(影子缓冲深度 × 装权重速率)
 - [x] 解析性能模型(与周期级模拟对拍,平均误差 5%);模型库(DeepSeek V3 ~ V4.1、Qwen3 ~ 3.8);投机解码代价模型(盈亏平衡 τ*)
@@ -794,7 +829,10 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 387 tok/s;8 → 65
 
 ### 路线图(按优先级)
 
-1. **块式 drafter 上模拟芯片(DFlash)。** 设计规格(写给新手)见 [`docs/dflash_spec.md`](docs/dflash_spec.md)。公开权重 z-lab/Qwen3-8B-DFlash-b16 已下载,自己实现的浮点版(`examples/dflash_float.py`,不执行下载的代码)在 Qwen3-8B 上 8 个 prompt 平均 τ = 3.48(1.9 ~ 8.0)。已完成:Qwen3 的 q/k 逐 head RMSNorm(`tsp.rmsnorm_head`);目标模型额外输出第 1/9/17/25/33 层的特征;drafter 的 ctx 程序(fc + 上下文 K/V)与块程序(块内双向注意力、共用 lm_head);host 循环 `spec_dflash`;首 token(attention sink,残差里有 2 万量级的激活)单独一段程序、单独一套 scale。小模型上三段程序逐字节对拍,完整循环在模拟芯片上的输出与贪心逐 token 相同(`tests/test_dflash.py`)。还差:Qwen3-8B 上按芯片数值测 τ(`examples/dflash_chip.py`)、按周期算加速(`examples/dflash_cycles.py`)。
+1. **DFlash 的验证长度按轮可变。** 实测验证 16 个 token 要 2.27 个单 token decode,而 32% 的轮次一个草稿都没猜中。
+   - 按实测的接受分布粗算，只验前 7 个草稿时每轮仍出约 2.96 个 token(假设各轮接受数不变)。
+   - 先编译出 N=4/8 的验证周期，再试按 drafter 置信度选档(静态芯片按档预编译，host 选择)。
+   - 同时看能否把 N=16 的固定开销降下来，例如只在需要的地方用 16 位残差。
 
 ## 参考资料
 - Abts et al., *Think Fast: A Tensor Streaming Processor (TSP) for Accelerating Deep Learning Workloads*, ISCA 2020

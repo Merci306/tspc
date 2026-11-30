@@ -8,7 +8,8 @@
      其余 token(prefill 的剩余部分、每轮验证)用不含首 token 的校准;两段程序共用一份 KV cache(k、v 的 scale 相同)
   3. drafter 校准:用 float 目标模型的特征,在校准文本的若干位置起草一块
   4. 评测:8 个 prompt 各生成至多 256 个 token(遇 EOS 停),统计 τ 以及与 GPU bf16 贪心的一致程度
-用法(5090 服务器,CPU 跑参考实现):python examples/dflash_chip.py [--resid act|bf16] [--n-new 256]
+用法(5090 服务器):python examples/dflash_chip.py [--resid bf16|act] [--n-new 256] [--cpu]
+参考实现的矩阵乘默认放到 GPU 上做(tspc.gpu_ref,int8 张量核,结果与 numpy 逐位相同)。
 """
 import argparse
 import glob
@@ -66,7 +67,8 @@ def gpu_texts(tok, path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--resid", default="act", choices=["act", "bf16"], help="目标模型残差流格式")
+    ap.add_argument("--resid", default="bf16", choices=["act", "bf16"], help="残差流格式(目标模型与 drafter)")
+    ap.add_argument("--cpu", action="store_true", help="参考实现的矩阵乘不用 GPU(结果逐位相同,只是慢)")
     ap.add_argument("--n-new", type=int, default=256)
     ap.add_argument("--lmax", type=int, default=512)
     ap.add_argument("--prompts", type=int, default=len(PROMPTS))
@@ -75,6 +77,9 @@ def main():
     ap.add_argument("--out", default="dflash_chip.json")
     a = ap.parse_args()
     import torch
+    if not a.cpu:
+        from tspc import gpu_ref
+        print("参考实现矩阵乘用 GPU:", gpu_ref.enable(), flush=True)
     from transformers import AutoModelForCausalLM, AutoTokenizer
     tok = AutoTokenizer.from_pretrained("Qwen/Qwen3-8B")
     texts = gpu_texts(tok, a.cal)
@@ -111,7 +116,7 @@ def main():
         for p in range(30, len(ids) - 1, 16):
             draft_float(Sd, Wd, [(k[:p], v[:p]) for k, v in ctx], [int(ids[p])] + [cfg.mask_id] * (cfg.block - 1), p,
                         rec_b)
-    qd = quantize_dflash(Sd, Wd, cfg, rec_b, {"": rec_cm, "s": rec_cs}, lmax=a.lmax,
+    qd = quantize_dflash(Sd, Wd, cfg, rec_b, {"": rec_cm, "s": rec_cs}, lmax=a.lmax, resid_fmt=a.resid,
                          feat_scale={"": main_.act["feat"], "s": sink.act["feat"]}, lm_codes=base.weights["wlm"])
     print(f"drafter 校准 + 量化 {time.time() - t0:.0f}s", flush=True)
     del Wt, Wd

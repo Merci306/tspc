@@ -184,7 +184,7 @@ class QuantDFlash:
 
 
 def quantize_dflash(S: LlamaShape, W, cfg: DFlashCfg, rec_blk: dict, rec_ctx: dict, lmax: int,
-                    act_fmt="e4m3", out_fmt="bf16", lm_codes=None, feat_scale=None) -> QuantDFlash:
+                    act_fmt="e4m3", out_fmt="bf16", lm_codes=None, feat_scale=None, resid_fmt="act") -> QuantDFlash:
     """rec_blk:块程序的校准(draft_float 记下的);rec_ctx:{var: ctx_float 记下的}。
     K / V 的 scale 取块与上下文两边的较大者(两边写进同一份 cache)。lm_codes:目标模型已量化的 lm_head(共用同一个数组)。
     feat_scale:{var: 输入特征的 scale},必须与产出特征的目标模型程序一致(目标程序的 act["feat"])。"""
@@ -193,7 +193,7 @@ def quantize_dflash(S: LlamaShape, W, cfg: DFlashCfg, rec_blk: dict, rec_ctx: di
     for l in range(S.n_layers):
         for n in ("k", "v"):
             rb[f"{n}{l}"] = max([rb[f"{n}{l}"]] + [rc[f"{n}{l}"] for rc in rec_ctx.values()])
-    blk = quantize(S, W, None, lmax=lmax, act_fmt=act_fmt, out_fmt=out_fmt, rec=rb)
+    blk = quantize(S, W, None, lmax=lmax, act_fmt=act_fmt, out_fmt=out_fmt, resid_fmt=resid_fmt, rec=rb)
     if lm_codes is not None and np.array_equal(blk.weights["wlm"], lm_codes):
         blk.weights["wlm"] = lm_codes                     # 同一个数组:参考实现的权重缓存只存一份
     qd = QuantDFlash(S, cfg, blk)

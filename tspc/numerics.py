@@ -147,10 +147,18 @@ def _wunits(w, fw):
     return u, m
 
 
+MATMUL_HOOK = None      # 可选的精确整数矩阵乘加速(tspc.gpu_ref.enable() 装上 GPU int8 版):hook(整数单位 x, w, fw) -> 累加值或 None
+
+
 def matmul_real(x, fx: str, w, fw: str) -> np.ndarray:
     """x·w 的精确实数结果(按整数单位相乘累加,再乘回 2 的幂;用于参考实现)。
-    累加值的上界 max|x|·max|w|·K 小于 2^53 时用 float64 的 BLAS(整数运算仍逐位精确,快得多),否则用 int64。"""
+    累加值的上界 max|x|·max|w|·K 小于 2^53 时用 float64 的 BLAS(整数运算仍逐位精确,快得多),否则用 int64。
+    装了 MATMUL_HOOK 时先交给它(它必须逐位精确,做不了就返回 None)。"""
     ux = units(x, fx)
+    if MATMUL_HOOK is not None:
+        acc = MATMUL_HOOK(ux, w, fw)
+        if acc is not None:
+            return acc * 2.0 ** -(UNIT_SHIFT[fx] + UNIT_SHIFT[fw])
     uw, mw = _wunits(w, fw)
     if float(np.abs(ux).max(initial=0)) * mw * max(1, uw.shape[0]) < 2.0 ** 53:
         acc = ux.astype(np.float64) @ uw

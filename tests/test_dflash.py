@@ -25,7 +25,7 @@ def _layer(rng, d=D):
             "g": n(FF, d), "u": n(FF, d), "d": n(d, FF)}
 
 
-def models():
+def models(resid="act"):
     rng = np.random.default_rng(0)
     St = LlamaShape(4, D, H, KVH, HD, FF, V, 1e-6, 1e6, qk_norm=True)
     Wt = {"emb": rng.normal(0, 1, (V, D)), "lm": rng.normal(0, 1 / math.sqrt(D), (V, D)),
@@ -42,20 +42,26 @@ def models():
     float_forward(St, Wt, calib, rec_t, hid=hid)
     feat = np.concatenate([hid[l + 1] for l in CFG.layers], -1)
     rec_t["feat"] = float(np.abs(feat).max())
-    qt = quantize(St, Wt, None, lmax=32, out_fmt="bf16", rec=rec_t)
+    qt = quantize(St, Wt, None, lmax=32, out_fmt="bf16", resid_fmt=resid, rec=rec_t)
     qt.hidden_out = CFG.layers
     rec_c, rec_b = {}, {}
     ctx = ctx_float(Sd, Wd, feat[:16], range(16), rec_c)
     for s in (16, 18):
         draft_float(Sd, Wd, [(k[:s], v[:s]) for k, v in ctx], [int(calib[s])] + [CFG.mask_id] * 3, s, rec_b)
-    qd = quantize_dflash(Sd, Wd, CFG, rec_b, {"": rec_c, "s": rec_c}, lmax=32,
+    qd = quantize_dflash(Sd, Wd, CFG, rec_b, {"": rec_c, "s": rec_c}, lmax=32, resid_fmt=resid,
                          feat_scale={"": qt.act["feat"], "s": qt.act["feat"]}, lm_codes=qt.weights["wlm"])
     return St, Wt, qt, Sd, Wd, qd
 
 
-@pytest.fixture(scope="module")
-def mdl():
-    return models()
+_M = {}
+
+
+@pytest.fixture(scope="module", params=["act", "bf16"])
+def mdl(request):
+    """残差流两种格式:FP8,以及 16 位(双 E4M3;特征加的输入是 16 位、输出是 FP8)。"""
+    if request.param not in _M:
+        _M[request.param] = models(request.param)
+    return _M[request.param]
 
 
 def test_lm_head_shared(mdl):
@@ -172,3 +178,26 @@ def test_spec_dflash_sink(mdl):
 
 def _rec_of(qm):
     return {k: v * 448.0 for k, v in qm.act.items()}
+
+
+@pytest.mark.parametrize("chips,tp,feats", [(2, 2, True), (4, 2, False)])
+def test_target_multichip(mdl, chips, tp, feats):
+    """多芯片(张量并行 / 流水线)下的目标程序:逐 head q/k norm、16 位残差流的跨芯片投递、特征输出,逐字节对拍。"""
+    import dataclasses
+    St, Wt, qt, *_ = mdl
+    q = dataclasses.replace(qt, hidden_out=CFG.layers if feats else ())
+    N, toks = 2, [5, 9]
+    x = dict(q.weights_for(St.n_layers))
+    x.update(q.step_inputs(toks, [3, 4]))
+    x["mask"] = np.concatenate([np.repeat((np.arange(q.lmax) < 3)[None].astype(np.int8), N, 0), causal_mask(N, 0)], 1)
+    rng = np.random.default_rng(5)
+    for l in range(St.n_layers):
+        x[f"kcL{l}"] = encode(rng.normal(0, 30, (q.lmax, St.kvd)), "e4m3")
+        x[f"vcL{l}"] = encode(rng.normal(0, 30, (q.lmax, St.kvd)), "e4m3")
+    text = q.mlir(N)
+    c = compile_mlir(text, n_chips=chips, tp=tp, cache=False)
+    out, st = run(c, x)
+    ref = reference_all(text, x)
+    for k in ref:
+        assert np.array_equal(out[k], ref[k]), k
+    assert st.cycles == c.sched.makespan

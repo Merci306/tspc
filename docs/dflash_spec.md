@@ -1,7 +1,8 @@
 # DFlash 投机解码上 TSP 模拟芯片 —— 设计规格(写给新手)
 
-> **状态(2026-11-30)**:代码和小模型测试已完成并通过。Qwen3-8B 上的两组结果还在跑,出来后补进第 11 节:
-> 芯片数值下的接受长度 τ,以及按周期算的加速比。
+> **状态(2026-11-30)**:已完成。Qwen3-8B 上的结果见第 11 节:
+> - 芯片数值(16 位残差流)下平均 τ = 3.56,GPU bf16 浮点是 3.48,量化没有拉低接受长度;
+> - 按周期算，相对逐 token 贪心只快 **1.23×**。原因是这种芯片上验证 16 个 token 要花 2.27 个单 token decode 的时间。
 > 本文描述的代码:`tspc/frontend_dflash.py`、`tspc/specrun.py`(`DFlashDrafter`、`spec_dflash`)、
 > `tspc/frontend_hf.py`(`hidden_out`、`variant`)、`examples/dflash_chip.py`、`examples/dflash_cycles.py`、
 > `tests/test_dflash.py`。
@@ -26,6 +27,12 @@
               │                              输出 logits + 5 层特征       追加进 drafter 的 cache │
               └───────────────────────────────────────────────────────────────┘
 ```
+
+**结论**:
+
+- **τ**:芯片数值下平均 3.56,GPU bf16 浮点基线是 3.48,接受长度不受量化影响。
+- **加速比**:按周期只快 1.23×。这块芯片上验证 16 个 token 的代价是单 token 的 2.27 倍(GPU 上接近 1 倍),
+  一轮起草 + 验证合计 2.63 个单 token decode,而平均每轮只出 3.25 个 token(见第 11 节)。
 
 **最大的坑**:Qwen3-8B 的第一个 token 是 attention sink。从第 7 层起,它的残差里有约 22000 的激活,其他 token 最大只有几百。
 FP8 是"整个张量共用一个缩放系数(scale)",把首 token 算进去以后,其他 token 的数值大半被压成 0。
@@ -90,7 +97,8 @@ GPU bf16 上的浮点基线(`examples/dflash_float.py`,8 个 prompt):**平均 τ
 |---|---|---|
 | 激活(中间结果) | FP8 E4M3 | 8 位浮点:4 位指数、3 位尾数,最大 448 |
 | 权重 | int8,按输出通道各一个 scale | 每一列(输出通道)单独缩放到 -127..127 |
-| logits | "bf16"(实为双 E4M3:hi + lo/16) | 16 位,保证 argmax 不被舍入抹平 |
+| 残差流(各层之间传递的 h) | "bf16"(实为双 E4M3:hi + lo/16) | 16 位，约 8 位有效位;本项目选它(见 6.3 节实测) |
+| logits | "bf16"(双 E4M3) | 16 位，保证 argmax 不被舍入抹平 |
 | RoPE 的 cos/sin 表 | int8(×127) | host 按位置生成 |
 
 **scale(缩放系数)**:真实值 ≈ 码字 × scale。激活的 scale 是"整个张量共用一个",取值为 **校准文本上的 max|x| / 448**。
@@ -347,6 +355,20 @@ FP8 码字乘 2^9 后都是整数(`numerics.units`),int8 本身是整数,所以�
 3. 特征 scale 也分两档:sink 变体约 22000/448,main 变体约 730/448。drafter 的 ctx 程序对应 `"s"` 档和 `""` 档。
 4. 代价:首 token 那一行自己的特征被粗量化(scale 约 50),只影响 drafter 上下文里位置 0 的 K/V。
 
+**实测效果**:芯片数值的 Qwen3-8B 贪心生成 24 个 token,与 GPU bf16 贪心比较。prompt 0 是回文函数,prompt 3 是算平均速度。
+
+| 配置 | prompt 0 | prompt 3 |
+|---|---|---|
+| 整段 prompt 一起 prefill(不拆首 token),残差 FP8 或 16 位 | 第 1 个 token 就错,整体 0% | 0% ~ 2% |
+| 拆开首 token,残差 FP8 | 文本通顺,开头 "Certainly!" 对 GPU 的 "Sure!" | 前 5 个相同 |
+| **拆开首 token,残差 16 位** | **24 个全部相同** | 第 1 个就分叉("Let's solve this step by step" 对 "We are given"),但文本通顺 |
+
+不拆首 token 时，模型输出直接是乱的;拆开后正常。16 位残差流更接近浮点，所以**目标模型和 drafter 的残差流都选 16 位**(双 E4M3)。
+矩阵乘的输入、注意力等仍是 FP8。
+
+注意，不拆首 token 时不只是首 token 自己受影响:prompt 其余各行也用了被首 token 撑大的 scale,算出的 K/V 写进 cache 就是坏的。
+第一个生成的 token 恰好取自 prefill 的最后一行，所以从第一个 token 起就错。
+
 ### 6.4 必须成立的不变量
 
 违反下面任意一条,结果都会**静默**出错。`tests/test_dflash.py` 和 `quantize_dflash` 里有断言或构造保证。
@@ -425,6 +447,8 @@ while 还没生成够 and 没有 EOS:
 | 校准 | `float_forward(hid=, rec_from=, rec_tail=)`、`quantize(rec=)` | 记隐状态;按行范围统计;复用已有校准 |
 | **调度 bug 修复** | `lowering.emit_out`、`_group_head`、`emit` | 见下文 |
 | 参考实现加速 | `numerics.matmul_real`、`_wunits`;`driver._parse_cached` | float64 BLAS 精确路径 + 权重缓存;同一程序文本只解析一次 |
+| 参考实现的矩阵乘上 GPU | `tspc/gpu_ref.py`、`numerics.MATMUL_HOOK` | 见下文 |
+| **16 位激活跨芯片投递修复** | `lowering.deliver`、`deliver_parts` | 见下文 |
 | DFlash 前端 | `frontend_dflash.py` | `load_dflash`、`ctx_float`、`draft_float`、`QuantDFlash`、`quantize_dflash` |
 
 **调度 bug 的来龙去脉(给新手)**
@@ -444,6 +468,29 @@ while 还没生成够 and 没有 EOS:
 这次目标程序带特征输出,中间层和其他层结构不同,只能整体编译,于是暴露出来。
 
 **修复**:搬运和残差读不再追加在末尾,而是插到本组**第一条指令之前**(`_group_head` 往回找本组最早的指令)。调度器先排搬运,再排整组。
+
+**第二个 bug:16 位激活发往别的芯片**
+
+16 位激活存成两半(hi、lo),由两条 VXM 指令算出来。这两条指令读同一批操作数，所以属于同一个刚性组，在同一拍出结果。
+
+若两半都要直接发往别的芯片，同一条链路在同一拍就要两个发送口;而一次发送要占链路约 20 拍(c2c_ser)。编译时会报"L0 在同一拍需要 2 个 tx 口"。
+
+以前的 16 位测试都是单芯片，或者只有一个 tile,所以没暴露;这次按张量并行 8 编译 Qwen3-8B 才出现。
+
+**修复**:lo 那一半要发往别的芯片时，先落 SRAM,再读出来另起一个刚性组发送。如果本芯片本来就要写这一半，就从那份读回，不再另占地址;否则另找地址暂存，并避开同拍写同一个 slice。
+回归测试 `test_x2.py::test_bf16_residual_multichip` 用 d=640(两个 tile)、张量并行 2,旧代码在这个配置下报同样的错。
+
+**参考实现的矩阵乘上 GPU(`tspc/gpu_ref.py`)**
+
+8B 的参考实现即使走 float64 BLAS,一次前向也要约 10 秒(要读约 61 GB 的 float64 权重),整个评测得两个多小时。
+
+做法是把 x 的整数单位(|x| < 2^20)拆成 3 个 7 位的"数字",x = d0 + 128·d1 + 16384·d2,每个数字在 [-64, 63] 之内:
+
+- 每个数字与 int8 权重做一次 int8 × int8 → int32 的张量核矩阵乘(`torch._int_mm`);
+- 单次累加的上界是 64 × 128 × K,K ≤ 2^17 时小于 2^31,int32 不溢出;
+- 三项在 int64 里合并，结果仍是精确整数，与 numpy 版逐位相同(`tests/test_gpu_ref.py`)。
+
+改完后评测的瓶颈转到 CPU 上的其余算子，每轮约 7~8 秒，8 个 prompt 共约 1 小时。
 
 ---
 
@@ -472,6 +519,24 @@ T_轮 = T_块(16) + T_目标(16, 带特征) + T_ctx(档位(n+1))
 - 周期与权重取值无关,所以编译时用占位的 scale 生成程序文本即可。
 - 目标模型和 drafter 用 `compile_stacked(..., materialize=False)`:层模板编译,只算精确的调度,不展开整张指令表。
 
+**实测各段周期**(上下文容量 512,`examples/dflash_cycles.py`,编译约 30 分钟，结果缓存在 `dflash_costs_512_<残差格式>.json`):
+
+| 程序 | 残差 FP8 | **残差 16 位(采用)** |
+|---|---|---|
+| 目标模型 N=1(基线 decode) | 450 µs | **463 µs** |
+| 目标模型 N=16,不带特征 | 867 µs | 1053 µs |
+| 目标模型 N=16,每层都带特征(上界) | 870 µs | **1053 µs** |
+| drafter 块程序 N=16 | 129 µs | **156 µs** |
+| drafter ctx 程序 N=1 / 2 / 4 / 8 / 16 | 8 / 8 / 8 / 9 / 10 µs | 8 / 8 / 8 / 9 / 10 µs |
+
+几点说明:
+
+- **特征输出的代价可以忽略**。只有 5 层带特征时，层模板编译不接受(第 1 层的算子数与第 0 层不同),所以用两个界夹住：不带特征是下界，每层都带是上界。两者只差 0~3 µs。
+- **验证 16 个 token 远不是"免费"的**:FP8 残差时是单 token 的 1.93 倍,16 位残差时是 2.27 倍。
+  - 这种芯片上 batch=1 的瓶颈是装权重和数据横穿芯片的固定延迟。多出来的 15 行每行都要再过一遍 MXM 和 VXM,注意力也要多扫 15 个 query。
+  - GPU 则不同：解码受显存带宽限制，读一次权重算 16 行和算 1 行几乎一样快。
+- **一轮** = 156 + 1053 + 约 8.5 = 1217 µs = **2.63 个单 token decode**。所以平均每轮要产出 2.63 个 token 以上才不亏。
+
 ---
 
 ## 10. 测试与验证
@@ -486,6 +551,10 @@ T_轮 = T_块(16) + T_目标(16, 带特征) + T_ctx(档位(n+1))
 | `test_dflash.py::test_ctx_matches_float` | ctx 程序算出的 K 接近 `ctx_float` |
 | `test_dflash.py::test_spec_dflash_equals_greedy[ref/sim]` | 完整 DFlash 循环(参考实现,以及在模拟芯片上逐段执行)的输出 = 目标模型贪心;每轮接受数在 1..16;cache 行数记账(I5);sim 后端周期 > 0 |
 | `test_dflash.py::test_spec_dflash_sink` | 首 token 单独变体的路径:输出 = 同样处理首 token 的贪心 |
+| `test_dflash.py::test_target_multichip` | 多芯片(张量并行 2;流水线 2 段 × 张量并行 2)下的目标程序，含特征输出，逐字节对拍 |
+| `test_dflash.py`(全部) | 以上每个测试都在残差流 FP8 和 16 位两种格式下各跑一遍 |
+| `test_x2.py::test_bf16_residual_multichip` | 16 位残差流跨芯片投递(第 8 节第二个 bug 的回归测试) |
+| `test_gpu_ref.py` | GPU 版参考矩阵乘与 numpy 版逐位相同(FP8 / int8 输入,K 最大 20480) |
 | 全套 `tests/` | 调度修复没有破坏其他功能(融合、行切分、层模板等) |
 
 **在真模型上的检查**:Qwen3-8B 的 numpy 浮点前向与 HF 最大差 1.7e-5,逐位置 argmax 100% 一致。
@@ -494,41 +563,74 @@ T_轮 = T_块(16) + T_目标(16, 带特征) + T_ctx(档位(n+1))
 
 ## 11. 实验与结果
 
-### 11.1 已有
+### 11.1 配置
 
-- GPU bf16 浮点基线 τ = **3.48**(8 个 prompt,块 16,`examples/dflash_float.py`)。
-- Qwen3-8B 首 token 的激活量级见 6.3 节表格。
+- **目标模型**:Qwen3-8B,FP8 激活、int8 逐通道权重、16 位残差流、16 位 logits;首 token 用 sink 变体单独跑。
+- **drafter**:z-lab/Qwen3-8B-DFlash-b16,量化方式相同。
+- **评测**:8 个 prompt(套 chat 模板，关闭 thinking),每个至多生成 256 个 token,遇 EOS 停;贪心。
+- **数值**:用参考实现，矩阵乘在 GPU 上(与模拟芯片逐字节一致)。
+- **周期**:上下文容量 512,目标模型 288 片、drafter 块程序 48 片、ctx 程序 8 片。
 
-### 11.2 进行中(结果出来后补到这里)
+### 11.2 结果
 
-1. **残差流格式选择**:比较 FP8 与 16 位残差流,以及是否把首 token 拆开,看芯片数值下的目标模型与 GPU bf16 贪心有多接近。
-2. **芯片数值下的 τ**:`examples/dflash_chip.py`,8 个 prompt,每个至多 256 个 token。
-3. **周期与加速比**:`examples/dflash_cycles.py dflash_chip.json`。
+| prompt | 浮点 τ(GPU bf16) | **芯片数值 τ** | 新 token | 轮数 | 与 GPU 贪心相同的前缀 | **按周期的加速** |
+|---|---|---|---|---|---|---|
+| 0 回文函数 | 5.02 | 5.95 | 256 | 43 | 25 | 2.26× |
+| 1 天空为什么是蓝的 | 2.38 | 2.30 | 204 | 89 | 21 | 0.87× |
+| 2 整洁代码五条建议 | 2.41 | 2.52 | 256 | 101 | 0 | 0.96× |
+| 3 算平均速度 | 8.00 | 7.62 | 256 | 34 | 0 | 2.86× |
+| 4 罗密欧与朱丽叶梗概 | 1.86 | 1.95 | 106 | 55 | 25 | 0.73× |
+| 5 TCP 与 UDP | 3.23 | 3.17 | 256 | 81 | 23 | 1.20× |
+| 6 催同事 review 的邮件 | 2.74 | 2.77 | 107 | 39 | 10 | 1.04× |
+| 7 翻译成法语 | 2.22 | 2.22 | 19 | 9 | 19(全部) | 0.80× |
+| **平均** | **3.48** | **3.56** | | | | **合计 1.23×** |
 
-### 11.3 怎么复现
+- **合计加速**:贪心 1467 个 token × 463 µs,DFlash 451 轮 × 约 1217 µs。
+- **按轮合计**:芯片数值下平均每轮出 3.25 个 token(1467 / 451)。
+- **每轮产出 token 数的分布**(1..16 个):145, 97, 79, 39, 29, 14, 12, 6, 3, 6, 6, 1, 2, 4, 1, 7。有 32% 的轮次一个草稿都没猜中。
+
+### 11.3 怎么读这些结果
+
+1. **量化没有拉低 τ**:芯片数值 3.56,浮点 3.48,逐 prompt 也很接近。
+   drafter 拿到的是 FP8 特征、自己也是 FP8 激活，原先担心的风险(第 12 节 R1)没有出现。
+2. **芯片上的目标模型与 GPU bf16 的输出会分叉**(相同前缀 0~25 个 token),但文本通顺、内容正确。
+   这是量化本身的效果，与投机解码无关：投机解码的输出等于"芯片上的目标模型"自己逐 token 贪心的结果(第 7.4 节)。
+3. **加速只有 1.23×,瓶颈在验证的代价**:一轮要花 2.63 个单 token decode 的时间，所以每轮至少要出 2.63 个 token 才不亏。
+   8 个 prompt 里有 4 个 τ 低于这条线，反而变慢。GPU 上验证 16 个 token 几乎和 1 个一样快，所以同样的 τ 在 GPU 上能快 2~3 倍。
+4. **下一步可以试**(以下只是估计，尚未实测):
+   - **少验证几个**:按上面的分布粗算，只验证前 7 个草稿(N=8)时每轮仍能出约 2.96 个 token。这个估计假设各轮接受数不变。
+     若 N=8 的验证明显便宜于 N=16,就能多赚一些。要先编译出 N=8 的周期再下结论。
+   - **按轮动态选 N**:静态芯片可以按档预编译 N=4/8/16 几段程序，由 host 根据 drafter 的置信度选一段。
+   - **降低多行验证的代价**:FP8 残差时 N=16 只要 867 µs,16 位残差要 1053 µs。可以只在需要的地方用 16 位，或者优化多行的流水。
+
+### 11.4 怎么复现
 
 ```bash
-# 5090 服务器,仓库根目录
-python examples/dflash_chip.py --resid act        # 参考实现跑解码循环,输出 dflash_chip.json(需要 HF 缓存里的 Qwen3-8B 和 drafter)
-python examples/dflash_cycles.py dflash_chip.json # 编译各段程序,按每轮接受数算加速比
-python -m pytest -q tests/test_dflash.py          # 小模型上的全部正确性检查
+# 5090 服务器
+python examples/dflash_chip.py                     # 默认 16 位残差、矩阵乘用 GPU;输出 dflash_chip.json(约 1 小时)
+python examples/dflash_cycles.py dflash_chip.json  # 编译各段程序(约 30 分钟,结果缓存),按每轮接受数算加速比
+python examples/dflash_float.py                    # GPU bf16 浮点基线
+python -m pytest -q tests/test_dflash.py tests/test_gpu_ref.py tests/test_x2.py
 ```
 
-第一次运行会在 GPU 上生成校准文本(`~/dfl_cal.npz`),并跑浮点校准(`~/dfl_rec.pkl`)。之后都直接读缓存。
+第一次运行会在 GPU 上生成校准文本(`~/dfl_cal.npz`),并跑浮点校准(`~/dfl_rec.pkl`),之后直接读缓存。
+drafter 校准要约 8 分钟，用的是 numpy 浮点实现。
 
 ---
 
 ## 12. 已知限制与风险
 
-| # | 问题 | 影响 | 计划 |
+| # | 问题 | 影响 | 状态 |
 |---|---|---|---|
-| R1 | drafter 训练时用的是 bf16 特征,这里是 FP8 | τ 可能低于浮点基线 | 用实验量出来;必要时特征改用 16 位 |
-| R2 | 首 token 那一行的特征被粗量化 | 只影响 drafter 上下文位置 0 | 可接受;必要时那一行单独按层取 scale |
-| R3 | 带特征输出的中间层与其他层结构不同,层模板编译可能拒绝 | 周期统计时目标程序可能只能整体编译(很慢)或要近似 | 若被拒,用不带特征的程序周期加 5 次加法的周期近似(加法相对整层很小) |
-| R4 | 周期模型里 drafter 有自己一份 lm_head | 多占芯片,不影响延迟 | 实际部署可与目标模型的 head stage 分时共用(两者从不同时执行) |
-| R5 | 参考实现跑 8B,每轮仍需数秒 | 8 个 prompt 的评测要几十分钟 | 可以接受 |
-| R6 | 本期目标模型没开 norm 折叠和 down 行切分 | 绝对周期比之前 LLaMA-8B 的最优配置(331 µs)偏大 | 加速比是同配置下的比值,不受影响 |
-| R7 | 只做了贪心 | — | 采样需要拒绝采样的接受规则,另做 |
+| R1 | drafter 训练时用的是 bf16 特征,这里是 FP8 | 担心 τ 低于浮点基线 | **已排除**:实测 τ 3.56 对 3.48 |
+| R2 | 首 token 那一行的特征被粗量化(scale 约 50) | 只影响 drafter 上下文位置 0 | 可接受(τ 没掉);必要时那一行可按层单独取 scale |
+| R3 | 只有 5 层带特征输出，与其他层结构不同，层模板编译不接受 | 目标程序的周期没法直接编译出来 | **已解决**:用"不带特征 / 每层都带"两个界夹住，只差 0~3 µs |
+| R4 | 周期模型里 drafter 有自己一份 lm_head | 多占芯片，不影响延迟 | 实际部署可与目标模型的 head stage 分时共用(两者从不同时执行) |
+| R5 | 参考实现跑 8B 很慢 | 原先整个评测要两个多小时 | **已缓解**:矩阵乘上 GPU 后约 1 小时 |
+| R6 | 本期目标模型没开 norm 折叠和 down 行切分 | 绝对周期比之前 LLaMA-8B 的最优配置(331 µs)偏大 | 加速比是同配置下的比值;不过这些优化对 N=1 和 N=16 的收益未必相同 |
+| R7 | 只做了贪心 | — | 采样需要拒绝采样的接受规则，另做 |
+| R8 | **验证 16 个 token 的代价是单 token 的 2.27 倍** | 加速只有 1.23×,τ < 2.63 的 prompt 反而变慢 | 见 11.3 节的几个方向 |
+| R9 | 校准只用了两段文本(约 380 个 token) | 新文本的激活可能超出校准范围(FP8 饱和) | 评测里没看到异常;需要时加大校准集或留余量(headroom) |
 
 ---
 
@@ -538,13 +640,16 @@ python -m pytest -q tests/test_dflash.py          # 小模型上的全部正确�
 tspc/frontend_dflash.py   DFlash:读权重、浮点实现(ctx_float / draft_float)、量化、ctx 程序生成
 tspc/frontend_hf.py       Qwen3 / LLaMA 前端:float_forward、quantize、variant、QuantLlama(hidden_out)
 tspc/specrun.py           运行时:LM(use / extra)、DFlashDrafter、spec_dflash
-tspc/lowering.py          lower_rmsnorm_head;emit_out 调度顺序修复(_group_head)
-tspc/numerics.py          rmsnorm_head;matmul_real 的 float64 精确路径
+tspc/lowering.py          lower_rmsnorm_head;emit_out 调度顺序修复(_group_head);16 位激活跨芯片投递(deliver 的 stage)
+tspc/numerics.py          rmsnorm_head;matmul_real 的 float64 精确路径与 MATMUL_HOOK
+tspc/gpu_ref.py           参考实现的矩阵乘放到 GPU(int8 张量核,逐位精确)
 tspc/driver.py            参考实现(reference_all,解析缓存)
 examples/dflash_float.py  GPU bf16 浮点基线(τ = 3.48)
 examples/dflash_chip.py   芯片数值下的 τ
 examples/dflash_cycles.py 周期与加速比
-tests/test_dflash.py      正确性测试
+tests/test_dflash.py      DFlash 正确性测试(两种残差格式、单芯片与多芯片)
+tests/test_gpu_ref.py     GPU 版参考矩阵乘逐位精确
+tests/test_x2.py          16 位激活(含跨芯片投递的回归测试)
 docs/dflash_spec.md       本文
 ```
 

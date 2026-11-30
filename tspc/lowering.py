@@ -653,8 +653,9 @@ class _Lowerer:
                 op.properties["addr"] = _i(real[op.addr.value.data])
 
     # ---------------- 投递 ----------------
-    def deliver(self, make_vxm, act: Act, b, tt, p, only=None):
-        """把 (b, tt) 这个 tile 从芯片 p 送到它的所有需求位置;only 给定时只送到这些芯片(冗余计算的各副本各送各的)。"""
+    def deliver(self, make_vxm, act: Act, b, tt, p, only=None, stage=False):
+        """把 (b, tt) 这个 tile 从芯片 p 送到它的所有需求位置;only 给定时只送到这些芯片(冗余计算的各副本各送各的)。
+        stage:发往别的芯片的先落 SRAM、再读出来另起一个刚性组发送(见 deliver_parts)。"""
         t = self.t
         need = act.needs[(b, tt)] if only is None else {(c, s) for c, s in act.needs[(b, tt)] if c in only}
         by_dir = {-1: [], +1: []}
@@ -685,12 +686,21 @@ class _Lowerer:
             if not by_dir[d]:
                 continue
             v = make_vxm()
+            # 本芯片也要这个 tile 时直接从那份读回来再发;否则另找个地址暂存(同拍两次写同一个 slice 会撞写口)
+            local = [act.loc[(p, it[1], b, tt)] for it in by_dir[d] if it[0] == "w"]
+            tmp = local[0] if local else None
             for item in by_dir[d]:
                 if item[0] == "w":
                     s, a = act.loc[(p, item[1], b, tt)]
                     self.emit(WriteOp(v, s, a, chip=p))
                     continue
                 (frm, l) = item[1]
+                if stage:
+                    if tmp is None:
+                        tmp = self.alloc.alloc(p, "W" if d < 0 else "E")
+                        self.emit(WriteOp(v, *tmp, chip=p))
+                    forward(self.emit(ReadOp(*tmp, self.V, chip=p)).res, frm, l, tree[item[1]])
+                    continue
                 forward(v, frm, l, tree[item[1]])
 
     def route(self, a, b):
@@ -1022,8 +1032,10 @@ class _Lowerer:
         if not out.x2:
             self.deliver(lambda: make(None), out, b, tt, c, only)
             return
+        # hi、lo 两条 VXM 读同一批操作数,落在同一个刚性组里、同拍出结果;若都直接发往别的芯片,
+        # 同一条链路在同一拍要两个发送口(一次发送占链路 c2c_ser 拍)。lo 发往别的芯片的先落 SRAM,另起一组再发。
         for part in (0, 1):
-            self.deliver(lambda part=part: make(part), out, b, out.tiles(tt)[part], c, only)
+            self.deliver(lambda part=part: make(part), out, b, out.tiles(tt)[part], c, only, stage=part == 1)
 
     def lower_add(self, n):
         if getattr(n, "fused", False):              # 已融进前面矩阵乘的输出
