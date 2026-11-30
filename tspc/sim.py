@@ -339,6 +339,27 @@ class Simulator:
                 ms = nm.ms_from_parts(opnd[0], opnd[1], a["lanes"])
             self.attn[(ch, a["slot"])] = {"r": nm.rms_r(ms, a["dim"], a["scale"], a["scale_b"])}
             return None
+        if fn == "lnsx":                             # LayerNorm(int8):先存 Σx
+            self.attn[(ch, a["slot"])] = {"sx": opnd[0].astype(np.int64)}
+            return None
+        if fn == "lnst":                             # LayerNorm 统计量:Σx²(两种做法同 RMSNorm)与 Σx
+            if "fa" in a:
+                sq = opnd[0].astype(np.float64) * sh * nm.SQ_SCALE
+                sx = opnd[1].astype(np.float64) * 2.0 ** -nm.UNIT_SHIFT[a["fa"]]
+                mu, r = nm.ln_stats(sx, sq, a["dim"], a["scale"], a["scale_b"], exact=False)
+            else:
+                st = self.attn.get((ch, a["slot"]))
+                if st is None or "sx" not in st:
+                    raise Hazard(f"{who} @ 第 {cycle} 拍: LayerNorm 的 Σx {a['slot']} 未就绪")
+                mu, r = nm.ln_stats(st["sx"], nm.ms_from_parts(opnd[0], opnd[1], a["lanes"]), a["dim"], a["scale"],
+                                    a["scale_b"], exact=True)
+            self.attn[(ch, a["slot"])] = {"mu": mu, "r": r}
+            return None
+        if fn == "lnmul":
+            st = self.attn.get((ch, a["slot"]))
+            if st is None or "mu" not in st:
+                raise Hazard(f"{who} @ 第 {cycle} 拍: LayerNorm 状态 {a['slot']} 未初始化")
+            return nm.ln_apply(opnd[0], opnd[1], opnd[2], st["mu"], st["r"], a["scale"], a["scale_b"], fa, fo)
         if fn == "rmsmul":
             st = self.attn.get((ch, a["slot"]))
             if st is None or "r" not in st:

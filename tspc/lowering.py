@@ -24,7 +24,7 @@ from xdsl.dialects.builtin import DenseArrayBase, f32, f64, i32
 
 from .dialect import (
     ActivateOp, AddOp, AttentionOp, Conv1dOp, GdnOp, Install4Op, MatmulNvfp4Op, SparseAttentionOp, TopkIndexOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, MulOp, OutputOp, PermOp,
-    PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RequantPcOp, RmsNormOp, RopeOp, RouteOp, SendOp, ShuffleOp,
+    PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RequantPcOp, RmsNormOp, LayerNormOp, RopeOp, RouteOp, SendOp, ShuffleOp,
     VxmOp, WriteOp, _i, _s, vec,
 )
 from xdsl.dialects.builtin import BFloat16Type, Float8E4M3FNType, Float8E5M2Type
@@ -188,6 +188,8 @@ def collect_nodes(f):
         elif isinstance(o, MoeFfnOp):
             nodes.append(Node("moe", o, [o.x], o.res))
         elif isinstance(o, RmsNormOp):
+            nodes.append(Node("norm", o, [o.x], o.res))
+        elif isinstance(o, LayerNormOp):
             nodes.append(Node("norm", o, [o.x], o.res))
         elif isinstance(o, ShuffleOp):
             nodes.append(Node("shuffle", o, list(o.ins), o.res))
@@ -773,9 +775,71 @@ class _Lowerer:
                 self.deliver(lambda rx=rx, xs=xs, rc=rc, rs=rs: self.vxm(
                     [rx, xs, rc, rs], "rope", c, fa=_f(fmt_of(n.op.x)), fo=_f(fmt_of(n.res))), out, b, tt, c)
 
+    def lower_layernorm(self, n):
+        """LayerNorm:在 RMSNorm 的做法上再用全 1 矩阵求 Σx。
+        int8:x² 的高低字节走 plane 0 / 1,x 本身走 plane 0 的另一个累加器 slot —— Σx、Σx² 都是精确整数;
+        FP8:x²/SQ_SCALE 编码成 E4M3 走 plane 0,x 走 plane 1(按 FP8 整数单位精确累加)。
+        μ 和 1/σ 存进 VXM slot,再逐 tile 算 (x − μ)·w·r·scale_out + b·scale_b。"""
+        t, V, op = self.t, self.V, n.op
+        c = n.chips[0]
+        x, out = self.acts[op.x], self.acts[n.res]
+        if x.x2:
+            raise LoweringError("LayerNorm 暂不支持 16 位输入")
+        D, T, B = _shape(op.x)[1], x.T1, x.B
+        s_in, s_out, s_b, eps = (getattr(op, k).value.data for k in ("scale_in", "scale_out", "scale_b", "eps"))
+        ones, used = [], set()
+        for _ in range(min(8, t.install_rows_per_cycle)):
+            s, a = self.alloc.alloc(c, "W", avoid=used)
+            used.add(s)
+            ones.append((s, a))
+            self.preload(c, s, a, "__ones__", (0, 0), xform="ones")
+        for p in (0, 1):
+            self.install_tile(c, p, lambda r: ones[r % len(ones)])
+        wloc, bloc = {}, {}
+        for tt in range(T):                            # w、b 放在东侧不同 slice 上
+            wloc[tt] = self.alloc.alloc(c, "E")
+            bloc[tt] = self.alloc.alloc(c, "E", avoid={wloc[tt][0]})
+            self.preload(c, *wloc[tt], self.names[op.w], (tt,))
+            self.preload(c, *bloc[tt], self.names[op.b], (tt,))
+        vs = self.vslot
+        self.vslot += B
+        fa, fo = fmt_of(op.x), fmt_of(n.res)
+        for b in range(B):
+            for tt in range(T):
+                last, first = tt == T - 1, tt == 0
+                mv = (lambda v, p, s, f=None: self.emit(MatvecOutOp(v, p, s, first, V, chip=c, fmt=f)).res) if last \
+                    else (lambda v, p, s, f=None: self.emit(MatvecOp(v, p, s, first, chip=c, fmt=f)))
+                # x 另读一次直接流向西侧 MXM 求 Σx(VXM 在东边,一条 stream 只能往一个方向)
+                rx2 = self.read_tiles(c, b, tt, [x])[0]
+                if fa == "i8":
+                    sx = mv(rx2, 0, B + b)                    # Σx 与 hi 同在 plane 0:先单独交给 VXM 存起来(先发,保证先排)
+                    if last:
+                        self.vxm([sx], "lnsx", c, result=False, slot=vs + b)
+                    (rx,) = self.read_tiles(c, b, tt, [x])
+                    hi, lo = self.vxm([rx], "sqhi", c), self.vxm([rx], "sqlo", c)
+                    res = [mv(hi, 0, b), mv(lo, 1, b)]
+                    if last:
+                        self.vxm(res, "lnst", c, result=False, slot=vs + b, scale=s_in, scale_b=eps, dim=D, lanes=T * V)
+                else:
+                    (rx,) = self.read_tiles(c, b, tt, [x])
+                    sq = self.vxm([rx], "sqf", c, fa=fa)
+                    res = [mv(sq, 0, b, SQ_FMT), mv(rx2, 1, b, fa)]
+                    if last:
+                        self.vxm(res, "lnst", c, result=False, slot=vs + b, scale=s_in, scale_b=eps, dim=D,
+                                 fa=fa, ush=UNIT_SHIFT[SQ_FMT])
+            for tt in range(T):
+                rxs = self.read_tiles(c, b, tt, [x])
+                rw = self.emit(ReadOp(*wloc[tt], V, chip=c)).res
+                rb = self.emit(ReadOp(*bloc[tt], V, chip=c)).res
+                self.deliver_parts(lambda part, rxs=rxs, rw=rw, rb=rb: self.vxm(
+                    rxs + [rw, rb], "lnmul", c, slot=vs + b, scale=s_out, scale_b=s_b, fa=_f(fa), fo=_f(fo), part=part),
+                    out, b, tt, c)
+
     def lower_norm(self, n):
         """RMSNorm:Σx² 用 MXM 的全 1 矩阵求和(结果自动广播到所有 lane)。x² 超出 int8,拆成高低两个字节,
         分别走 plane 0 / plane 1 同拍求和,VXM 精确拼回;1/rms 存在 VXM slot 里,再逐 tile 乘 x 和 w。"""
+        if isinstance(n.op, LayerNormOp):
+            return self.lower_layernorm(n)
         t, V = self.t, self.V
         c = n.chips[0]
         x, out = self.acts[n.op.x], self.acts[n.res]

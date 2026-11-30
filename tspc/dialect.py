@@ -162,6 +162,22 @@ class RmsNormOp(IRDLOperation):
 
 
 @irdl_op_definition
+class LayerNormOp(IRDLOperation):
+    """LayerNorm(语义见 numerics.layernorm):μ = mean(x),r = 1/sqrt(var(x·scale_in) + eps);
+    y = encode((x − μ)·w·r·scale_out + b·scale_b),w、b 是 int8 [D](scale_out 含 s_x·s_w/s_y,scale_b = s_b/s_y)。
+    Σx 与 Σx² 都用 MXM 的全 1 矩阵求;int8 输入时两者都是精确整数,方差按 (D·Σx² − (Σx)²)/D² 精确算。"""
+    name = "tsp.layernorm"
+    x = operand_def(TensorType)
+    w = operand_def(TensorType)
+    b = operand_def(TensorType)
+    res = result_def(TensorType)
+    scale_in = prop_def(FloatAttr)
+    scale_out = prop_def(FloatAttr)
+    scale_b = prop_def(FloatAttr)
+    eps = prop_def(FloatAttr)
+
+
+@irdl_op_definition
 class AttentionOp(IRDLOperation):
     """decode / 验证阶段的注意力(语义见 numerics.attention):
         q [B, H·hd];k_cache / v_cache [Lc, KVH·hd];k_new / v_new [B, KVH·hd](本步新 token,追加在 cache 之后)
@@ -601,5 +617,5 @@ class RecvOp(_Isa):
 
 ISA_OPS = (ReadOp, ReadIndOp, WriteOp, InstallOp, Install4Op, ActivateOp, MatvecOp, MatvecOutOp, VxmOp,
            RouteOp, SendOp, RecvOp, TLoadOp, TEmitOp, PermOp)
-TSP = Dialect("tsp", [RequantOp, RequantPcOp, RopeOp, AddOp, LutOp, MulOp, RmsNormOp, AttentionOp, MatmulNvfp4Op, SparseAttentionOp, ShuffleOp, TopkIndexOp, Conv1dOp, GdnOp, MoeFfnOp,
+TSP = Dialect("tsp", [RequantOp, RequantPcOp, RopeOp, AddOp, LutOp, MulOp, RmsNormOp, LayerNormOp, AttentionOp, MatmulNvfp4Op, SparseAttentionOp, ShuffleOp, TopkIndexOp, Conv1dOp, GdnOp, MoeFfnOp,
                       ProgramOp, PreloadOp, OutputOp, *ISA_OPS], [LinkType])

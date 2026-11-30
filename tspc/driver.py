@@ -17,7 +17,8 @@ from xdsl.parser import Parser
 
 from . import numerics as nm
 from .dialect import (TSP, AddOp, AttentionOp, LutOp, MoeFfnOp, MulOp, ProgramOp, RequantOp, RequantPcOp,
-                      RmsNormOp, RopeOp, ShuffleOp, Conv1dOp, GdnOp, SparseAttentionOp, TopkIndexOp, MatmulNvfp4Op)
+                      RmsNormOp, RopeOp, ShuffleOp, Conv1dOp, GdnOp, SparseAttentionOp, TopkIndexOp, MatmulNvfp4Op,
+                      LayerNormOp)
 from xdsl.dialects.builtin import Float32Type
 
 from .lowering import LowerToISA, fmt_of
@@ -225,6 +226,9 @@ def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
         elif isinstance(o, RmsNormOp):
             env[o.res] = nm.rmsnorm(env[o.x], env[o.w], o.scale_in.value.data, o.scale_out.value.data,
                                     o.eps.value.data, F(o.x), F(o.res))
+        elif isinstance(o, LayerNormOp):
+            env[o.res] = nm.layernorm(env[o.x], env[o.w], env[o.b], o.scale_in.value.data, o.scale_out.value.data,
+                                      o.scale_b.value.data, o.eps.value.data, F(o.x), F(o.res))
         elif isinstance(o, AttentionOp):
             env[o.res] = nm.attention(env[o.q], env[o.k_cache], env[o.v_cache], env[o.k_new], env[o.v_new],
                                       env[o.mask], o.heads.value.data, o.kv_heads.value.data,

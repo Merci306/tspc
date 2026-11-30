@@ -482,6 +482,37 @@ def rmsnorm(x, w, scale_in, scale_out, eps, fa: str = "i8", fo: str = "i8") -> n
     return rms_apply(x, w[None, :], r[:, None], scale_out, fa, fo)
 
 
+def ln_stats(sx, sq, dim: int, scale_in: float, eps: float, exact: bool):
+    """LayerNorm 的统计量:sx = Σx、sq = Σx²(码字的实数值)。exact(int8 输入)时两者是精确整数,
+    方差按 (D·Σx² − (Σx)²)/D² 算,没有相消误差。返回 (μ, r),都是 float32。"""
+    if exact:
+        sx, sq = np.asarray(sx, np.int64), np.asarray(sq, np.int64)
+        var = (dim * sq - sx * sx).astype(np.float64) / float(dim * dim)
+    else:
+        sx, sq = np.asarray(sx, np.float64), np.asarray(sq, np.float64)
+        var = np.maximum(sq / dim - (sx / dim) ** 2, 0.0)
+    mu = (np.asarray(sx, np.float64) / dim).astype(np.float32)
+    r = (1.0 / np.sqrt(var * scale_in * scale_in + eps)).astype(np.float32)
+    return mu, r
+
+
+def ln_apply(x, w, b, mu, r, scale_out: float, scale_b: float, fa: str = "i8", fo: str = "i8") -> np.ndarray:
+    y = (decode(x, fa) - np.asarray(mu, np.float64)) * np.asarray(w, np.float64) * (np.asarray(r, np.float64) * scale_out)
+    return encode(y + np.asarray(b, np.float64) * scale_b, fo)
+
+
+def layernorm(x, w, b, scale_in, scale_out, scale_b, eps, fa: str = "i8", fo: str = "i8") -> np.ndarray:
+    D = x.shape[1]
+    if fa == "i8":
+        xi = np.asarray(x, np.int64)
+        sx, sq = xi.sum(axis=1), (xi ** 2).sum(axis=1)
+    else:
+        sx = decode(x, fa).sum(axis=1)
+        sq = decode(sq_fp(x, fa), SQ_FMT).sum(axis=1) * SQ_SCALE
+    mu, r = ln_stats(sx, sq, D, scale_in, eps, exact=(fa == "i8"))
+    return ln_apply(x, w[None, :], b[None, :], mu[:, None], r[:, None], scale_out, scale_b, fa, fo)
+
+
 # ---------------- Gated DeltaNet / 短卷积(float32;模拟器的 VXM 与参考实现调用同一组函数,保证逐位一致) ----------------
 F32 = np.float32
 
