@@ -794,7 +794,7 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 387 tok/s;8 → 65
 
 ### 路线图(按优先级)
 
-1. **块式 drafter(DFlash / DSpark 式)。** 一次前向出整块草稿,需要训练好的 drafter 权重;随机权重下的接受率没有意义。
+1. **块式 drafter 上模拟芯片(DFlash)。** 公开权重 z-lab/Qwen3-8B-DFlash-b16 已下载,自己实现的浮点版(`examples/dflash_float.py`,不执行下载的代码)在 Qwen3-8B 上 8 个 prompt 平均 τ = 3.48(1.9 ~ 8.0)。上芯片还要:Qwen3 的 q/k 逐 head RMSNorm;目标模型返回第 1/9/17/25/33 层的隐状态;drafter 程序(fc + 上下文 KV 注入、块内双向注意力、共用 lm_head);host 循环;然后在芯片数值语义下测 τ、按周期级算加速。
 
 ## 参考资料
 - Abts et al., *Think Fast: A Tensor Streaming Processor (TSP) for Accelerating Deep Learning Workloads*, ISCA 2020
