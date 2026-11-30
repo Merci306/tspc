@@ -524,9 +524,26 @@ class _Lowerer:
         for (c, side) in sorted(need):
             if c == p:
                 by_dir[+1 if side == "E" else -1].append(("w", side))
+        # 发往别的芯片:各目标的最短路径合成一棵树,每条 (芯片, 链路) 边只发一次
+        tree = {}
         for c in sorted({c for c, _ in need if c != p}):
-            path = self.route(p, c)
-            by_dir[+1 if t.link_pos(path[0][1]) > t.vxm_pos else -1].append(("s", c, path))
+            node = tree
+            for hop in self.route(p, c):
+                node = node.setdefault(hop, {})
+        for hop in tree:
+            by_dir[+1 if t.link_pos(hop[1]) > t.vxm_pos else -1].append(("s", hop))
+
+        def forward(val, frm, l, sub):
+            """沿边 (frm, l) 发出 val;到达的芯片若需要就写下,再把值经 VXM 转给子树里的下一跳(无需落 SRAM)。"""
+            snd = self.emit(SendOp(val, l, chip=frm))
+            nxt, l2 = t.link_peer(frm, l)
+            got = self.emit(RecvOp(snd.res, l2, self.V, chip=nxt)).res
+            for side in sorted(s for cc, s in need if cc == nxt):
+                s_, a_ = act.loc[(nxt, side, b, tt)]
+                self.emit(WriteOp(got, s_, a_, chip=nxt))
+            for (frm2, l3), sub2 in sub.items():
+                forward(self.vxm([got], "copy", nxt), frm2, l3, sub2)
+
         for d in (-1, +1):
             if not by_dir[d]:
                 continue
@@ -536,17 +553,8 @@ class _Lowerer:
                     s, a = act.loc[(p, item[1], b, tt)]
                     self.emit(WriteOp(v, s, a, chip=p))
                     continue
-                _, c, path = item
-                val = v
-                for k, (frm, l) in enumerate(path):
-                    if k:                          # 中转芯片:收到的值经 VXM 转到下一条链路(无需落 SRAM)
-                        val = self.vxm([val], "copy", frm)
-                    snd = self.emit(SendOp(val, l, chip=frm))
-                    nxt, l2 = t.link_peer(frm, l)
-                    val = self.emit(RecvOp(snd.res, l2, self.V, chip=nxt)).res
-                for side in sorted(s for cc, s in need if cc == c):
-                    s_, a_ = act.loc[(c, side, b, tt)]
-                    self.emit(WriteOp(val, s_, a_, chip=c))
+                (frm, l) = item[1]
+                forward(v, frm, l, tree[item[1]])
 
     def route(self, a, b):
         """芯片 a 到 b 的最短链路路径 [(发送芯片, 链路号), ...](node 内全互联,node 间只有 7 号芯片 -> 下一个 node 的 0 号芯片)。"""

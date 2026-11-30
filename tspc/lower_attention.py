@@ -373,5 +373,8 @@ def lower_attention(L, n):
             locs = dist0([parts[i].loc[(c0, "W", b, ot)] for i in range(S)] + wloc)
             ys = [read0(l) for l in locs[:S]]
             ws = [emit(PermOp([read0(l)], "SXM_W", _perm(perm), V, chip=c0)).res for l in locs[S:]]
-            L.deliver(lambda ys=ys, ws=ws: L.vxm(ys + ws, "spcomb", c0, fa=_f(fo), fo=_f(fo), alus=min(2 * S, t.vxm_alus)),
-                      out, b, ot, c0)
+            # 合并只算一次、先写进 SRAM,再用廉价的 copy 投递(投递往东西两侧各要一条 VXM 指令,
+            # 合并本身占满 16 个 ALU,两份同拍会超过容量)
+            tmp = alloc.alloc(c0, "W")
+            emit(WriteOp(L.vxm(ys + ws, "spcomb", c0, fa=_f(fo), fo=_f(fo), alus=min(2 * S, t.vxm_alus)), *tmp, chip=c0))
+            L.deliver(lambda tmp=tmp: L.vxm([read0(tmp)], "copy", c0), out, b, ot, c0)

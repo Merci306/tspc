@@ -63,3 +63,12 @@ def test_unmaterialized_matches():
     a = compile_stacked(text, n_chips=2, tp=1)
     b = compile_stacked(text, n_chips=2, tp=1, materialize=False)
     assert b.binary is None and b.sched.makespan == a.sched.makespan and b.sched.n_instr == a.sched.n_instr
+
+
+def test_tp8_seqpar_cross_node_stacked():
+    """大模型的形状特征缩小版:tp = 8、注意力 8 段序列并行、2 个 stage 跨 node;层模板复用后逐字节对拍。"""
+    cfg = LMConfig(n_layers=4, d=640, heads=8, kv_heads=4, head_dim=80, ffn=1280, vocab=640, lmax=64, attn_shards=8)
+    text = lm_text(cfg, 1)
+    c = compile_mlir(text, n_chips=16, tp=8, reuse_layers=True)
+    assert c.info is not None and c.info["stages"] == 2
+    check(text, lm_inputs(cfg, 1), c)
