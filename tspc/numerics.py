@@ -127,10 +127,29 @@ def encode(x, fmt: str) -> np.ndarray:
     return c.astype(np.uint8).view(np.int8)
 
 
+_WCACHE = {}            # 权重的 float64 整数单位(参考实现反复用同一份权重;按对象缓存)
+
+
+def _wunits(w, fw):
+    hit = _WCACHE.get((id(w), fw))
+    if hit is not None and hit[0] is w:
+        return hit[1], hit[2]
+    u = units(w, fw).astype(np.float64)
+    m = float(np.abs(u).max()) if u.size else 0.0
+    _WCACHE[(id(w), fw)] = (w, u, m)
+    return u, m
+
+
 def matmul_real(x, fx: str, w, fw: str) -> np.ndarray:
-    """x·w 的精确实数结果(按整数单位相乘累加,再乘回 2 的幂;用于参考实现)。"""
-    acc = units(x, fx) @ units(w, fw)
-    return acc.astype(np.float64) * 2.0 ** -(UNIT_SHIFT[fx] + UNIT_SHIFT[fw])
+    """x·w 的精确实数结果(按整数单位相乘累加,再乘回 2 的幂;用于参考实现)。
+    累加值的上界 max|x|·max|w|·K 小于 2^53 时用 float64 的 BLAS(整数运算仍逐位精确,快得多),否则用 int64。"""
+    ux = units(x, fx)
+    uw, mw = _wunits(w, fw)
+    if float(np.abs(ux).max(initial=0)) * mw * max(1, uw.shape[0]) < 2.0 ** 53:
+        acc = ux.astype(np.float64) @ uw
+    else:
+        acc = (ux @ units(w, fw)).astype(np.float64)
+    return acc * 2.0 ** -(UNIT_SHIFT[fx] + UNIT_SHIFT[fw])
 
 
 def kshard_rows(K: int, S: int, s: int, tile: int = 320, block: int = 0) -> list:
@@ -521,6 +540,18 @@ SQ_FMT, SQ_SCALE = "e4m3", 448.0
 def sq_fp(x, fa: str) -> np.ndarray:
     v = decode(x, fa)
     return encode(v * v / SQ_SCALE, SQ_FMT)
+
+
+def rmsnorm_head(x, w, hd: int, scale_in, scale_out, eps, fa: str = "i8", fo: str = "i8") -> np.ndarray:
+    """tsp.rmsnorm_head:每个 head 的 Σx² 与 RMSNorm 同法(int8 精确;FP8 用 E4M3 的 x²/SQ_SCALE),逐 lane 乘 w[d]·r。"""
+    B, D = x.shape
+    if fa == "i8":
+        sq = np.asarray(x, np.int64) ** 2
+    else:
+        sq = decode(sq_fp(x, fa), SQ_FMT) * SQ_SCALE
+    ms = sq.reshape(B, D // hd, hd).sum(-1)
+    r = np.repeat(rms_r(ms, hd, scale_in, eps), hd, axis=1)
+    return rms_apply(x, np.tile(np.asarray(w), D // hd)[None, :], r, scale_out, fa, fo)
 
 
 def rms_rvec(x, scale_in, eps, fa: str = "i8") -> np.ndarray:

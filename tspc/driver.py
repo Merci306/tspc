@@ -18,7 +18,7 @@ from xdsl.parser import Parser
 from . import numerics as nm
 from .dialect import (TSP, AddOp, AttentionOp, LutOp, MoeFfnOp, MulOp, ProgramOp, RequantOp, RequantPcOp,
                       RmsNormOp, RopeOp, ShuffleOp, Conv1dOp, GdnOp, SparseAttentionOp, TopkIndexOp, MatmulNvfp4Op,
-                      LayerNormOp, RmsROp, RequantROp)
+                      LayerNormOp, RmsROp, RequantROp, RmsNormHeadOp)
 from xdsl.dialects.builtin import Float32Type
 
 from .lowering import LowerToISA, fmt_of
@@ -34,8 +34,21 @@ def make_context() -> Context:
     return ctx
 
 
+_PARSED = {}
+
+
 def parse(text: str) -> builtin.ModuleOp:
     return Parser(make_context(), text).parse_module()
+
+
+def _parse_cached(text: str):
+    """参考实现反复跑同一段程序(投机解码的每一轮):解析结果按文本缓存。"""
+    m = _PARSED.get(text)
+    if m is None:
+        if len(_PARSED) > 16:
+            _PARSED.clear()
+        m = _PARSED[text] = parse(text)
+    return m
 
 
 @dataclass
@@ -161,6 +174,11 @@ def run(c: Compiled, inputs: dict, hw: Target | None = None) -> tuple[dict, SimS
         elif xform is not None and xform.startswith("blk:"):      # 块对角全 1 矩阵的第 r 行(每 dv 个 lane 一块)
             dv, r = int(xform.split(":")[1]), index[0]
             row = (np.arange(V) // dv == r // dv).astype(np.int8)
+        elif xform is not None and xform.startswith("grp:"):      # 逐 head 求和矩阵 G(kt, nt) 的第 r 行
+            hd_, kt_, nt_, D_ = (int(v) for v in xform.split(":")[1:])
+            gi = kt_ * V + index[0]
+            gj = nt_ * V + np.arange(V)
+            row = ((gj // hd_ == gi // hd_) & (gj < D_) & (gi < D_)).astype(np.int8)
         elif xform is not None and xform.startswith("hb:"):       # 每个 head 一个值,广播到该 head 的 dv 个 lane
             row = _row(np.repeat(np.asarray(inputs[name]), int(xform.split(":")[1])), index, V, byte)
         elif xform is not None and xform.startswith("tile:"):     # 同一个向量在每个 head 上重复
@@ -250,7 +268,7 @@ def _kblock(o):
 def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
     """同上,返回所有返回值:{"out": ..., "out1": ..., ...}(与模拟器输出的命名一致)。
     env_out 不为 None 时,把每个中间值按 SSA 名(去掉 %)存进去,便于逐个中间量排查。"""
-    m = parse(text)
+    m = _parse_cached(text)
     f = next(o for o in m.ops if isinstance(o, func.FuncOp))
     env = {a: np.asarray(inputs[a.name_hint]) for a in f.body.block.args}
     F = fmt_of
@@ -286,6 +304,9 @@ def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
         elif isinstance(o, RmsNormOp):
             env[o.res] = nm.rmsnorm(env[o.x], env[o.w], o.scale_in.value.data, o.scale_out.value.data,
                                     o.eps.value.data, F(o.x), F(o.res))
+        elif isinstance(o, RmsNormHeadOp):
+            env[o.res] = nm.rmsnorm_head(env[o.x], env[o.w], o.head_dim.value.data, o.scale_in.value.data,
+                                         o.scale_out.value.data, o.eps.value.data, F(o.x), F(o.res))
         elif isinstance(o, RmsROp):
             env[o.res] = nm.rms_rvec(env[o.x], o.scale_in.value.data, o.eps.value.data, F(o.x))
         elif isinstance(o, RequantROp):

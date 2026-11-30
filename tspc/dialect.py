@@ -168,6 +168,20 @@ class RmsNormOp(IRDLOperation):
 
 
 @irdl_op_definition
+class RmsNormHeadOp(IRDLOperation):
+    """逐 head 的 RMSNorm(Qwen3 的 q_norm / k_norm):x [B, H·hd] 的每个 head 各自归一化,
+    r = 1/sqrt(mean((x_h·scale_in)²) + eps),y = encode(x · w[d] · r · scale_out),w 是 int8 [hd](每个 head 共用)。"""
+    name = "tsp.rmsnorm_head"
+    x = operand_def(TensorType)
+    w = operand_def(TensorType)
+    res = result_def(TensorType)
+    head_dim = prop_def(IntegerAttr)
+    scale_in = prop_def(FloatAttr)
+    scale_out = prop_def(FloatAttr)
+    eps = prop_def(FloatAttr)
+
+
+@irdl_op_definition
 class RmsROp(IRDLOperation):
     """RMSNorm 的统计量(norm 融进矩阵乘时用):r[b] = 1/sqrt(mean((x[b]·scale_in)²) + eps),float32 [B]。
     norm 的权重 w 折进下一个矩阵乘的权重(W' = diag(w)·W),r 在那个矩阵乘的输出重量化时乘上(tsp.requant_r)。"""
@@ -655,5 +669,5 @@ class RecvOp(_Isa):
 
 ISA_OPS = (ReadOp, ReadIndOp, WriteOp, InstallOp, Install4Op, ActivateOp, MatvecOp, MatvecOutOp, VxmOp,
            RouteOp, SendOp, RecvOp, TLoadOp, TEmitOp, PermOp)
-TSP = Dialect("tsp", [RequantOp, RequantPcOp, RmsROp, RequantROp, RopeOp, AddOp, LutOp, MulOp, RmsNormOp, LayerNormOp, AttentionOp, MatmulNvfp4Op, SparseAttentionOp, ShuffleOp, TopkIndexOp, Conv1dOp, GdnOp, MoeFfnOp,
+TSP = Dialect("tsp", [RequantOp, RequantPcOp, RmsROp, RequantROp, RmsNormHeadOp, RopeOp, AddOp, LutOp, MulOp, RmsNormOp, LayerNormOp, AttentionOp, MatmulNvfp4Op, SparseAttentionOp, ShuffleOp, TopkIndexOp, Conv1dOp, GdnOp, MoeFfnOp,
                       ProgramOp, PreloadOp, OutputOp, *ISA_OPS], [LinkType])

@@ -25,6 +25,7 @@ class LlamaShape:
     vocab: int
     eps: float
     theta: float
+    qk_norm: bool = False                        # Qwen3:q、k 投影之后逐 head 做 RMSNorm(再做 RoPE)
 
     @property
     def kvd(self):
@@ -32,11 +33,17 @@ class LlamaShape:
 
 
 def load_hf(name: str):
-    """从 HuggingFace 加载 LLaMA 系模型,返回 (形状, float32 权重 dict, tokenizer)。"""
+    """从 HuggingFace 加载 LLaMA 系模型(含 Qwen3),返回 (形状, float32 权重 dict, tokenizer, 模型)。"""
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
     m = AutoModelForCausalLM.from_pretrained(name, torch_dtype=torch.float32)
     tok = AutoTokenizer.from_pretrained(name)
+    shape, W = from_model(m)
+    return shape, W, tok, m
+
+
+def from_model(m):
+    """内存里的 HF 模型 -> (形状, float32 权重 dict)。Qwen3 的 q_norm / k_norm 记作 W[l]["qn"] / W[l]["kn"]。"""
     c = m.config
     hd = getattr(c, "head_dim", None) or c.hidden_size // c.num_attention_heads
     shape = LlamaShape(c.num_hidden_layers, c.hidden_size, c.num_attention_heads,
@@ -52,7 +59,10 @@ def load_hf(name: str):
                 "v": sd[p + "self_attn.v_proj.weight"], "o": sd[p + "self_attn.o_proj.weight"],
                 "g": sd[p + "mlp.gate_proj.weight"], "u": sd[p + "mlp.up_proj.weight"],
                 "d": sd[p + "mlp.down_proj.weight"]}
-    return shape, W, tok, m
+        if p + "self_attn.q_norm.weight" in sd:
+            shape.qk_norm = True
+            W[l]["qn"], W[l]["kn"] = sd[p + "self_attn.q_norm.weight"], sd[p + "self_attn.k_norm.weight"]
+    return shape, W
 
 
 def _rms(x, w, eps):
@@ -69,9 +79,10 @@ def _rope_f(x, pos, nh, hd, theta):
     return (x * cos[:, None] + rot * sin[:, None]).reshape(len(pos), nh * hd)
 
 
-def float_forward(S: LlamaShape, W, tokens, rec=None, n_layers=None, fq=None):
+def float_forward(S: LlamaShape, W, tokens, rec=None, n_layers=None, fq=None, hid=None):
     """整段序列的 float 前向(因果注意力),返回 logits [T, vocab];rec 不为 None 时记录各中间量的 max|x|。
-    fq:{中间量名: 量化函数 v -> v'},对这些中间量做模拟量化(诊断用:找出是哪类张量的量化误差最大)。"""
+    fq:{中间量名: 量化函数 v -> v'},对这些中间量做模拟量化(诊断用:找出是哪类张量的量化误差最大)。
+    hid:dict,记下每层的输出 hid[l + 1] = h(与 HF 的 hidden_states[l + 1] 相同;DFlash 的上下文特征用)。"""
     T = len(tokens)
     pos = np.arange(T, dtype=np.float64)
 
@@ -89,6 +100,9 @@ def float_forward(S: LlamaShape, W, tokens, rec=None, n_layers=None, fq=None):
         w = W[l]
         a = r(f"a{l}", _rms(h, w["n1"], S.eps))
         q0, k0, v = a @ w["q"].T, a @ w["k"].T, r(f"v{l}", a @ w["v"].T)
+        if S.qk_norm:                                  # Qwen3:投影之后逐 head 做 RMSNorm,再做 RoPE
+            q0 = _rms(r(f"qp{l}", q0).reshape(T, S.heads, S.head_dim), w["qn"], S.eps).reshape(T, -1)
+            k0 = _rms(r(f"kp{l}", k0).reshape(T, S.kv_heads, S.head_dim), w["kn"], S.eps).reshape(T, -1)
         q, k = _rope_f(q0, pos, S.heads, S.head_dim, S.theta), _rope_f(k0, pos, S.kv_heads, S.head_dim, S.theta)
         r(f"q{l}", np.concatenate([q0, q]))
         r(f"k{l}", np.concatenate([k0, k]))
@@ -108,6 +122,8 @@ def float_forward(S: LlamaShape, W, tokens, rec=None, n_layers=None, fq=None):
         sg = r(f"sg{l}", g_ / (1 + np.exp(-g_)))
         gu = r(f"gu{l}", sg * u)
         h = r(f"h{l + 1}", h + r(f"dn{l}", gu @ w["d"].T))
+        if hid is not None:
+            hid[l + 1] = h
     f = r("f", _rms(h, W["nf"], S.eps))
     return r("logits", f @ W["lm"].T)
 
@@ -228,6 +244,16 @@ class QuantLlama:
                         f": ({T(d, RT)}, {T(d)}) -> {T(d, RT)}")
             return z
 
+        def qkn(x, D, which, l, P):              # Qwen3:投影之后逐 head 的 RMSNorm(q_norm / k_norm)
+            if not S.qk_norm:
+                return x
+            y = fresh("qn")
+            s_in, s_out = a[f"{which}p{l}"], a[f"{which}p{l}"] * self.weights[f"{which}n{P}s"] / a[f"{which}{l}"]
+            body.append(f'  {y} = "tsp.rmsnorm_head"({x}, %{which}n{P}) <{{head_dim = {hd} : i64, scale_in = {s_in:.10e} : f64, '
+                        f'scale_out = {s_out:.10e} : f64, eps = {S.eps:.6e} : f64}}> : ({T(D)}, tensor<{hd}xi8>) -> {T(D)}')
+            args.append(f"%{which}n{P}: tensor<{hd}xi8>")
+            return y
+
         def rope(x, D, c, s):
             y = fresh("p")
             body.append(f'  {y} = "tsp.rope"({x}, %{c}, %{s}) <{{head_dim = {hd} : i64}}> : '
@@ -240,13 +266,13 @@ class QuantLlama:
             sh, sa_ = a[f"h{l}"], a[f"a{l}"]
             if self.fold_norm:
                 r1 = rms_r(h, sh)
-                q = rope(lin_r(h, d, f"q{P}", H * hd, r1), H * hd, "cos", "sin")
-                k = rope(lin_r(h, d, f"k{P}", kvd, r1), kvd, "cosk", "sink")
+                q = rope(qkn(lin_r(h, d, f"q{P}", H * hd, r1), H * hd, "q", l, P), H * hd, "cos", "sin")
+                k = rope(qkn(lin_r(h, d, f"k{P}", kvd, r1), kvd, "k", l, P), kvd, "cosk", "sink")
                 v = lin_r(h, d, f"v{P}", kvd, r1)
             else:
                 an = norm(h, f"n1{P}", sh, sh * self.weights[f"n1{P}s"] / sa_)
-                q = rope(lin(an, d, f"q{P}", H * hd), H * hd, "cos", "sin")
-                k = rope(lin(an, d, f"k{P}", kvd), kvd, "cosk", "sink")
+                q = rope(qkn(lin(an, d, f"q{P}", H * hd), H * hd, "q", l, P), H * hd, "cos", "sin")
+                k = rope(qkn(lin(an, d, f"k{P}", kvd), kvd, "k", l, P), kvd, "cosk", "sink")
                 v = lin(an, d, f"v{P}", kvd)
             att = fresh("att")
             cache = f"tensor<{Lm}x{kvd}x{AT}>"
@@ -310,7 +336,7 @@ def quantize(S: LlamaShape, W, calib_tokens, lmax=64, act_fmt="e4m3", weight_fmt
             if fold_norm and key in "qkvgu":             # norm 的权重沿输入维折进去:W'[o, i] = W[o, i]·w[i]
                 m_ = np.asarray(m_, np.float64) * np.asarray(W[l]["n1" if key in "qkv" else "n2"], np.float64)[None, :]
             qm._qs[f"{key}{P}"] = qw(f"{key}{P}", m_)
-        for nk in ("n1", "n2"):
+        for nk in ("n1", "n2") + (("qn", "kn") if S.qk_norm else ()):
             s = float(np.abs(W[l][nk]).max()) / 127.0
             w[f"{nk}{P}"] = np.clip(np.rint(W[l][nk] / s), -127, 127).astype(np.int8)
             w[f"{nk}{P}s"] = s
@@ -321,7 +347,8 @@ def quantize(S: LlamaShape, W, calib_tokens, lmax=64, act_fmt="e4m3", weight_fmt
     for l in range(S.n_layers):
         P = f"L{l}"
         a1, a2 = (f"h{l}", f"hm{l}") if fold_norm else (f"a{l}", f"m{l}")      # 折叠后矩阵乘直接吃残差流
-        for key, (sin_, sout) in {"q": (a1, f"q{l}"), "k": (a1, f"k{l}"), "v": (a1, f"v{l}"),
+        qo, ko = (f"qp{l}", f"kp{l}") if S.qk_norm else (f"q{l}", f"k{l}")      # Qwen3:投影输出在 q/k norm 之前
+        for key, (sin_, sout) in {"q": (a1, qo), "k": (a1, ko), "v": (a1, f"v{l}"),
                                   "o": (f"att{l}", f"o{l}"), "g": (a2, f"g{l}"), "u": (a2, f"u{l}"),
                                   "d": (f"gu{l}", f"dn{l}")}.items():
             w[f"s{key}{P}"] = (act[sin_] * qm._qs[f"{key}{P}"] / act[sout]).astype(np.float32)
