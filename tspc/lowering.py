@@ -29,7 +29,13 @@ from .dialect import (
 )
 from xdsl.dialects.builtin import BFloat16Type, Float8E4M3FNType, Float8E5M2Type
 
-from .numerics import NVFP4_BLOCK, SQ_FMT, UNIT_SHIFT, rope_partner
+from .numerics import NVFP4_BLOCK, SQ_FMT, UNIT_SHIFT, rope_partner, shard_ranges
+
+
+def moe_shards(op) -> int:
+    """MoE 专家张量并行的段数(省略 = 1)。"""
+    s = getattr(op, "shards", None)
+    return s.value.data if s is not None else 1
 
 
 def fmt_of(v) -> str:
@@ -323,7 +329,7 @@ class _Lowerer:
         self.partition(nodes)
         if seg is not None and seg.chips is not None:
             for n in nodes:
-                n.chips = list(seg.chips[:1] if n.kind == "moe" else seg.chips)
+                n.chips = list(seg.chips[:moe_shards(n.op)] if n.kind == "moe" else seg.chips)
         weights = {v for n in nodes for v in self.weight_operands(n)}
 
         # 激活张量:函数参数(没被本段用到的参数直接忽略),以及段外产生的输入(段的边界)
@@ -407,8 +413,10 @@ class _Lowerer:
                 cur = rank * stages // max(1, n_weighted)
                 rank += 1
             n.chips = list(range(cur * self.tp, cur * self.tp + self.tp))
-            if n.kind == "moe" and self.tp > 1:
-                n.chips = n.chips[:1]          # MoE 层目前放在 stage 的第一颗芯片上
+            if n.kind == "moe":
+                if moe_shards(n.op) > len(n.chips):
+                    raise LoweringError(f"MoE 专家张量并行 shards = {moe_shards(n.op)} 超过 stage 的芯片数 {len(n.chips)}")
+                n.chips = n.chips[:moe_shards(n.op)]     # 专家张量并行用 stage 的前 shards 颗芯片(默认 1 颗)
             if n.kind == "matmul":             # plane 轮转起点接着上一个矩阵乘
                 n.plane0 = self.plane_rr % self.t.n_planes
                 self.plane_rr += cdiv(cdiv(_shape(n.res)[1], self.V), self.tp)
@@ -461,8 +469,9 @@ class _Lowerer:
                 sides = {t.plane_side(0)} | {t.plane_side(ft % t.n_planes) for ft in range(cdiv(F, self.V))}
                 for b in range(x.B):
                     for kt in range(x.T):
-                        for s in sides:
-                            x.needs[(b, kt)].add((n.chips[0], s))
+                        for c in n.chips:              # 专家张量并行:每颗芯片都要 x(各算 gate 和自己那段 F)
+                            for s in sides:
+                                x.needs[(b, kt)].add((c, s))
         for r in rets:
             if r not in self.acts:                     # 非激活结果(Gated DeltaNet 的状态),由节点自己处理
                 continue
@@ -1172,8 +1181,12 @@ class _Lowerer:
                 self.deliver(lambda rx=rx, c=c: self.vxm([rx], "lut", c, table=n.op.table), out, b, tt, c)
 
     def lower_moe(self, n):
+        """MoE FFN:gate + route 选 k 个专家,k 个专家槽的权重地址由索引寄存器决定(时序与选中哪个专家无关)。
+        shards = S > 1(专家张量并行):F 按 320 列一块连续均分到 stage 的前 S 颗芯片。每颗芯片各自算 gate 和路由
+        (结果相同),对自己那段 F 跑完 k 个专家槽,得到 float32 部分和;部分和拆成 4 个字节平面送到第一颗芯片,
+        按芯片顺序相加后重量化。权重容量与装权重带宽都按 S 摊开,单 token 延迟随之下降。"""
         t, V = self.t, self.V
-        op, c = n.op, n.chips[0]
+        op = n.op
         x, out = self.acts[op.x], self.acts[n.res]
         D, E = _shape(op.wg)
         F = _shape(op.w1)[2]
@@ -1183,83 +1196,111 @@ class _Lowerer:
         if k > t.n_idx_regs:
             raise LoweringError("top-k 超过索引寄存器个数")
         KT, FT, DT = cdiv(D, V), cdiv(F, V), cdiv(D, V)
+        S = moe_shards(op)
+        if S > FT:
+            raise LoweringError(f"MoE 专家张量并行:F 只有 {FT} 个 320 列的块,分不成 {S} 段")
+        chips = n.chips[:S]
+        if len(chips) < S:
+            raise LoweringError(f"MoE 专家张量并行需要 {S} 颗芯片,stage 里只有 {len(n.chips)} 颗")
         P = t.n_planes
         wg, w1, w2 = (self.names[v] for v in (op.wg, op.w1, op.w2))
         fn1 = "requant_relu" if op.relu is not None else "requant"
         s1, s2, sg = op.scale1.value.data, op.scale2.value.data, op.scale_gate.value.data
+        c0, B = chips[0], x.B
+        vbase = self.vslot
+        self.vslot += S * B * DT
+        slot = lambda i, b, dt: vbase + (i * B + b) * DT + dt       # noqa: E731
 
-        gloc = {}
-        for kt in range(KT):
-            for r in range(V):
-                s, a = self.alloc.alloc(c, t.plane_side(0))
-                gloc[(kt, r)] = (s, a)
-                self.preload(c, s, a, wg, (kt * V + r, 0))
-
-        def expert_rows(name, KTn, NTn):
+        def expert_rows(c, name, kts, nts):
             loc = {}
-            for nt in range(NTn):
+            for nt in nts:
                 side = t.plane_side(nt % P)
-                for kt in range(KTn):
+                for kt in kts:
                     for r in range(V):
                         s, base = self.alloc.alloc(c, side, n=E)     # E 个专家的同一行放在同一个 slice
                         loc[(kt, r, nt)] = (s, base)
                         for e in range(E):
                             self.preload(c, s, base + e, name, (e, kt * V + r, nt))
             return loc
-        w1loc = expert_rows(w1, KT, FT)
-        w2loc = expert_rows(w2, FT, DT)
 
-        hs = []
-        for j in range(k):                    # 每个专家槽一块中间缓冲 h_j: [B, F]
-            h = Act(f"{out.name}_h{j}", x.B, F)
-            for b in range(x.B):
-                for ft in range(FT):
-                    h.needs[(b, ft)] = {(c, t.plane_side(dt % P)) for dt in range(DT)}
-                    for (_, side) in sorted(h.needs[(b, ft)]):
-                        h.loc[(c, side, b, ft)] = self.alloc.alloc(c, side)
-            hs.append(h)
-
-        vbase = self.vslot
-        self.vslot += x.B * DT
-        for b in range(x.B):
-            reg0 = (b * k) % t.n_idx_regs
-            # ---- gate + 路由 ----
-            for kt in range(KT):
-                self.install_tile(c, 0, lambda r: gloc[(kt, r)])
-                xr = self.emit(ReadOp(*x.loc[(c, t.plane_side(0), b, kt)], V, chip=c))
-                if kt < KT - 1:
-                    self.emit(MatvecOp(xr.res, 0, b, kt == 0, chip=c))
-                else:
-                    mv = self.emit(MatvecOutOp(xr.res, 0, b, kt == 0, V, chip=c))
-                    self.emit(RouteOp(mv.res, k, E, sg, reg0, chip=c))
-            # ---- k 个专家槽:权重地址由索引寄存器决定,时序与选中哪个专家无关 ----
-            for j in range(k):
-                reg = (reg0 + j) % t.n_idx_regs
-                work = defaultdict(list)
-                for ft in range(FT):
-                    for kt in range(KT):
-                        work[ft % P].append((ft, kt))
-                for p, (ft, kt) in self.interleave(work):
-                    self.install_tile(c, p, lambda r: w1loc[(kt, r, ft)], reg=reg)
-                    xr = self.emit(ReadOp(*x.loc[(c, t.plane_side(p), b, kt)], V, chip=c))
-                    if kt < KT - 1:
-                        self.emit(MatvecOp(xr.res, p, b, kt == 0, chip=c))
-                        continue
-                    mv = self.emit(MatvecOutOp(xr.res, p, b, kt == 0, V, chip=c))
-                    self.deliver(lambda mv=mv: self.vxm([mv.res], fn1, c, scale=s1), hs[j], b, ft, c)
-                work = defaultdict(list)
+        # 部分和(float32,4 个字节平面)从第 i 颗芯片送到第一颗芯片
+        parts = {}
+        for i in range(1, S):
+            pa = Act(f"{out.name}_mp{i}", 4 * B, D)
+            pa.prod = (lambda ci: lambda tt: ci)(chips[i])
+            for r in range(4 * B):
                 for dt in range(DT):
-                    for ft in range(FT):
-                        work[dt % P].append((dt, ft))
-                for p, (dt, ft) in self.interleave(work):
-                    self.install_tile(c, p, lambda r: w2loc[(ft, r, dt)], reg=reg)
-                    hr = self.emit(ReadOp(*hs[j].loc[(c, t.plane_side(p), b, ft)], V, chip=c))
-                    if ft < FT - 1:
-                        self.emit(MatvecOp(hr.res, p, b, ft == 0, chip=c))
-                        continue
-                    mv = self.emit(MatvecOutOp(hr.res, p, b, ft == 0, V, chip=c))
-                    self.vxm([mv.res], "gacc", c, result=False, slot=vbase + b * DT + dt, reg=reg, first=(j == 0))
-            # ---- 合并输出 ----
+                    pa.needs[(r, dt)] = {(c0, "W")}
+                    pa.loc[(c0, "W", r, dt)] = self.alloc.alloc(c0, "W")
+            parts[i] = pa
+
+        for i, (flo, fhi) in enumerate(shard_ranges(FT, S)):
+            c, fts = chips[i], range(flo, fhi)
+            gloc = {}
+            for kt in range(KT):
+                for r in range(V):
+                    gloc[(kt, r)] = self.alloc.alloc(c, t.plane_side(0))
+                    self.preload(c, *gloc[(kt, r)], wg, (kt * V + r, 0))
+            w1loc = expert_rows(c, w1, range(KT), fts)
+            w2loc = expert_rows(c, w2, fts, range(DT))
+            hs = []
+            for j in range(k):                    # 每个专家槽一块中间缓冲 h_j(只有本段的 F)
+                h = Act(f"{out.name}_h{j}_{i}", B, F)
+                for b in range(B):
+                    for ft in fts:
+                        h.needs[(b, ft)] = {(c, t.plane_side(dt % P)) for dt in range(DT)}
+                        for (_, side) in sorted(h.needs[(b, ft)]):
+                            h.loc[(c, side, b, ft)] = self.alloc.alloc(c, side)
+                hs.append(h)
+            for b in range(B):
+                reg0 = (b * k) % t.n_idx_regs
+                # ---- gate + 路由(每颗芯片各算一遍,结果相同)----
+                for kt in range(KT):
+                    self.install_tile(c, 0, lambda r: gloc[(kt, r)])
+                    xr = self.emit(ReadOp(*x.loc[(c, t.plane_side(0), b, kt)], V, chip=c))
+                    if kt < KT - 1:
+                        self.emit(MatvecOp(xr.res, 0, b, kt == 0, chip=c))
+                    else:
+                        mv = self.emit(MatvecOutOp(xr.res, 0, b, kt == 0, V, chip=c))
+                        self.emit(RouteOp(mv.res, k, E, sg, reg0, chip=c))
+                # ---- k 个专家槽 ----
+                for j in range(k):
+                    reg = (reg0 + j) % t.n_idx_regs
+                    work = defaultdict(list)
+                    for ft in fts:
+                        for kt in range(KT):
+                            work[ft % P].append((ft, kt))
+                    for p, (ft, kt) in self.interleave(work):
+                        self.install_tile(c, p, lambda r: w1loc[(kt, r, ft)], reg=reg)
+                        xr = self.emit(ReadOp(*x.loc[(c, t.plane_side(p), b, kt)], V, chip=c))
+                        if kt < KT - 1:
+                            self.emit(MatvecOp(xr.res, p, b, kt == 0, chip=c))
+                            continue
+                        mv = self.emit(MatvecOutOp(xr.res, p, b, kt == 0, V, chip=c))
+                        self.deliver(lambda mv=mv, c=c: self.vxm([mv.res], fn1, c, scale=s1), hs[j], b, ft, c)
+                    work = defaultdict(list)
+                    for dt in range(DT):
+                        for ft in fts:
+                            work[dt % P].append((dt, ft))
+                    for p, (dt, ft) in self.interleave(work):
+                        self.install_tile(c, p, lambda r: w2loc[(ft, r, dt)], reg=reg)
+                        hr = self.emit(ReadOp(*hs[j].loc[(c, t.plane_side(p), b, ft)], V, chip=c))
+                        if ft < fhi - 1:
+                            self.emit(MatvecOp(hr.res, p, b, ft == flo, chip=c))
+                            continue
+                        mv = self.emit(MatvecOutOp(hr.res, p, b, ft == flo, V, chip=c))
+                        self.vxm([mv.res], "gacc", c, result=False, slot=slot(i, b, dt), reg=reg, first=(j == 0))
+                if i > 0:                         # 部分和送去第一颗芯片
+                    for dt in range(DT):
+                        for byte in range(4):
+                            self.deliver(lambda dt=dt, byte=byte, c=c, b=b: self.vxm(
+                                [], "accp", c, slot=slot(i, b, dt), dim=byte), parts[i], 4 * b + byte, dt, c)
+        # ---- 合并输出(第一颗芯片):按芯片顺序加上各段部分和,再重量化 ----
+        for b in range(B):
             for dt in range(DT):
-                self.deliver(lambda dt=dt: self.vxm([], "gout", c, slot=vbase + b * DT + dt, scale=s2),
-                             out, b, dt, c)
+                for i in range(1, S):
+                    locs = self.distinct(c0, [parts[i].loc[(c0, "W", 4 * b + byte, dt)] for byte in range(4)], ["W"] * 4)
+                    planes = [self.emit(ReadOp(*l, V, chip=c0)).res for l in locs]
+                    self.vxm(planes, "accadd", c0, result=False, slot=slot(0, b, dt), alus=2)
+                self.deliver(lambda dt=dt, b=b: self.vxm([], "gout", c0, slot=slot(0, b, dt), scale=s2),
+                             out, b, dt, c0)

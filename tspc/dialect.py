@@ -94,6 +94,7 @@ class RequantOp(IRDLOperation):
     res = result_def(TensorType)
     scale = prop_def(FloatAttr)
     relu = opt_prop_def(UnitAttr)
+    shards = opt_prop_def(IntegerAttr)   # 专家张量并行:F 按 320 列一块、连续均分到 shards 颗芯片,各片的 float32 部分和按芯片顺序相加
 
 
 @irdl_op_definition
@@ -322,6 +323,7 @@ class MoeFfnOp(IRDLOperation):
     scale1 = prop_def(FloatAttr)
     scale2 = prop_def(FloatAttr)
     relu = opt_prop_def(UnitAttr)
+    shards = opt_prop_def(IntegerAttr)   # 专家张量并行:F 按 320 列一块、连续均分到 shards 颗芯片,各片 float32 部分和按芯片顺序相加
 
 
 # ======================= ISA 层 =======================

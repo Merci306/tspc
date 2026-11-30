@@ -264,7 +264,7 @@ def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
         elif isinstance(o, MoeFfnOp):
             env[o.res] = nm.moe_ffn(env[o.x], env[o.wg], env[o.w1], env[o.w2], o.k.value.data,
                                     o.scale_gate.value.data, o.scale1.value.data, o.scale2.value.data,
-                                    o.relu is not None)
+                                    o.relu is not None, o.shards.value.data if o.shards is not None else 1)
         elif isinstance(o, func.ReturnOp):
             if env_out is not None:
                 env_out.update({v.name_hint: x for v, x in env.items() if getattr(v, "name_hint", None)})

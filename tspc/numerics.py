@@ -675,18 +675,28 @@ def index_topk(qi, kit, valid, H, di, k, scale, head_w, fq="i8", fk="i8"):
     return np.array(out, np.int32)
 
 
-def moe_ffn(x, wg, w1, w2, k, scale_gate, scale1, scale2, relu):
-    """MoE FFN 参考实现,x: [B, D] int8。每个 token 独立路由。"""
+MOE_TILE = 320          # 专家张量并行切 F 的粒度(一个向量的列数)
+
+
+def moe_ffn(x, wg, w1, w2, k, scale_gate, scale1, scale2, relu, shards: int = 1):
+    """MoE FFN 参考实现,x: [B, D] int8。每个 token 独立路由。
+    shards > 1(专家张量并行):F 按 320 列一块连续均分成 shards 段,每段 acc_c = Σ_j g_j·(h_j[F_c]·W2[e_j][F_c])
+    (float32,按专家槽顺序),再按段的顺序相加。"""
     B = x.shape[0]
-    E = wg.shape[1]
+    E, F = wg.shape[1], w1.shape[2]
+    FT = -(-F // MOE_TILE)
+    cols = [(lo * MOE_TILE, min(hi * MOE_TILE, F)) for lo, hi in shard_ranges(FT, shards)]
     out = np.zeros((B, w2.shape[2]), np.int8)
     for b in range(B):
         xb = x[b].astype(np.int64)
         idx, g = route(xb @ wg.astype(np.int64), k, E, scale_gate)
-        acc = None
-        for j, e in enumerate(idx):
-            h = requant(xb @ w1[e].astype(np.int64), scale1, relu)
-            a = (h.astype(np.int64) @ w2[e].astype(np.int64)).astype(np.int32)
-            acc = gacc(acc, g[j], a)
-        out[b] = requant(acc, scale2)
+        total = None
+        for lo, hi in cols:
+            acc = None
+            for j, e in enumerate(idx):
+                h = requant(xb @ w1[e][:, lo:hi].astype(np.int64), scale1, relu)
+                a = (h.astype(np.int64) @ w2[e][lo:hi].astype(np.int64)).astype(np.int32)
+                acc = gacc(acc, g[j], a)
+            total = acc if total is None else (total + acc).astype(np.float32)
+        out[b] = requant(total, scale2)
     return out

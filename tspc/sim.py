@@ -391,6 +391,17 @@ class Simulator:
             return nm.index_key(self.vacc[(ch, a["slot"])], opnd[0])
         if fn == "sum":
             return np.clip(np.sum([np.asarray(v, np.int16) for v in opnd], axis=0), -128, 127).astype(np.int8)
+        if fn == "accp":                             # 累加器 slot(float32)的第 dim 个字节平面(专家张量并行的部分和)
+            key = (ch, a["slot"])
+            if key not in self.vacc:
+                raise Hazard(f"{who} @ 第 {cycle} 拍: 累加器 {a['slot']} 未初始化")
+            return nm.f32_plane(self.vacc[key], a["dim"])
+        if fn == "accadd":                           # 累加器 += 另一颗芯片送来的 float32 部分和(4 个字节平面)
+            key = (ch, a["slot"])
+            if key not in self.vacc:
+                raise Hazard(f"{who} @ 第 {cycle} 拍: 累加器 {a['slot']} 未初始化")
+            self.vacc[key] = (self.vacc[key] + nm.float32_from_planes(opnd)).astype(np.float32)
+            return None
         if fn == "lsep":                             # 本段 lse 的第 dim 个字节平面
             st = self.attn.get((ch, a["slot"]))
             if st is None or "le" not in st:

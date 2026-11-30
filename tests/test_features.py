@@ -84,10 +84,11 @@ def test_residual_and_lut_multichip():
 
 
 # ---------------- MoE ----------------
-def moe_text(B, D, F, E, k):
+def moe_text(B, D, F, E, k, shards=1):
+    sh = f", shards = {shards} : i64" if shards > 1 else ""
     return f"""
 func.func @moe(%x: tensor<{B}x{D}xi8>, %wg: tensor<{D}x{E}xi8>, %w1: tensor<{E}x{D}x{F}xi8>, %w2: tensor<{E}x{F}x{D}xi8>) -> tensor<{B}x{D}xi8> {{
-  %y = "tsp.moe_ffn"(%x, %wg, %w1, %w2) <{{k = {k} : i64, scale_gate = 1.0e-05 : f64, scale1 = 6.0e-04 : f64, scale2 = 1.0e-03 : f64, relu}}> : (tensor<{B}x{D}xi8>, tensor<{D}x{E}xi8>, tensor<{E}x{D}x{F}xi8>, tensor<{E}x{F}x{D}xi8>) -> tensor<{B}x{D}xi8>
+  %y = "tsp.moe_ffn"(%x, %wg, %w1, %w2) <{{k = {k} : i64, scale_gate = 1.0e-05 : f64, scale1 = 6.0e-04 : f64, scale2 = 1.0e-03 : f64, relu{sh}}}> : (tensor<{B}x{D}xi8>, tensor<{D}x{E}xi8>, tensor<{E}x{D}x{F}xi8>, tensor<{E}x{F}x{D}xi8>) -> tensor<{B}x{D}xi8>
   func.return %y : tensor<{B}x{D}xi8>
 }}
 """
@@ -99,6 +100,26 @@ def test_moe_matches_reference():
 
 def test_moe_padding():
     check(moe_text(1, 600, 700, 6, 2))
+
+
+@pytest.mark.parametrize("shards,F", [(2, 1280), (4, 1280), (3, 1000)])
+def test_moe_expert_tensor_parallel(shards, F):
+    """专家张量并行:F 按 320 列一块分到 shards 颗芯片,各片的 float32 部分和送到第一颗芯片按顺序相加;
+    逐字节对拍;与单芯片相比只差部分和的 float32 求和顺序(输出差 ≤ 1 个码字)。"""
+    text = moe_text(2, 640, F, 8, 2, shards)
+    c, st = check(text, n_chips=4, tp=4)
+    c1 = compile_mlir(moe_text(2, 640, F, 8, 2))
+    x = random_inputs(text, 0)
+    o1, _ = run(c1, x)
+    o, _ = run(c, x)
+    assert np.abs(o["out"].astype(int) - o1["out"].astype(int)).max() <= 1
+
+
+def test_moe_expert_tensor_parallel_speed():
+    """专家大时(D = 2048、F = 2560、k = 4)切 4 段明显更快;小专家时两跳链路(送 x、收部分和)反而占大头。"""
+    one = compile_mlir(moe_text(1, 2048, 2560, 16, 4)).sched.makespan
+    four = compile_mlir(moe_text(1, 2048, 2560, 16, 4, 4), n_chips=4, tp=4).sched.makespan
+    assert four < 0.75 * one, (four, one)
 
 
 def test_moe_timing_independent_of_routing():
