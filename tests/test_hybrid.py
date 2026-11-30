@@ -7,7 +7,7 @@ from tspc.driver import reference_all
 from tspc.frontend_qwen import HybridShape, float_forward, quantize, random_weights
 from tspc.models import causal_mask
 from tspc.numerics import decode
-from tspc.specrun import LM, greedy
+from tspc.specrun import LM, greedy, spec_chain
 
 
 @pytest.fixture(scope="module")
@@ -62,3 +62,16 @@ def test_hybrid_decode_on_chip(hyb):
     chip = greedy(LM(qm, check=True), [1, 2, 3], 4)
     ref = greedy(LM(qm, backend="ref"), [1, 2, 3], 4)
     assert chip.tokens == ref.tokens
+
+
+def test_hybrid_chain_specdec(hyb):
+    """GDN 投机解码:程序返回每个 token 之后的状态([N·dk, H·dv]),host 按接受长度取对应的那份;
+    drafter(目标模型的第 0 层 + 共享 head,也是 GDN)按快照回滚。输出与目标模型逐 token 贪心解码完全一致。"""
+    S, W, qm = hyb
+    prompt, n = [1, 2, 3], 12
+    ref = greedy(LM(qm, backend="ref"), prompt, n)
+    sd = spec_chain(LM(qm, check=True), LM(qm, n_layers=1, check=True), prompt, n, k=3)    # 模拟芯片,逐步对拍
+    assert sd.tokens == ref.tokens
+    assert any(a < 4 for a in sd.accepted)                       # 出现过部分接受(状态真的回滚了)
+    full = spec_chain(LM(qm, backend="ref"), LM(qm, backend="ref"), prompt, n, k=3)    # drafter = 目标模型:全部接受
+    assert full.tokens == ref.tokens and all(a == 4 for a in full.accepted[:-1])

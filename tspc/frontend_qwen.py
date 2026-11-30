@@ -262,12 +262,12 @@ class QuantHybrid:
                             f'<{{heads = {S.hv} : i64, kv_heads = {S.hk} : i64, dk = {S.dk} : i64, dv = {S.dv} : i64, '
                             f'scales = array<f64: {", ".join(f"{x:.10e}" for x in scales)}>}}> : '
                             f'({T(KD)}, {T(KD)}, {T(VD)}, {T(S.hv)}, {T(S.hv)}, {T(VD)}, tensor<{S.dk}x{VD}xf32>, '
-                            f'tensor<{S.hv}xf32>, tensor<{S.hv}xf32>, tensor<{S.dv}xi8>) -> ({T(VD)}, tensor<{S.dk}x{VD}xf32>)')
+                            f'tensor<{S.hv}xf32>, tensor<{S.hv}xf32>, tensor<{S.dv}xi8>) -> ({T(VD)}, tensor<{N * S.dk}x{VD}xf32>)')   # 每个 token 之后的状态
                 args += [f"%ss{P}: tensor<{S.dk}x{VD}xf32>", f"%alog{P}: tensor<{S.hv}xf32>",
                          f"%dtb{P}: tensor<{S.hv}xf32>", f"%nw{P}: tensor<{S.dv}xi8>"]
                 tag(f"y{l}", y)
                 o = lin(y, VD, f"o{P}", d)
-                outs += [(qkv, T(C)), (st, f"tensor<{S.dk}x{VD}xf32>")]
+                outs += [(qkv, T(C)), (st, f"tensor<{N * S.dk}x{VD}xf32>")]
             else:
                 def rope(x, D, c_, s_):
                     y_ = fresh("p")

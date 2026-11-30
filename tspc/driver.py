@@ -255,7 +255,8 @@ def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
             env[o.res], env[o.state_out] = nm.gdn(
                 *(env[getattr(o, x)] for x in ("q", "k", "v", "a", "b", "z", "state", "a_log", "dt_bias", "w")),
                 g("heads"), g("kv_heads"), g("dk"), g("dv"), [float(x) for x in o.scales.get_values()],
-                *(F(getattr(o, x)) for x in ("q", "k", "v", "a", "b", "z")), F(o.res))
+                *(F(getattr(o, x)) for x in ("q", "k", "v", "a", "b", "z")), F(o.res),
+                all_states=list(o.state_out.type.get_shape())[0] != g("dk"))
         elif isinstance(o, MoeFfnOp):
             env[o.res] = nm.moe_ffn(env[o.x], env[o.wg], env[o.w1], env[o.w2], o.k.value.data,
                                     o.scale_gate.value.data, o.scale1.value.data, o.scale2.value.data,

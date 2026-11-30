@@ -18,7 +18,7 @@ MODELS = {
     "8b": (LMConfig(n_layers=32, d=4096, heads=32, kv_heads=8, head_dim=128, ffn=14336, vocab=128256, lmax=2048,
                     attn_shards=8), 256, 8, LLAMA3_8B, 1, False),
     "70b": (LMConfig(n_layers=80, d=8192, heads=64, kv_heads=8, head_dim=128, ffn=28672, vocab=32000, lmax=2048,
-                     attn_shards=8), 328, 8, LLAMA2_70B, 2, True),    # 320 片放不下:末 stage 的 2 层 + lm_head 超出 SRAM
+                     attn_shards=8), 640, 8, LLAMA2_70B, 1, False),   # 320 片(每 stage 2 层)时 slice 分配不均,W0 超出 8192 个地址
 }
 
 

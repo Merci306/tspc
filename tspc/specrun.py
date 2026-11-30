@@ -119,12 +119,27 @@ class LM:
                 for j, i in enumerate(rows):
                     self.buf[nm][self.length + j] = new[nm][i]
             elif kind == "state":
-                if rows != list(range(self._lastN)):
-                    raise NotImplementedError("线性注意力的状态不能部分回滚(投机解码需要逐 token 的中间状态)")
-                self.buf[nm] = new[nm]
+                st = np.asarray(new[nm]).reshape(-1, *shape)
+                if len(st) == 1:                       # 程序只返回最后的状态:只能整段接受
+                    if rows != list(range(self._lastN)):
+                        raise NotImplementedError("程序只返回了最后的状态,不能部分回滚")
+                    self.buf[nm] = st[0]
+                else:                                  # 程序返回每个 token 之后的状态:取最后一个被接受的 token 那份
+                    if rows != list(range(len(rows))):
+                        raise NotImplementedError("线性注意力的状态只能按前缀回滚(链式投机解码);树式需要按分支保存状态")
+                    self.buf[nm] = st[len(rows) - 1]
             else:
                 self.buf[nm] = np.concatenate([self.buf[nm], new[nm][rows]])[-shape[0]:]
         self.length += len(rows)
+
+    def save(self):
+        """drafter 回滚用的快照:长度 + 定长状态 / 短卷积历史(KV cache 只靠长度回滚,多出的行由 mask 屏蔽)。"""
+        return self.length, {nm: self.buf[nm].copy() for nm, kind, *_ in self.spec if kind != "append"}
+
+    def restore(self, snap):
+        self.length, bufs = snap
+        for nm, b in bufs.items():
+            self.buf[nm] = b.copy()
 
     def rows_of(self, new, i):
         """取出本步第 i 个 token 的 cache 行(供之后 append_rows 使用;只适用于纯 KV cache 的模型)。"""
@@ -185,11 +200,11 @@ def spec_chain(target: LM, drafter: LM, prompt, n_new, k=4) -> RunResult:
     drafter.prefill(prompt)
     out, acc = [last], []
     while len(out) < n_new:
-        base = drafter.length
-        d, tok = [], last
+        d, tok, snaps = [], last, []
         for _ in range(k):
             lg, kv = drafter.forward([tok], [[0]])
             drafter.append(kv, [0])
+            snaps.append(drafter.save())                  # 处理完第 j 个 token 之后的 drafter(含 GDN 状态)
             tok = argmax(lg[0])
             d.append(tok)
         lg, kv = target.forward([last] + d, [list(range(i + 1)) for i in range(k + 1)])
@@ -199,7 +214,7 @@ def spec_chain(target: LM, drafter: LM, prompt, n_new, k=4) -> RunResult:
             n += 1
         new = d[:n] + [preds[n]]
         target.append(kv, range(n + 1))               # 输入 last, d[0..n-1] 的 k/v 有效
-        drafter.length = base + min(n + 1, k)             # drafter 回滚到已接受的部分
+        drafter.restore(snaps[min(n + 1, k) - 1])         # drafter 回滚到已接受的部分(KV 靠长度,GDN 状态靠快照)
         if n == k:                                        # 全部接受:补算最后一个草稿 token 的 drafter k/v
             _, kv2 = drafter.forward([d[-1]], [[0]])
             drafter.append(kv2, [0])

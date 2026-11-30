@@ -569,8 +569,9 @@ def conv1d(x, hist, w, sx, sw, so, silu, fa="i8", fo="i8"):
 
 
 def gdn(q, k, v, a, b, z, state, alog, dtb, w, H, KH, dk, dv, sc, fq="i8", fk="i8", fv="i8", fa="i8", fb="i8",
-        fz="i8", fo="i8"):
-    """tsp.gdn 的参考实现(按 token 依次递推),返回 (y [N, H·dv], 新状态 [dk, H·dv] float32)。"""
+        fz="i8", fo="i8", all_states=False):
+    """tsp.gdn 的参考实现(按 token 依次递推),返回 (y [N, H·dv], 新状态 [dk, H·dv] float32)。
+    all_states:返回每个 token 之后的状态,按 token 依次堆成 [N·dk, H·dv](投机解码按接受长度回滚用)。"""
     s_q, s_k, s_v, s_a, s_b, s_z, s_w, s_o, s_out, eps = sc
     grp, lanes = H // KH, H * dv
     hl = np.arange(lanes) // dv                     # 每个 lane 属于哪个 value head
@@ -580,6 +581,7 @@ def gdn(q, k, v, a, b, z, state, alog, dtb, w, H, KH, dk, dv, sc, fq="i8", fk="i
     w_l = np.tile(np.asarray(w), H)
     ush = UNIT_SHIFT[SQ_FMT]
     out = np.zeros((q.shape[0], lanes), np.int8)
+    hist = []
     for n in range(q.shape[0]):
         kb = [gdn_val(k[n][kl + i], fk, s_k) for i in range(dk)]
         qb = [gdn_val(q[n][kl + i], fq, s_q) for i in range(dk)]
@@ -592,7 +594,8 @@ def gdn(q, k, v, a, b, z, state, alog, dtb, w, H, KH, dk, dv, sc, fq="i8", fk="i
         out[n] = gdn_norm(o, np.repeat(su, dv), ush, z[n], fz, s_z, w_l, s_w, s_o, eps, dv, s_out, fo)
         for i in range(dk):
             S[i] = gdn_upd(S[i], kb[i], alpha, dsc)
-    return out, S
+        hist.append(S.copy())
+    return out, (np.concatenate(hist) if all_states else S)
 
 
 # ---------------- 稀疏注意力的 indexer(DeepSeek V3.2 DSA / V4 CSA)----------------

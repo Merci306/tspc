@@ -943,6 +943,20 @@ class _Lowerer:
             return locs
         sname = self.names[op.state]
         sloc = {(i, tt): planes(sname, (i, tt)) for i in range(dk) for tt in range(T)}
+        # 状态结果声明成 [N·dk, H·dv] 时返回每个 token 之后的状态(投机解码按接受长度回滚)
+        allst = _shape(op.state_out)[0] != dk
+        if allst and _shape(op.state_out)[0] != out.B * dk:
+            raise LoweringError(f"Gated DeltaNet:状态结果的行数应为 dk 或 N·dk,得到 {_shape(op.state_out)[0]}")
+        snap = {}
+        if allst:
+            for bb in range(out.B - 1):
+                for i in range(dk):
+                    for tt in range(T):
+                        used, snap[(bb, i, tt)] = set(), []
+                        for byte in range(4):
+                            s_, a_ = self.alloc.alloc(c, "E", avoid=used)
+                            used.add(s_)
+                            snap[(bb, i, tt)].append((s_, a_))
         const = {}
         for tt in range(T):
             used = set()
@@ -1010,8 +1024,17 @@ class _Lowerer:
                                           fs=_farr([s_k]), alus=3)).res
                     for byte, (s_, a_) in enumerate(sloc[(i, tt)]):
                         self.emit(WriteOp(upd, s_, a_, chip=c, byte=byte))
-        self.extra_out[op.state_out] = [(c, s_, a_, (i, tt), byte, (dk, lanes))
-                                        for (i, tt), locs in sloc.items() for byte, (s_, a_) in enumerate(locs)]
+                    if allst and bb < out.B - 1:       # 中间状态:这一行再写一份到第 bb 个 token 的快照
+                        for byte, (s_, a_) in enumerate(snap[(bb, i, tt)]):
+                            self.emit(WriteOp(upd, s_, a_, chip=c, byte=byte))
+        if allst:                                      # [N·dk, H·dv]:第 bb 个 token 之后的状态;最后一个就是原地更新的那份
+            locs_of = lambda bb, i, tt: snap[(bb, i, tt)] if bb < out.B - 1 else sloc[(i, tt)]     # noqa: E731
+            self.extra_out[op.state_out] = [(c, s_, a_, (bb * dk + i, tt), byte, (out.B * dk, lanes))
+                                            for bb in range(out.B) for i in range(dk) for tt in range(T)
+                                            for byte, (s_, a_) in enumerate(locs_of(bb, i, tt))]
+        else:
+            self.extra_out[op.state_out] = [(c, s_, a_, (i, tt), byte, (dk, lanes))
+                                            for (i, tt), locs in sloc.items() for byte, (s_, a_) in enumerate(locs)]
 
     # ---------------- 稀疏注意力(DeepSeek V3.2 DSA / V4 CSA)----------------
     def lower_topk(self, n):
