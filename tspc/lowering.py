@@ -15,6 +15,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from xdsl.context import Context
+from xdsl.ir import Block
 from xdsl.dialects import arith, builtin, func, tensor
 from xdsl.dialects.builtin import ArrayAttr, IntegerAttr, i8, i64
 from xdsl.dialects.linalg.ops import FillOp, MatmulOp
@@ -311,7 +312,10 @@ class _Lowerer:
 
     # ---------------- 工具 ----------------
     def emit(self, op):
-        self.blk.add_op(op)          # xDSL 的 add_op 返回 None,包一层以便取 .res
+        if getattr(self, "_before", None) is not None:     # 插到当前刚性组的第一条指令之前(见 emit_out)
+            self.blk.insert_op_before(op, self._before)
+        else:
+            self.blk.add_op(op)          # xDSL 的 add_op 返回 None,包一层以便取 .res
         op.attributes["src"] = _i(self.cur_src)     # 来源张量层节点号:层模板复用据此换立即数,时间拆解据此归类
         if self.t.shadow_depth > 1 and isinstance(op, (InstallOp, Install4Op, ActivateOp)):
             # 多个影子缓冲:install / activate 标上本 plane 的 tile 号(程序顺序里第 j 个 tile 的各行都在第 j - 1 次
@@ -978,7 +982,13 @@ class _Lowerer:
             return
         A, ai, other, first = fz
         saved, self.cur_src = self.cur_src, ai
-        resid = self.read_tiles(c, b, tt, [self.acts[other]], avoid)     # 避开本组 bias / scale 字节平面占用的 slice
+        # 残差 tile 的读(以及读口冲突时先搬到别的 slice 的那几条)插到本组第一条指令之前:调度器按程序顺序
+        # 排刚性组,搬运若排在组后面,组里的读会被排到搬运的写之前
+        self._before = self._group_head(ins)
+        try:
+            resid = self.read_tiles(c, b, tt, [self.acts[other]], avoid)     # 避开本组 bias / scale 字节平面占用的 slice
+        finally:
+            self._before = None
         relu = fn.endswith("_relu")
         base = fn[:-5] if relu else fn
         ffn = {"requant": "rqadd", "requant_r": "rqadd", "kout": "koadd", "prq": "pqadd"}[base]
@@ -987,6 +997,21 @@ class _Lowerer:
                             float(base == "requant_r")]))
         self.deliver_parts(lambda part: self.vxm(ins + resid, ffn, c, part=part, **kw), self.acts[A.res], b, tt, c, only)
         self.cur_src = saved
+
+    def _group_head(self, vals):
+        """vals(及其直接操作数)里程序顺序最早的那条指令 —— 都是本节点刚发出的,往回找几条就到。"""
+        want = set()
+        for v in vals:
+            op = v.owner
+            want.add(op)
+            want.update(o.owner for o in op.operands if not isinstance(o.owner, Block))
+        op, head = self.blk.last_op, None
+        while op is not None and want:
+            if op in want:
+                want.discard(op)
+                head = op
+            op = op.prev_op
+        return head
 
     def wanted(self, out, b, tt, only):
         """only 给定时:这个 tile 在 only 里的芯片上有没有需求(没有就不必算,免得读出的值没人用)。"""

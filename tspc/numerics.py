@@ -127,16 +127,23 @@ def encode(x, fmt: str) -> np.ndarray:
     return c.astype(np.uint8).view(np.int8)
 
 
-_WCACHE = {}            # 权重的 float64 整数单位(参考实现反复用同一份权重;按对象缓存)
+_WCACHE = {}            # 权重的 float64 整数单位(参考实现反复用同一份权重;按对象缓存,先进先出)
+WCACHE_BYTES = 96 << 30  # 缓存上限(8B 模型的全部权重展开成 float64 约 61 GB)
 
 
 def _wunits(w, fw):
-    hit = _WCACHE.get((id(w), fw))
+    key = (id(w), fw)
+    hit = _WCACHE.get(key)
     if hit is not None and hit[0] is w:
         return hit[1], hit[2]
     u = units(w, fw).astype(np.float64)
     m = float(np.abs(u).max()) if u.size else 0.0
-    _WCACHE[(id(w), fw)] = (w, u, m)
+    if u.nbytes * 4 >= WCACHE_BYTES:
+        return u, m
+    _WCACHE.pop(key, None)
+    while _WCACHE and sum(e[1].nbytes for e in _WCACHE.values()) + u.nbytes > WCACHE_BYTES:
+        del _WCACHE[next(iter(_WCACHE))]
+    _WCACHE[key] = (w, u, m)
     return u, m
 
 

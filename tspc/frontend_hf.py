@@ -6,6 +6,7 @@
   * RMSNorm 权重按张量量化;SiLU 用 int8 查表;RoPE 的 cos/sin 由 host 按位置生成 int8 表
 float 前向用 numpy 自己实现(便于记录 RoPE 之后的 q/k 等中间量),并与 transformers 的输出对齐校验。
 """
+import dataclasses
 import math
 from dataclasses import dataclass, field
 
@@ -79,16 +80,21 @@ def _rope_f(x, pos, nh, hd, theta):
     return (x * cos[:, None] + rot * sin[:, None]).reshape(len(pos), nh * hd)
 
 
-def float_forward(S: LlamaShape, W, tokens, rec=None, n_layers=None, fq=None, hid=None):
+def float_forward(S: LlamaShape, W, tokens, rec=None, n_layers=None, fq=None, hid=None, rec_from=0, rec_tail=None):
     """整段序列的 float 前向(因果注意力),返回 logits [T, vocab];rec 不为 None 时记录各中间量的 max|x|。
     fq:{中间量名: 量化函数 v -> v'},对这些中间量做模拟量化(诊断用:找出是哪类张量的量化误差最大)。
-    hid:dict,记下每层的输出 hid[l + 1] = h(与 HF 的 hidden_states[l + 1] 相同;DFlash 的上下文特征用)。"""
+    hid:dict,记下每层的输出 hid[l + 1] = h(与 HF 的 hidden_states[l + 1] 相同;DFlash 的上下文特征用)。
+    rec_from:只统计第 rec_from 个位置之后的行(decode 程序的校准不含 attention sink 所在的首 token)。
+    rec_tail:同一遍前向里另记一份只含第 1 个位置之后各行的 max|x|。"""
     T = len(tokens)
     pos = np.arange(T, dtype=np.float64)
 
     def r(name, v):
         if rec is not None:
-            rec[name] = max(rec.get(name, 0.0), float(np.abs(v).max()))
+            vv = v[rec_from:] if rec_from and np.ndim(v) and len(v) == T else v
+            rec[name] = max(rec.get(name, 0.0), float(np.abs(vv).max()))
+        if rec_tail is not None and np.ndim(v) and len(v) == T and T > 1:
+            rec_tail[name] = max(rec_tail.get(name, 0.0), float(np.abs(v[1:]).max()))
         if fq is not None and name in fq:
             v = fq[name](v)
         return v
@@ -104,8 +110,8 @@ def float_forward(S: LlamaShape, W, tokens, rec=None, n_layers=None, fq=None, hi
             q0 = _rms(r(f"qp{l}", q0).reshape(T, S.heads, S.head_dim), w["qn"], S.eps).reshape(T, -1)
             k0 = _rms(r(f"kp{l}", k0).reshape(T, S.kv_heads, S.head_dim), w["kn"], S.eps).reshape(T, -1)
         q, k = _rope_f(q0, pos, S.heads, S.head_dim, S.theta), _rope_f(k0, pos, S.kv_heads, S.head_dim, S.theta)
-        r(f"q{l}", np.concatenate([q0, q]))
-        r(f"k{l}", np.concatenate([k0, k]))
+        r(f"q{l}", q0), r(f"q{l}", q)                  # RoPE 前后共用一个 scale
+        r(f"k{l}", k0), r(f"k{l}", k)
         att = np.zeros((T, S.heads * S.head_dim))
         for hh in range(S.heads):
             g = hh // grp
@@ -155,6 +161,7 @@ class QuantLlama:
     down_shards: int = 0                         # > 0:FFN 的 down 按行切分(Megatron 式,k_shards)
     down_fmt: str = ""                           # 行切分部分和的传输格式:"" = float32;"e4m3x2" / "e4m3"
     fold_norm: bool = False                      # RMSNorm 融进后面的矩阵乘(权重已折进 W,r 在输出重量化时乘上)
+    hidden_out: tuple = ()                       # 额外返回这些层的输出(FP8,scale = act["feat"];DFlash 的上下文特征)
 
     @property
     def logits_fmt(self):
@@ -260,7 +267,7 @@ class QuantLlama:
                         f"({T(D)}, {T(D, 'i8')}, {T(D, 'i8')}) -> {T(D)}")
             return y
 
-        h, kv_out = "%x", []
+        h, kv_out, hid_out = "%x", [], []
         for l in range(L):
             P = f"L{l}"
             sh, sa_ = a[f"h{l}"], a[f"a{l}"]
@@ -297,25 +304,33 @@ class QuantLlama:
             body.append(f'  {gu} = "tsp.mul"({sg}, {u}) <{{scale = {a[f"sg{l}"] * a[f"u{l}"] / a[f"gu{l}"]:.10e} : f64}}> '
                         f": ({T(F)}, {T(F)}) -> {T(F)}")
             dn = lin(gu, F, f"d{P}", d, ks=self.down_shards)
+            hprev = h
             h = add(h, dn, a[f"hm{l}"] / a[f"h{l + 1}"], a[f"dn{l}"] / a[f"h{l + 1}"])
             kv_out += [(k, kvd), (v, kvd)]
+            if l in self.hidden_out:               # 同一个残差加按特征的 scale 再写一份(FP8;DFlash 的上下文特征)
+                ft = fresh("ft")
+                body.append(f'  {ft} = "tsp.add"({hprev}, {dn}) <{{scale_a = {a[f"hm{l}"] / a["feat"]:.10e} : f64, '
+                            f'scale_b = {a[f"dn{l}"] / a["feat"]:.10e} : f64}}> : ({T(d, RT)}, {T(d)}) -> {T(d)}')
+                hid_out.append(ft)
         sl = a[f"h{L}"]
         f = norm(h, "nf", sl, sl * self.weights["nfs"] / a["f"])
         LT = "bf16" if self.out_fmt == "bf16" else None        # logits 的元素类型(None = 与激活相同)
         logits = lin(f, d, "lm", Vv, OT=LT)
-        rets = [(logits, Vv)] + kv_out
-        rt = [T(Vv, LT) if LT else T(Vv)] + [T(n) for _, n in kv_out]
+        rets = [(logits, Vv)] + kv_out + [(x_, d) for x_ in hid_out]
+        rt = [T(Vv, LT) if LT else T(Vv)] + [T(n) for _, n in kv_out] + [T(d)] * len(hid_out)
         body.append(f"  func.return {', '.join(r for r, _ in rets)} : {', '.join(rt)}")
         return (f"func.func @llama({', '.join(args)}) -> ({', '.join(rt)}) {{\n"
                 + "\n".join(body) + "\n}\n")
 
 
 def quantize(S: LlamaShape, W, calib_tokens, lmax=64, act_fmt="e4m3", weight_fmt="i8", resid_fmt="act",
-             out_fmt="act", headroom=1.0, fold_norm=False) -> QuantLlama:
+             out_fmt="act", headroom=1.0, fold_norm=False, rec=None) -> QuantLlama:
     """在 calib_tokens 上跑 float 前向做校准,再把权重量化(int8 逐通道,或 NVFP4);激活格式默认 FP8 E4M3。
-    headroom:激活 scale 在校准最大值之上留的余量(新文本常超出校准范围,FP8 饱和会截断)。"""
-    rec = {}
-    float_forward(S, W, calib_tokens, rec)
+    headroom:激活 scale 在校准最大值之上留的余量(新文本常超出校准范围,FP8 饱和会截断)。
+    rec:已有的校准结果(float_forward 记下的各中间量 max|x|),给了就不再跑 float 前向。"""
+    if rec is None:
+        rec = {}
+        float_forward(S, W, calib_tokens, rec)
     qmax = ACT_TYPE[act_fmt][1]
     act = {k: max(v, 1e-6) * headroom / qmax for k, v in rec.items()}
     qm = QuantLlama(S, lmax, act=act, emb=W["emb"].astype(np.float64), act_fmt=act_fmt, weight_fmt=weight_fmt,
@@ -343,17 +358,34 @@ def quantize(S: LlamaShape, W, calib_tokens, lmax=64, act_fmt="e4m3", weight_fmt
     s = float(np.abs(W["nf"]).max()) / 127.0
     w["nf"], w["nfs"] = np.clip(np.rint(W["nf"] / s), -127, 127).astype(np.int8), s
     qm._qs["lm"] = qw("lm", W["lm"])
-    # 逐通道重量化的 scale = 输入激活 scale × 权重通道 scale / 输出激活 scale
+    _set_scales(qm)
+    return qm
+
+
+def _set_scales(qm: QuantLlama):
+    """逐通道重量化的 scale = 输入激活 scale × 权重通道 scale / 输出激活 scale(随激活 scale 变)。"""
+    S, act, w = qm.S, qm.act, qm.weights
     for l in range(S.n_layers):
         P = f"L{l}"
-        a1, a2 = (f"h{l}", f"hm{l}") if fold_norm else (f"a{l}", f"m{l}")      # 折叠后矩阵乘直接吃残差流
+        a1, a2 = (f"h{l}", f"hm{l}") if qm.fold_norm else (f"a{l}", f"m{l}")   # 折叠后矩阵乘直接吃残差流
         qo, ko = (f"qp{l}", f"kp{l}") if S.qk_norm else (f"q{l}", f"k{l}")      # Qwen3:投影输出在 q/k norm 之前
         for key, (sin_, sout) in {"q": (a1, qo), "k": (a1, ko), "v": (a1, f"v{l}"),
                                   "o": (f"att{l}", f"o{l}"), "g": (a2, f"g{l}"), "u": (a2, f"u{l}"),
                                   "d": (f"gu{l}", f"dn{l}")}.items():
             w[f"s{key}{P}"] = (act[sin_] * qm._qs[f"{key}{P}"] / act[sout]).astype(np.float32)
     w["slm"] = (act["f"] * qm._qs["lm"] / act["logits"]).astype(np.float32)
-    return qm
+
+
+def variant(qm: QuantLlama, rec=None, headroom=1.0, share=(), **kw) -> QuantLlama:
+    """同一份量化权重(int8 数组是同一批对象)换一套激活 scale / 格式:例如 prefill 与 decode 各用各的校准。
+    rec:新的校准结果;share:与 qm 保持相同 scale 的中间量(如 KV cache 的 k、v —— 两段程序共用一份 cache)。"""
+    q = dataclasses.replace(qm, weights=dict(qm.weights), **kw)
+    if rec is not None:
+        qmax = ACT_TYPE[q.act_fmt][1]
+        q.act = {k: max(v, 1e-6) * headroom / qmax for k, v in rec.items()}
+        q.act.update({k: qm.act[k] for k in share})
+    _set_scales(q)
+    return q
 
 
 def program_weights(qm: QuantLlama, n_layers: int) -> dict:

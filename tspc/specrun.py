@@ -131,8 +131,19 @@ class LM:
             self.cycles += cyc
             self.calls += 1
         new = {nm: out[f"out{1 + j}"] for j, (nm, *_) in enumerate(self.spec)}
+        j = 1 + len(self.spec)                         # cache 更新之后的额外输出(如 DFlash 的上下文特征)
+        self.extra = []
+        while f"out{j}" in out:
+            self.extra.append(out[f"out{j}"][:N0])
+            j += 1
         logits = decode(out["out"], getattr(self.m, "logits_fmt", "i8"))   # 码字 -> 实数,再取 argmax
         return logits[:N0], new
+
+    def use(self, model):
+        """换一个模型变体(同一份 cache,例如 attention sink 那一行用自己的激活 scale),返回原来的。"""
+        old = self.m
+        self.m, self.static = model, model.weights_for(self.L)
+        return old
 
     def append(self, new, rows):
         """接受本步第 rows 个 token:KV cache 追加这些行;定长状态整体替换;短卷积历史保留最近 K-1 行。"""
@@ -325,4 +336,102 @@ def spec_tree(target: LM, drafter: LM, prompt, n_new, depth=4, width=2) -> RunRe
         out += new
         acc.append(len(new))
         last = new[-1]
+    return RunResult(out[:n_new], target.cycles, drafter.cycles, len(acc), acc)
+
+
+class DFlashDrafter:
+    """DFlash 块扩散 drafter 的运行时(frontend_dflash.QuantDFlash):
+    ctx 程序把新上下文特征算成每层的 K / V,追加进块程序的 cache;块程序一次前向出整块的草稿。"""
+
+    def __init__(self, qd, target: Target = Target(), backend: str = "ref", cache=None):
+        self.qd = qd
+        self.blk = LM(qd.blk, target=target, backend=backend, cache=cache)
+        self.t, self.backend = target, backend
+        self.progs = {}
+        self.ctx_w = qd.ctx_weights()
+        self.reset()
+
+    def reset(self):
+        self.blk.reset()
+        self.cycles = 0
+        self.log = []                                  # [(程序, N)]:按程序统计调用次数(周期数另算)
+
+    @property
+    def length(self):
+        return self.blk.length
+
+    def ctx(self, feat, positions, var=""):
+        """feat:[n, 5·d] 特征码字(目标程序按 act["feat"] 写出的 FP8);positions:这些行的位置。"""
+        n = len(feat)
+        key = (n, var)
+        if key not in self.progs:
+            text = self.qd.ctx_mlir(n, var)
+            self.progs[key] = (text, compile_mlir(text, self.t) if self.backend == "sim" else None)
+        text, c = self.progs[key]
+        inputs = dict(self.ctx_w)
+        inputs.update(self.qd.ctx_inputs(feat, list(positions)))
+        if self.backend == "ref":
+            out = reference_all(text, inputs)
+        else:
+            out, st = run(c, inputs)
+            self.cycles += st.cycles
+        L0 = self.blk.length
+        if L0 + n > self.qd.blk.lmax:
+            raise RuntimeError("drafter 的上下文 cache 容量不够:增大 lmax")
+        for l in range(self.qd.S.n_layers):
+            for j, nm in ((2 * l, f"kcL{l}"), (2 * l + 1, f"vcL{l}")):
+                self.blk.buf[nm][L0:L0 + n] = out["out" if j == 0 else f"out{j}"]
+        self.blk.length += n
+        self.log.append(("ctx" + var, n))
+
+    def draft(self, anchor, start):
+        """锚点 token(位置 start)+ mask 组成一块,块内双向注意力;返回 block-1 个草稿 token。"""
+        B, mk = self.qd.cfg.block, self.qd.cfg.mask_id
+        lg, _ = self.blk.forward([anchor] + [mk] * (B - 1), [list(range(B))] * B,
+                                 positions=list(range(start, start + B)))
+        self.cycles += self.blk.cycles
+        self.blk.cycles = 0
+        self.log.append(("blk", B))
+        return [argmax(r) for r in lg[1:]]
+
+
+def spec_dflash(target: LM, drafter: DFlashDrafter, prompt, n_new, sink=None, eos=None) -> RunResult:
+    """DFlash:drafter 一次前向起草 block-1 个 token,目标模型一次验证整块(锚点 + 草稿,因果),按前缀接受。
+    目标模型的程序要带 hidden_out(返回各特征层的输出);被接受的行的特征交给 drafter 的 ctx 程序。
+    sink:首 token(attention sink,激活比其余 token 大两三个数量级)单独用的目标模型变体,与 drafter 的 "s" 档配对。"""
+    target.reset()
+    drafter.reset()
+    B = drafter.qd.cfg.block
+    feats = lambda: np.concatenate(target.extra, axis=1)          # noqa: E731
+    rest = list(prompt)
+    if sink is not None:
+        main = target.use(sink)
+        _, kv = target.forward(rest[:1], [[0]], count=False)
+        target.append(kv, [0])
+        drafter.ctx(feats(), [0], var="s")
+        target.use(main)
+        rest = rest[1:]
+    base, n = target.length, len(rest)
+    lg, kv = target.forward(rest, [list(range(i + 1)) for i in range(n)], count=False)
+    target.append(kv, range(n))
+    drafter.ctx(feats(), range(base, base + n))
+    drafter.cycles, drafter.log = 0, []                           # prefill 不计
+    last, start = argmax(lg[-1]), len(prompt)
+    out, acc = [last], []
+    while len(out) < n_new and not (eos is not None and eos in out):
+        d = drafter.draft(last, start)
+        lg, kv = target.forward([last] + d, [list(range(i + 1)) for i in range(B)])
+        preds = [argmax(r) for r in lg]
+        n = 0
+        while n < B - 1 and preds[n] == d[n]:
+            n += 1
+        new = d[:n] + [preds[n]]
+        target.append(kv, range(n + 1))
+        drafter.ctx(feats()[:n + 1], range(start, start + n + 1))
+        start += n + 1
+        out += new
+        acc.append(len(new))
+        last = new[-1]
+    if eos is not None and eos in out:
+        out = out[:out.index(eos) + 1]
     return RunResult(out[:n_new], target.cycles, drafter.cycles, len(acc), acc)
