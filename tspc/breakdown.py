@@ -91,3 +91,133 @@ def idle_gaps(binary, makespan=None, ser: int = 20) -> dict:
         kind = nodes[pick.src] if pick.src is not None and pick.src < len(nodes) else "other"
         acc[f"{cat} / {OP_NAME.get(kind, kind)}"] += c - s
     return dict(sorted(acc.items(), key=lambda kv: -kv[1]))
+
+
+
+def critical_path(binary) -> dict:
+    """关键路径(按刚性组):经 stream 传递的值必须在到达那一拍被消费,所以以 stream 或链路连起来的指令是一个刚性组,
+    整组一起平移。组的起点由组外约束决定:SRAM 写后读、MXM plane 的 install → activate → matvec 次序、
+    VXM 累加器 slot、索引寄存器。从最后一条指令往回走,每一步走“把本组钉在这个时刻”的组外约束:
+      在途 = 组内从约束进入点到出口的时间(读 → 运算 → 写、横穿芯片、链路);
+      约束本身 = 依赖要求的最短间隔;等资源 = 组实际起点比约束允许的最早时刻晚的部分(端口、stream、读口冲突)。
+    返回 {"total", "kind": {类型: 拍}, "op": {来源算子: 拍}}。"""
+    from .scheduler import _VACC_FNS
+    instrs = sorted(binary.instrs, key=lambda i: i.cycle)
+    nodes = getattr(binary, "nodes", []) or []
+    n = len(instrs)
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    prod, sends = {}, {}
+    for i, ins in enumerate(instrs):
+        if ins.out is not None:
+            prod[ins.out[0]] = i
+        if ins.op == "tsp.send":
+            sends[ins.link_out] = i
+    for i, ins in enumerate(instrs):
+        srcs = [prod[v] for v, _, _ in ins.ins if v in prod]
+        if ins.op == "tsp.recv" and ins.link_in in sends:
+            srcs.append(sends[ins.link_in])
+        for j in srcs:
+            parent[find(i)] = find(j)
+    start = {}
+    for i, ins in enumerate(instrs):
+        g = find(i)
+        start[g] = min(start.get(g, ins.cycle), ins.cycle)
+    # 组外约束:(前驱指令, 类型, 最短间隔)
+    ext = defaultdict(list)
+    last_w, plane_inst, plane_act, plane_mv, slot_last, reg_route = {}, {}, {}, {}, {}, {}
+    last_r, macc, reg_use, tr_load, tr_emit, tr_first = {}, {}, {}, {}, {}, {}
+    for i, ins in enumerate(instrs):
+        a, ch = ins.args, ins.chip
+        cands = []
+        if ins.op == "tsp.read" and (ch, a["slice"], a["addr"]) in last_w:
+            cands.append((last_w[(ch, a["slice"], a["addr"])], "sram", 1))
+        if ins.op == "tsp.write":
+            for d in (last_w, last_r):
+                if (ch, a["slice"], a["addr"]) in d:
+                    cands.append((d[(ch, a["slice"], a["addr"])], "war", 1))
+        if ins.op in ("tsp.install", "tsp.install4") and (ch, a["plane"]) in plane_act:
+            cands.append((plane_act[(ch, a["plane"])], "plane", 1))
+        if ins.op == "tsp.activate":
+            for d in (plane_inst, plane_mv):
+                if (ch, a["plane"]) in d:
+                    cands.append((d[(ch, a["plane"])], "plane", 1))
+        if ins.op in ("tsp.matvec", "tsp.matvec_out"):
+            if (ch, a["plane"]) in plane_act:
+                cands.append((plane_act[(ch, a["plane"])], "plane", 1))
+            if (ch, a["plane"], a["slot"]) in macc:
+                cands.append((macc[(ch, a["plane"], a["slot"])], "macc", 1))
+        if ins.op == "tsp.vxm" and a.get("fn") in _VACC_FNS and (ch, a.get("slot")) in slot_last:
+            cands.append((slot_last[(ch, a["slot"])], "slot", 1))
+        if ins.op == "tsp.read_ind" and (ch, a["reg"]) in reg_route:
+            cands.append((reg_route[(ch, a["reg"])], "reg", 1))
+        if ins.op == "tsp.route":
+            for j in range(a["k"]):
+                for d in (reg_route, reg_use):
+                    if (ch, a["reg0"] + j) in d:
+                        cands.append((d[(ch, a["reg0"] + j)], "reg", 1))
+        if ins.op == "tsp.tload":              # 块的第一行等上一块全部读出;其余行等本块第一行
+            for d in ((tr_load, tr_emit) if "first" in a else (tr_first,)):
+                if (ch, a["unit"]) in d:
+                    cands.append((d[(ch, a["unit"])], "tr", 1))
+        if ins.op == "tsp.temit" and (ch, a["unit"]) in tr_load:
+            cands.append((tr_load[(ch, a["unit"])], "tr", 1))
+        g = find(i)
+        for p, k, gap in cands:
+            if find(p) != g:
+                ext[g].append((p, i, k, gap))
+        if ins.op == "tsp.write":
+            last_w[(ch, a["slice"], a["addr"])] = i
+        elif ins.op in ("tsp.install", "tsp.install4"):
+            plane_inst[(ch, a["plane"])] = i
+        elif ins.op == "tsp.activate":
+            plane_act[(ch, a["plane"])] = i
+        elif ins.op in ("tsp.matvec", "tsp.matvec_out"):
+            plane_mv[(ch, a["plane"])] = i
+            macc[(ch, a["plane"], a["slot"])] = i
+        elif ins.op == "tsp.vxm" and a.get("fn") in _VACC_FNS:
+            slot_last[(ch, a["slot"])] = i
+        elif ins.op == "tsp.route":
+            for j in range(a["k"]):
+                reg_route[(ch, a["reg0"] + j)] = i
+        elif ins.op == "tsp.read":
+            last_r[(ch, a["slice"], a["addr"])] = i
+        elif ins.op == "tsp.read_ind":
+            reg_use[(ch, a["reg"])] = i
+        elif ins.op == "tsp.tload":
+            tr_load[(ch, a["unit"])] = i
+            if "first" in a:
+                tr_first[(ch, a["unit"])] = i
+        elif ins.op == "tsp.temit":
+            tr_emit[(ch, a["unit"])] = i
+    label = {"sram": "SRAM 写后读", "war": "SRAM 读后写", "plane": "MXM plane 次序", "macc": "MXM 累加器次序",
+             "slot": "VXM 累加器次序", "reg": "索引寄存器", "tr": "SXM 转置器次序"}
+
+    def opname(ins):
+        return OP_NAME.get(nodes[ins.src], nodes[ins.src]) if ins.src is not None and ins.src < len(nodes) else "other"
+    kind, op_acc = defaultdict(float), defaultdict(float)
+    cur = n - 1
+    total = instrs[cur].cycle if n else 0
+    while n:
+        g = find(cur)
+        cs = ext.get(g)
+        if not cs:
+            kind["等资源(端口 / stream / 读口冲突)"] += start[g]      # 没有组外约束的组本可以从 0 开始
+            kind["在途(组内:读 → 运算 → 写、横穿芯片、链路)"] += instrs[cur].cycle - start[g]
+            op_acc[opname(instrs[cur])] += instrs[cur].cycle
+            break
+        # 把组钉住的约束:要求的组起点 = 前驱 + 间隔 - 进入点在组内的偏移
+        p, m, k, gap = max(cs, key=lambda x: instrs[x[0]].cycle + x[3] - (instrs[x[1]].cycle - start[g]))
+        need = instrs[p].cycle + gap - (instrs[m].cycle - start[g])
+        kind["在途(组内:读 → 运算 → 写、横穿芯片、链路)"] += instrs[cur].cycle - instrs[m].cycle
+        kind[label[k]] += gap
+        kind["等资源(端口 / stream / 读口冲突)"] += start[g] - need
+        op_acc[opname(instrs[m])] += instrs[cur].cycle - instrs[p].cycle
+        cur = p
+    return {"total": total, "kind": dict(sorted(kind.items(), key=lambda kv: -kv[1])),
+            "op": dict(sorted(op_acc.items(), key=lambda kv: -kv[1]))}

@@ -116,3 +116,15 @@ def test_time_breakdown():
     assert "装权重" in bd["unit"] and "矩阵乘" in bd["op"] and "注意力" in bd["op"]
     assert set(c.binary.nodes) >= {"matmul", "attn", "norm", "add"}
     assert c.info["template_breakdown"]["total"] == c.info["layer_cycles"]
+
+
+def test_critical_path_sums():
+    """关键路径:按类型、按来源算子两种拆法都恰好加到总周期;有矩阵乘、注意力两类来源。"""
+    from tspc.breakdown import critical_path
+    cfg = LMConfig(n_layers=1)
+    c = compile_mlir(lm_text(cfg, 1))
+    cp = critical_path(c.binary)
+    for key in ("kind", "op"):
+        assert abs(sum(cp[key].values()) - cp["total"]) < 1e-6
+    assert all(v >= 0 for v in cp["kind"].values())
+    assert {"矩阵乘", "注意力"} <= set(cp["op"])
