@@ -72,3 +72,13 @@ def test_tp8_seqpar_cross_node_stacked():
     c = compile_mlir(text, n_chips=16, tp=8, reuse_layers=True)
     assert c.info is not None and c.info["stages"] == 2
     check(text, lm_inputs(cfg, 1), c)
+
+
+@pytest.mark.parametrize("L,n_chips", [(3, 3), (4, 3)])
+def test_head_alone_stage(L, n_chips):
+    """head 单独占最后一个 stage(大模型最后一个 stage 放不下 层 + lm_head 时):前面各 stage 放层。"""
+    cfg = LMConfig(n_layers=L)
+    text = lm_text(cfg, 1)
+    c = compile_stacked(text, n_chips=n_chips, tp=1, head_alone=True)
+    assert c.info["stages"] == n_chips
+    check(text, lm_inputs(cfg, 1), c)

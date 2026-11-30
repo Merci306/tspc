@@ -16,29 +16,31 @@ from tspc.stack import compile_stacked  # noqa: E402
 
 MODELS = {
     "8b": (LMConfig(n_layers=32, d=4096, heads=32, kv_heads=8, head_dim=128, ffn=14336, vocab=128256, lmax=2048,
-                    attn_shards=8), 256, 8, LLAMA3_8B, 1),
+                    attn_shards=8), 256, 8, LLAMA3_8B, 1, False),
     "70b": (LMConfig(n_layers=80, d=8192, heads=64, kv_heads=8, head_dim=128, ffn=28672, vocab=32000, lmax=2048,
-                     attn_shards=8), 320, 8, LLAMA2_70B, 2),
+                     attn_shards=8), 328, 8, LLAMA2_70B, 2, True),    # 320 片放不下:末 stage 的 2 层 + lm_head 超出 SRAM
 }
 
 
 def main():
     t = Target()
     for key in sys.argv[1:] or ["8b"]:
-        cfg, chips, tp, dcfg, lps = MODELS[key]
+        cfg, chips, tp, dcfg, lps, head_alone = MODELS[key]
         t0 = time.time()
-        c = compile_stacked(lm_text(cfg, 1), t, n_chips=chips, tp=tp, materialize=False)
+        c = compile_stacked(lm_text(cfg, 1), t, n_chips=chips, tp=tp, materialize=False, head_alone=head_alone)
         dt = time.time() - t0
         est = decoder_decode(dcfg, t, tp=tp, layers_per_stage=lps, ctx=2048)
         us = t.cycles_to_us(c.sched.makespan)
         i = c.info
-        print(f"[{dcfg.name}] {chips} 片(tp={tp},{i['stages']} 个 stage,每 stage {cfg.n_layers // i['stages']} 层)")
+        ls_ = i['stages'] - (1 if head_alone else 0)
+        print(f"[{dcfg.name}] {chips} 片(tp={tp},{i['stages']} 个 stage,每 stage {cfg.n_layers // ls_} 层"
+              + (",head 单独一个 stage)" if head_alone else ")"))
         print(f"  周期级编译:{c.sched.makespan} 拍 = {us:.0f} us/token({1e6 / us:.0f} tok/s);"
               f"展开后共 {c.sched.n_instr / 1e6:.0f}M 条指令,只编译了内部模板 {i['template_instr'] / 1e6:.2f}M、"
               f"边界模板 {i['boundary_instr'] / 1e6:.2f}M、head {i['head_instr'] / 1e6:.2f}M 条")
         print(f"  编译 {dt:.0f}s,内存峰值 {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6:.1f} GB;"
               f"SRAM 平均每片 {c.sram_bytes / chips / 1e6:.0f} MB")
-        print(f"  解析模型估算:{est['us']:.0f} us/token,误差 {(est['us'] - us) / us * 100:+.1f}%", flush=True)
+        print(f"  解析模型估算:{est['us_per_token']:.0f} us/token,误差 {(est['us_per_token'] - us) / us * 100:+.1f}%", flush=True)
 
 
 if __name__ == "__main__":

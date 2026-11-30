@@ -114,16 +114,17 @@ def lower_attention(L, n):
     pre, reg0 = 0, 0                    # 稀疏注意力:排在最前面、经索引寄存器间接取的 k 行
     if sparse:
         reg0, pre = L.idx_regs[op.sel]
-        if B != 1:
-            raise AttentionLoweringError("稀疏注意力目前要求 B = 1(每个 query 各自选行)")
     NL = pre + Lc + B                   # 总位置数
     J = B * H
+    QG = [(j0, min(J, j0 + V)) for j0 in range(0, J, V)]     # query(lane j = b·H + h)按 320 个一组
+    if sparse:                          # 稀疏注意力:每个 token 选的行不同,每个 token 一组
+        if H > V:
+            raise AttentionLoweringError("稀疏注意力:head 数超过 320")
+        QG = [(b * H, (b + 1) * H) for b in range(B)]
     KT = cdiv(kvd, V)
     S = n_shards(op)
     if H % KVH:
         raise AttentionLoweringError("heads 必须是 kv_heads 的整数倍")
-    if J > V:
-        raise AttentionLoweringError(f"B·H = {J} 超过 {V}(需要按 query 分块,尚未实现)")
     if KT > t.n_planes:
         raise AttentionLoweringError(f"kv 维度 {kvd} 超过 {t.n_planes}×{V}")
     if S > NL:
@@ -180,9 +181,12 @@ def lower_attention(L, n):
         avoid = {cbase[kt][0] for kt in cbase}
         for li, p in enumerate(plist):
             s, a = alloc.alloc(c, "W", avoid=avoid)
-            mask_loc[li] = (s, a)
+            mask_loc[(0, li)] = (s, a)
             L.preload(c, s, a, mask_name, (p, 0), xform=f"maskT:{H}")
             used = {s}
+            for g in range(1, len(QG)):              # query 超过 320 个时,每组一份 mask 的转置布局
+                mask_loc[(g, li)] = alloc.alloc(c, "W", avoid=avoid)
+                L.preload(c, *mask_loc[(g, li)], mask_name, (p, 0), xform=f"maskT:{H}:{QG[g][0]}")
             for kt in range(KT):
                 if p < pre:
                     krow[(li, kt)] = vrow[(li, kt)] = (cbase[kt][0], Ind(cbase[kt][1], 1, (reg0 + p) % t.n_idx_regs))
@@ -201,103 +205,112 @@ def lower_attention(L, n):
                     krow[(li, kt)] = kn.loc[(c, side(kt), p - pre - Lc, kt)]
                     vrow[(li, kt)] = vn.loc[(c, side(kt), p - pre - Lc, kt)]
 
-        # ---------- A. 构造 q 权重并装进 MXM ----------
-        for kt in range(KT):
-            u, first = sxm(kt), True
-            for j in range(J):
-                b, h = divmod(j, H)
-                g = h // grp
-                d0, d1 = max(0, kt * V - g * hd), min(hd, (kt + 1) * V - g * hd)
-                if d0 >= d1:
-                    continue                                 # 这个 query 的 kv head 不在本分块里:整行为 0
-                tiles = sorted({(h * hd + d) // V for d in range(d0, d1)})
-                perm = [-1] * V
-                for d in range(d0, d1):
-                    ql = h * hd + d
-                    perm[g * hd + d - kt * V] = tiles.index(ql // V) * V + ql % V
-                locs = distinct([q.loc[(c, side(kt), b, qt)] for qt in tiles], [side(kt)] * len(tiles))
-                emit(TLoadOp([read(lc) for lc in locs], u, j, _perm(perm), first, chip=c))
-                first = False
-            for r in range(V):                               # 转置器的第 r 列 = 权重第 r 行
-                col = emit(TEmitOp(u, r, V, chip=c))
-                emit(InstallOp(col.res, kt, r, chip=c, fmt=fq))
-            emit(ActivateOp(kt, chip=c))
-
-        # ---------- B. softmax 两遍:smax 求最大值;sexp 产出未归一化的权重 e = rint(127·exp(z - m)) ----------
-        slot = L.vslot
-        L.vslot += 1
-        pt_loc = {}
-        blocs = {li: distinct([krow[(li, kt)] for kt in range(KT)] + [mask_loc[li]],
-                              [side(kt) for kt in range(KT)] + ["W"]) for li in range(NLc)}
-        for fn in ("smax", "sexp"):
-            for li in range(NLc):
-                locs = blocs[li]
-                parts = [emit(MatvecOutOp(read(locs[kt]), kt, 0, True, V, chip=c, fmt=fk)).res for kt in range(KT)]
-                ins = parts + [read(locs[-1])]
-                kw = dict(scale=sqk, slot=slot, nparts=KT, masked=True, ush=ush_qk or None, first=(li == 0))
-                if fn == "sexp":
-                    v = L.vxm(ins, "sexp", c, **kw)
-                    pt_loc[li] = alloc.alloc(c, "W")
-                    emit(WriteOp(v, *pt_loc[li], chip=c))
-                else:
-                    L.vxm(ins, fn, c, result=False, **kw)
-
-        # ---------- C. 转置权重 + AV;l = Σe 由全 1 矩阵求和,AV 之后归一化 ----------
         def chunks_of(j):
             g = (j % H) // grp
             return [vt for vt in range(KT) if g * hd < (vt + 1) * V and (g + 1) * hd > vt * V]
 
-        P1 = KT if KT < t.n_planes else 0           # 全 1 矩阵用空闲的 plane;kv 占满 4 个 plane 时先借用 plane 0
-        pj_loc = {}
-        for nb in range(NB):
-            for li in range(nb * V, min(NLc, (nb + 1) * V)):
-                emit(TLoadOp([read(pt_loc[li])], "SXM_W", li - nb * V, None, li == nb * V, chip=c))
-            for j in range(J):
-                col = emit(TEmitOp("SXM_W", j, V, chip=c))
-                for sd in sorted({side(vt) for vt in chunks_of(j)} | {side(P1)}):
-                    pj_loc[(j, nb, sd)] = alloc.alloc(c, sd)
-                    emit(WriteOp(col.res, *pj_loc[(j, nb, sd)], chip=c))
-        # l_j = Σ_p e_j[p]:每个 query 的权重向量乘全 1 矩阵,每个 lane 都得到这个和(精确整数),存进 VXM slot
-        ones, used1 = [], set()
-        for _ in range(min(8, t.install_rows_per_cycle)):
-            s1, a1 = alloc.alloc(c, side(P1), avoid=used1)
-            used1.add(s1)
-            ones.append((s1, a1))
-            L.preload(c, s1, a1, "__ones__", (0, 0), xform="ones")
-        for r in range(V):
-            emit(InstallOp(read(ones[r % len(ones)]), P1, r, chip=c))
-        emit(ActivateOp(P1, chip=c))
+        P1 = KT if KT < t.n_planes else 0           # 全 1 矩阵用空闲的 plane;kv 占满 4 个 plane 时借用 plane 0
         lbase = L.vslot
         L.vslot += J
-        for j in range(J):
-            for nb in range(NB):
-                x = read(pj_loc[(j, nb, side(P1))])
-                if nb < NB - 1:
-                    emit(MatvecOp(x, P1, j, nb == 0, chip=c))
-                    continue
-                ls = emit(MatvecOutOp(x, P1, j, nb == 0, V, chip=c)).res
-                L.vxm([ls], "lsum", c, result=False, slot=lbase + j)
         oj_loc = {}
-        for vt in range(KT):
-            js = [j for j in range(J) if vt in chunks_of(j)]
+        for gi, (j0, j1) in enumerate(QG):          # query 按 320 个一组:每组各自构造 q 权重、走两遍 softmax、做 AV
+            # ---------- A. 构造 q 权重并装进 MXM ----------
+            for kt in range(KT):
+                u, first = sxm(kt), True
+                for j in range(j0, j1):
+                    b, h = divmod(j, H)
+                    g = h // grp
+                    d0, d1 = max(0, kt * V - g * hd), min(hd, (kt + 1) * V - g * hd)
+                    if d0 >= d1:
+                        continue                             # 这个 query 的 kv head 不在本分块里:整行为 0
+                    tiles = sorted({(h * hd + d) // V for d in range(d0, d1)})
+                    perm = [-1] * V
+                    for d in range(d0, d1):
+                        ql = h * hd + d
+                        perm[g * hd + d - kt * V] = tiles.index(ql // V) * V + ql % V
+                    locs = distinct([q.loc[(c, side(kt), b, qt)] for qt in tiles], [side(kt)] * len(tiles))
+                    emit(TLoadOp([read(lc) for lc in locs], u, j - j0, _perm(perm), first, chip=c))
+                    first = False
+                for r in range(V):                           # 转置器的第 r 列 = 权重第 r 行
+                    col = emit(TEmitOp(u, r, V, chip=c))
+                    emit(InstallOp(col.res, kt, r, chip=c, fmt=fq))
+                emit(ActivateOp(kt, chip=c))
+
+            if sparse:                               # 这组(第 gi 个 token)经自己那段索引寄存器取压缩行
+                for li, p in enumerate(plist):
+                    if p < pre:
+                        for kt in range(KT):
+                            krow[(li, kt)] = vrow[(li, kt)] = (cbase[kt][0], Ind(cbase[kt][1], 1,
+                                                                               (reg0 + gi * pre + p) % t.n_idx_regs))
+            # ---------- B. softmax 两遍:smax 求最大值;sexp 产出未归一化的权重 e = rint(127·exp(z - m)) ----------
+            slot = L.vslot
+            L.vslot += 1
+            pt_loc = {}
+            blocs = {li: distinct([krow[(li, kt)] for kt in range(KT)] + [mask_loc[(gi, li)]],
+                                  [side(kt) for kt in range(KT)] + ["W"]) for li in range(NLc)}
+            for fn in ("smax", "sexp"):
+                for li in range(NLc):
+                    locs = blocs[li]
+                    parts = [emit(MatvecOutOp(read(locs[kt]), kt, 0, True, V, chip=c, fmt=fk)).res for kt in range(KT)]
+                    ins = parts + [read(locs[-1])]
+                    kw = dict(scale=sqk, slot=slot, nparts=KT, masked=True, ush=ush_qk or None, first=(li == 0))
+                    if fn == "sexp":
+                        v = L.vxm(ins, "sexp", c, **kw)
+                        pt_loc[li] = alloc.alloc(c, "W")
+                        emit(WriteOp(v, *pt_loc[li], chip=c))
+                    else:
+                        L.vxm(ins, fn, c, result=False, **kw)
+
+            # ---------- C. 转置权重 + AV;l = Σe 由全 1 矩阵求和,AV 之后归一化 ----------
+            pj_loc = {}
             for nb in range(NB):
-                for r in range(V):
-                    li = nb * V + r
-                    rd = read(vrow[(li, vt)] if li < NLc else zero[side(vt)])
-                    emit(InstallOp(rd, vt, r, chip=c, fmt=fv))
-                emit(ActivateOp(vt, chip=c))
-                for j in js:
-                    x = read(pj_loc[(j, nb, side(vt))])
+                for li in range(nb * V, min(NLc, (nb + 1) * V)):
+                    emit(TLoadOp([read(pt_loc[li])], "SXM_W", li - nb * V, None, li == nb * V, chip=c))
+                for j in range(j0, j1):
+                    col = emit(TEmitOp("SXM_W", j - j0, V, chip=c))
+                    for sd in sorted({side(vt) for vt in chunks_of(j)} | {side(P1)}):
+                        pj_loc[(j, nb, sd)] = alloc.alloc(c, sd)
+                        emit(WriteOp(col.res, *pj_loc[(j, nb, sd)], chip=c))
+            # l_j = Σ_p e_j[p]:每个 query 的权重向量乘全 1 矩阵,每个 lane 都得到这个和(精确整数),存进 VXM slot
+            ones, used1 = [], set()
+            for _ in range(min(8, t.install_rows_per_cycle)):
+                s1, a1 = alloc.alloc(c, side(P1), avoid=used1)
+                used1.add(s1)
+                ones.append((s1, a1))
+                L.preload(c, s1, a1, "__ones__", (0, 0), xform="ones")
+            for r in range(V):
+                emit(InstallOp(read(ones[r % len(ones)]), P1, r, chip=c))
+            emit(ActivateOp(P1, chip=c))
+            for j in range(j0, j1):
+                for nb in range(NB):
+                    x = read(pj_loc[(j, nb, side(P1))])
                     if nb < NB - 1:
-                        emit(MatvecOp(x, vt, j, nb == 0, chip=c))
+                        emit(MatvecOp(x, P1, j - j0, nb == 0, chip=c))
                         continue
-                    mv = emit(MatvecOutOp(x, vt, j, nb == 0, V, chip=c))
-                    oj_loc[(j, vt)] = alloc.alloc(c, "W")
-                    emit(WriteOp(L.vxm([mv.res], "anorm", c, slot=lbase + j, scale=sout, fo=_f(fo), ush=ush_v or None),
-                                 *oj_loc[(j, vt)], chip=c))
-        if lse_dest is not None:                     # 本段的 lse(float32)拆成 4 个字节平面送去合并
-            for byte in range(4):
-                L.deliver(lambda byte=byte: L.vxm([], "lsep", c, slot=slot, dim=byte), lse_dest, byte, 0, c)
+                    ls = emit(MatvecOutOp(x, P1, j - j0, nb == 0, V, chip=c)).res
+                    L.vxm([ls], "lsum", c, result=False, slot=lbase + j)
+            for vt in range(KT):
+                js = [j for j in range(j0, j1) if vt in chunks_of(j)]
+                for nb in range(NB):
+                    for r in range(V):
+                        li = nb * V + r
+                        rd = read(vrow[(li, vt)] if li < NLc else zero[side(vt)])
+                        emit(InstallOp(rd, vt, r, chip=c, fmt=fv))
+                    emit(ActivateOp(vt, chip=c))
+                    for j in js:
+                        x = read(pj_loc[(j, nb, side(vt))])
+                        if nb < NB - 1:
+                            emit(MatvecOp(x, vt, j - j0, nb == 0, chip=c))
+                            continue
+                        mv = emit(MatvecOutOp(x, vt, j - j0, nb == 0, V, chip=c))
+                        oj_loc[(j, vt)] = alloc.alloc(c, "W")
+                        emit(WriteOp(L.vxm([mv.res], "anorm", c, slot=lbase + j, scale=sout, fo=_f(fo),
+                                           ush=ush_v or None), *oj_loc[(j, vt)], chip=c))
+            if lse_dest is not None:                 # 本段这组 query 的 lse(float32)拆成 4 个字节平面送去合并
+                for byte in range(4):
+                    L.deliver(lambda byte=byte, slot=slot: L.vxm([], "lsep", c, slot=slot, dim=byte),
+                              lse_dest, byte, gi, c)
+
 
         # ---------- D. 拼回自然布局 [B, H·hd] ----------
         for b in range(B):
@@ -310,17 +323,26 @@ def lower_attention(L, n):
                     h, d = divmod(gl, hd)
                     kl = (h // grp) * hd + d
                     srcs.setdefault((b * H + h, kl // V), {})[i] = kl % V
-                if len(srcs) > t.sxm_perms_per_cycle:
-                    raise AttentionLoweringError("一个输出块的来源超过 SXM 每拍置换数")
                 keys = sorted(srcs)
-                locs = distinct([oj_loc[k] for k in keys], ["W"] * len(keys))
-                perms = []
-                for k, lc in zip(keys, locs):
-                    pm = [-1] * V
-                    for i, o in srcs[k].items():
-                        pm[i] = o
-                    perms.append(emit(PermOp([read(lc)], "SXM_W", _perm(pm), V, chip=c)).res)
-                L.deliver(lambda perms=perms: L.vxm(perms, "sum", c), dest, b, ot, c)
+                cap = t.sxm_perms_per_cycle
+                partial = None                       # 来源多于每拍置换数时分几轮:前几轮的部分和先写回 SRAM
+                while keys:
+                    chunk, keys = keys[:cap], keys[cap:]
+                    locs = distinct([oj_loc[k] for k in chunk] + ([partial] if partial else []),
+                                    ["W"] * (len(chunk) + (1 if partial else 0)))
+                    perms = []
+                    for k, lc in zip(chunk, locs):
+                        pm = [-1] * V
+                        for i, o in srcs[k].items():
+                            pm[i] = o
+                        perms.append(emit(PermOp([read(lc)], "SXM_W", _perm(pm), V, chip=c)).res)
+                    if partial:
+                        perms.append(read(locs[-1]))
+                    if keys:
+                        partial = alloc.alloc(c, "W")
+                        emit(WriteOp(L.vxm(perms, "sum", c), *partial, chip=c))
+                        continue
+                    L.deliver(lambda perms=perms: L.vxm(perms, "sum", c), dest, b, ot, c)
 
     if S == 1:
         core(n.chips[0], list(range(NL)), out, None)
@@ -341,8 +363,9 @@ def lower_attention(L, n):
         lse = Act(f"{out.name}_lse{i}", 4, J)
         lse.prod = part.prod
         for byte in range(4):
-            lse.needs[(byte, 0)] = {(c0, "W")}
-            lse.loc[(c0, "W", byte, 0)] = alloc.alloc(c0, "W")
+            for gi in range(len(QG)):                # 每组 query 一个 tile
+                lse.needs[(byte, gi)] = {(c0, "W")}
+                lse.loc[(c0, "W", byte, gi)] = alloc.alloc(c0, "W")
         core(ci, list(range(lo, hi)), part, lse)
         parts.append(part)
         lses.append(lse)
@@ -353,26 +376,31 @@ def lower_attention(L, n):
     def dist0(locs):
         return L.distinct(c0, locs, ["W"] * len(locs))
 
-    # 合并权重:M = max_i lse_i,s = Σ exp(lse_i - M),w_i = rint(127·exp(lse_i - M)/s)(每个 query 一个 lane)
-    slot = L.vslot
-    L.vslot += 1
-    locs = dist0([ls.loc[(c0, "W", byte, 0)] for ls in lses for byte in range(4)])
-    L.vxm([read0(l) for l in locs], "spm", c0, result=False, slot=slot, alus=min(3 * S, t.vxm_alus))
-    wloc = []
-    for ls in lses:
-        locs = dist0([ls.loc[(c0, "W", byte, 0)] for byte in range(4)])
-        w = L.vxm([read0(l) for l in locs], "spw", c0, slot=slot, alus=3)
-        wloc.append(alloc.alloc(c0, "W"))
-        emit(WriteOp(w, *wloc[-1], chip=c0))
+    # 合并权重:M = max_i lse_i,s = Σ exp(lse_i - M),w_i = rint(127·exp(lse_i - M)/s)(每个 query 一个 lane,每组一个 tile)
+    wloc = {}
+    for gi in range(len(QG)):
+        slot = L.vslot
+        L.vslot += 1
+        locs = dist0([ls.loc[(c0, "W", byte, gi)] for ls in lses for byte in range(4)])
+        L.vxm([read0(l) for l in locs], "spm", c0, result=False, slot=slot, alus=min(3 * S, t.vxm_alus))
+        for i, ls in enumerate(lses):
+            locs = dist0([ls.loc[(c0, "W", byte, gi)] for byte in range(4)])
+            w = L.vxm([read0(l) for l in locs], "spw", c0, slot=slot, alus=3)
+            wloc[(i, gi)] = alloc.alloc(c0, "W")
+            emit(WriteOp(w, *wloc[(i, gi)], chip=c0))
     if S > t.sxm_perms_per_cycle:
         raise AttentionLoweringError(f"序列并行 {S} 段超过 SXM 每拍置换数")
     for b in range(B):
         for ot in range(out.T):
             # 输出 lane (h, d) 用 query j = b·H + h 的权重:SXM 把权重从 lane j 广播过去
-            perm = [b * H + (ot * V + i) // hd if ot * V + i < H * hd else -1 for i in range(V)]
-            locs = dist0([parts[i].loc[(c0, "W", b, ot)] for i in range(S)] + wloc)
+            js = [b * H + (ot * V + i) // hd if ot * V + i < H * hd else -1 for i in range(V)]
+            gs = sorted({j // V for j in js if j >= 0})          # 这个输出 tile 用到哪几组 query 的权重
+            perm = [gs.index(j // V) * V + j % V if j >= 0 else -1 for j in js]
+            locs = dist0([parts[i].loc[(c0, "W", b, ot)] for i in range(S)] + [wloc[(i, g)] for i in range(S) for g in gs])
             ys = [read0(l) for l in locs[:S]]
-            ws = [emit(PermOp([read0(l)], "SXM_W", _perm(perm), V, chip=c0)).res for l in locs[S:]]
+            wl = locs[S:]
+            ws = [emit(PermOp([read0(l) for l in wl[i * len(gs):(i + 1) * len(gs)]], "SXM_W", _perm(perm), V,
+                               chip=c0)).res for i in range(S)]
             # 合并只算一次、先写进 SRAM,再用廉价的 copy 投递(投递往东西两侧各要一条 VXM 指令,
             # 合并本身占满 16 个 ALU,两份同拍会超过容量)
             tmp = alloc.alloc(c0, "W")

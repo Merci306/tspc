@@ -57,8 +57,8 @@ PATCH_FN = {
             "gdn_norm": lambda op: {"fs": [_gdn_sc(op)[0][i] for i in (7, 9)] + [_gdn_sc(op)[2]]
                                     + [_gdn_sc(op)[0][i] for i in (5, 6, 8)]},
             "gdn_upd": lambda op: {"fs": [_gdn_sc(op)[0][1]]}},
-    "conv": {"conv": lambda op: {"fs": [op.scale_x.value.data, op.scale_w.value.data, op.scale_out.value.data,
-                                        1.0 if op.silu is not None else 0.0]}},
+    "conv": {fn: lambda op: {"fs": [op.scale_x.value.data, op.scale_w.value.data, op.scale_out.value.data,
+                                    1.0 if op.silu is not None else 0.0]} for fn in ("conv", "cacc", "cfin")},
 }
 PATCHABLE.update({"gdn": {"scales"}, "conv": {"scale_x", "scale_w", "scale_out"}})
 
@@ -426,8 +426,8 @@ def _patch_table(p: Plan, bin_t: Binary):
     return table
 
 
-def _stamp(bin_, d, dc, off, vo, tb=None):
-    """一份拷贝的指令:周期 +d、芯片 +dc、地址 +off[(模板芯片, slice)]、vid +vo、立即数按 tb 替换。"""
+def _stamp(bin_, d, dc, off, vo, tb=None, so=0):
+    """一份拷贝的指令:周期 +d、芯片 +dc、地址 +off[(模板芯片, slice)]、vid +vo、立即数按 tb 替换、来源节点号 +so。"""
     out = []
     for ins in bin_.instrs:
         a = ins.args
@@ -444,16 +444,19 @@ def _stamp(bin_, d, dc, off, vo, tb=None):
                          [(v + vo, dd, ss) for v, dd, ss in ins.ins],
                          None if ins.out is None else (ins.out[0] + vo,) + tuple(ins.out[1:]),
                          None if ins.link_in is None else ins.link_in + vo,
-                         None if ins.link_out is None else ins.link_out + vo))
+                         None if ins.link_out is None else ins.link_out + vo,
+                         None if ins.src is None else ins.src + so))
     return out
 
 
-def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: int = 1, materialize: bool = True):
+def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: int = 1, materialize: bool = True,
+                    head_alone: bool = False):
     """层模板复用编译。不适用时抛 NotStackable(由调用方回退到整体编译)。
     多个流水线 stage(n_chips > tp)时:层按顺序均分到各 stage;stage 内的层用“内部模板”(残差流出口留在本组芯片
     的下一帧),每个 stage 的最后一层用“边界模板”(出口经链路送到下一组芯片第 0 帧的入口);模板按芯片平移到各 stage。
     materialize=False:只算出精确的调度(各段起始周期、总周期),不展开整张指令表 —— 用于 70B 级这种
-    展开后有上亿条指令、模拟不动的模型(拼接的正确性由小模型的逐字节对拍保证)。"""
+    展开后有上亿条指令、模拟不动的模型(拼接的正确性由小模型的逐字节对拍保证)。
+    head_alone:head(末层 norm + lm_head)单独占最后一个 stage(大模型的最后一个 stage 放不下 层 + lm_head 时用)。"""
     from .driver import Compiled, parse
     if n_chips % tp:
         raise NotStackable("芯片数必须是 tp 的整数倍")
@@ -465,10 +468,13 @@ def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: 
     f = next(iter(module.ops))
     p = plan(f)
     L = len(p.layers)
-    if stages > L:
+    ls_ = stages - 1 if head_alone else stages     # 放层的 stage 数
+    if head_alone and (stages < 2 or not p.head):
+        raise NotStackable("head 单独一个 stage 需要至少 2 个 stage 且有 head")
+    if ls_ > L:
         raise NotStackable("流水线 stage 比层多")
     V = target.vl
-    st_of = [l * stages // L for l in range(L)]
+    st_of = [l * ls_ // L for l in range(L)]
     members = [[l for l in range(L) if st_of[l] == s] for s in range(stages)]
     ops0 = {n.op for n in p.layers[0]}
 
@@ -522,9 +528,14 @@ def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: 
 
     # head:输入钉在最后一个 stage 末层写出的位置,分配从这个 stage 的所有帧之后开始
     nl = len(members[-1])
-    pins, top_h = {}, {cs: nl * n for cs, n in U.items()}
+    pins, top_h = {}, ({} if head_alone else {cs: nl * n for cs, n in U.items()})
     for hv, tv in p.h_inputs.items():
-        pins[hv] = {key: (s, a + (nl - 1) * U.get((key[0], s), 0)) for key, (s, a) in tl.acts[tv].loc.items()}
+        if head_alone:                       # 上一个 stage 的边界层把残差流写到这个 stage 第 0 帧的入口
+            if tv not in p.carry:
+                raise NotStackable("head 单独一个 stage 时只能读层间传递的值")
+            pins[hv] = dict(xin[p.carry[tv]])
+        else:
+            pins[hv] = {key: (s, a + (nl - 1) * U.get((key[0], s), 0)) for key, (s, a) in tl.acts[tv].loc.items()}
         for key, (s, a) in pins[hv].items():
             top_h[(key[0], s)] = max(top_h.get((key[0], s), 0), a + 1)
     bin_h, sched_h = None, None
@@ -597,6 +608,10 @@ def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: 
     info = {"layers": L, "period": p.period, "stages": stages, "offsets": offs, "head_offset": dh,
             "layer_cycles": prof_t.makespan, "template_instr": n_t, "boundary_instr": n_b,
             "head_instr": len(bin_h.instrs) if bin_h else 0, "template_s": t_tmpl, "total_s": time.time() - t0}
+    from .breakdown import breakdown
+    info["template_breakdown"] = breakdown(bin_t, prof_t.makespan, target.c2c_ser)
+    if bin_h is not None:
+        info["head_breakdown"] = breakdown(bin_h, prof_h.makespan, target.c2c_ser)
     if not materialize:
         info["total_s"] = time.time() - t0
         return Compiled(target, None, None, stats, None, n_chips, sum(top.values()) * V, info=info)
@@ -623,11 +638,12 @@ def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: 
             outputs.append((c + dc, sl, a + off.get((c, sl), 0), p.out_map[l][name], index, shape, byte))
     if bin_h is not None:
         dc = (stages - 1) * tp
-        instrs += _stamp(bin_h, dh, dc, {}, len(copies) * nv)
+        instrs += _stamp(bin_h, dh, dc, {}, len(copies) * nv, so=len(bin_t.nodes))
         preloads += [(c + dc,) + tuple(pr[1:]) for pr in bin_h.preloads for c in [pr[0]]]
         outputs += [(c + dc,) + tuple(o[1:]) for o in bin_h.outputs for c in [o[0]]]
     instrs.sort(key=lambda i: i.cycle)
     stats.n_instr = len(instrs)
     info["total_s"] = time.time() - t0
-    return Compiled(target, None, None, stats, Binary(instrs, preloads, outputs), n_chips,
-                    sum(top.values()) * V, info=info)
+    return Compiled(target, None, None, stats,
+                    Binary(instrs, preloads, outputs, bin_t.nodes + (bin_h.nodes if bin_h is not None else [])),
+                    n_chips, sum(top.values()) * V, info=info)

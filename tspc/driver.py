@@ -135,12 +135,12 @@ def _row(arr, index, V, byte=None):
     return nm.int32_byte_plane(out, byte) if byte is not None else out
 
 
-def _mask_row(mask, n, H, V):
-    """注意力 mask 的转置布局:位置 n 一行,lane j = b·H + h 的值为 mask[b, n]。"""
+def _mask_row(mask, n, H, V, j0=0):
+    """注意力 mask 的转置布局:位置 n 一行,lane j - j0 的值为 mask[b, n](j = b·H + h;query 超过 320 个时按组从 j0 起)。"""
     out = np.zeros(V, np.int8)
-    B = mask.shape[0]
     if n < mask.shape[1]:
-        out[:B * H] = np.repeat(mask[:, n], H)
+        full = np.repeat(mask[:, n], H)[j0:j0 + V]
+        out[:len(full)] = full
     return out
 
 
@@ -155,7 +155,8 @@ def run(c: Compiled, inputs: dict, hw: Target | None = None) -> tuple[dict, SimS
         elif xform == "ones":
             row = np.ones(V, np.int8)
         elif xform is not None and xform.startswith("maskT:"):
-            row = _mask_row(np.asarray(inputs[name]), index[0], int(xform.split(":")[1]), V)
+            parts = xform.split(":")
+            row = _mask_row(np.asarray(inputs[name]), index[0], int(parts[1]), V, int(parts[2]) if len(parts) > 2 else 0)
         elif xform is not None and xform.startswith("blk:"):      # 块对角全 1 矩阵的第 r 行(每 dv 个 lane 一块)
             dv, r = int(xform.split(":")[1]), index[0]
             row = (np.arange(V) // dv == r // dv).astype(np.int8)
@@ -239,10 +240,13 @@ def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
                                        o.k.value.data, o.scale.value.data, [float(x) for x in o.head_w.get_values()],
                                        F(o.qi), F(o.kit))
         elif isinstance(o, SparseAttentionOp):
-            kc = np.concatenate([np.asarray(env[o.ck])[env[o.sel][0]], np.asarray(env[o.k_cache])])
-            env[o.res] = nm.attention(env[o.q], kc, kc, env[o.k_new], env[o.k_new], env[o.mask], o.heads.value.data,
-                                      1, o.head_dim.value.data, o.scale_qk.value.data, o.scale_out.value.data,
-                                      F(o.q), F(o.k_cache), F(o.k_cache), F(o.res))
+            rows = []
+            for b in range(env[o.q].shape[0]):          # 每个 token 用自己选中的压缩行
+                kc = np.concatenate([np.asarray(env[o.ck])[env[o.sel][b]], np.asarray(env[o.k_cache])])
+                rows.append(nm.attention(env[o.q][b:b + 1], kc, kc, env[o.k_new], env[o.k_new], env[o.mask][b:b + 1],
+                                         o.heads.value.data, 1, o.head_dim.value.data, o.scale_qk.value.data,
+                                         o.scale_out.value.data, F(o.q), F(o.k_cache), F(o.k_cache), F(o.res))[0])
+            env[o.res] = np.stack(rows)
         elif isinstance(o, Conv1dOp):
             env[o.res] = nm.conv1d(env[o.x], env[o.hist], env[o.w], o.scale_x.value.data, o.scale_w.value.data,
                                    o.scale_out.value.data, o.silu is not None, F(o.x), F(o.res))

@@ -51,3 +51,20 @@ def test_seq_parallel_attention(S, B, H, KVH, hd, Lc, dead):
     if Lc >= 2000:                    # 长上下文:位置分到 8 颗芯片,注意力明显变快
         c1 = compile_mlir(t1)
         assert c.sched.makespan < 0.5 * c1.sched.makespan, (c.sched.makespan, c1.sched.makespan)
+
+
+@pytest.mark.parametrize("S,B,H,KVH,hd,Lc", [(1, 4, 96, 8, 32, 200), (1, 16, 32, 8, 40, 100), (2, 8, 64, 8, 32, 300)])
+def test_query_tiling(S, B, H, KVH, hd, Lc):
+    """B·H > 320:query 按 320 个一组各算各的(验证很多 token 时需要),可以与序列并行组合。"""
+    assert B * H > 320
+    text = attn_text(B, H, KVH, hd, Lc, shards=S)
+    x = random_inputs(text, seed=B)
+    x["mask"] = causal_mask(B, Lc)
+    c = compile_mlir(text, n_chips=S, tp=S)
+    out, st = run(c, x)
+    ref = reference_all(text, x)["out"]
+    assert np.array_equal(out["out"], ref)
+    assert st.cycles == c.sched.makespan
+    if S == 1:
+        exact = float_attention(x, B, H, KVH, hd)
+        assert np.abs(ref - exact).mean() < 1.0

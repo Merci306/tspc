@@ -34,7 +34,7 @@ from .dialect import (
 )
 
 _VACC_FNS = ("gacc", "gout", "smax", "ssum", "sprob", "rms", "rmsmul",
-             "gdn_acc", "gdn_gate", "gdn_mix", "gdn_sq", "gdn_norm", "gdn_upd", "iacc", "ikey", "sexp", "lsum", "anorm", "lsep", "spm", "spw")     # 使用 VXM 累加器 slot 的函数
+             "gdn_acc", "gdn_gate", "gdn_mix", "gdn_sq", "gdn_norm", "gdn_upd", "iacc", "ikey", "sexp", "lsum", "anorm", "lsep", "spm", "spw", "cacc", "cfin")     # 使用 VXM 累加器 slot 的函数
 from .target import Target
 
 

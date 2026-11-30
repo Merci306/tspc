@@ -103,3 +103,16 @@ def test_structural_mismatch_falls_back():
     c = compile_mlir(text, reuse_layers=True)
     assert c.info is None
     check(text, lm_inputs(cfg, N), c)
+
+
+def test_time_breakdown():
+    """时间拆解:各类加起来等于总周期;层模板复用的结果里带着一层和 head 的拆解。"""
+    from tspc.breakdown import breakdown
+    cfg = LMConfig(n_layers=3)
+    c = compile_mlir(lm_text(cfg, 1), reuse_layers=True)
+    bd = breakdown(c.binary, c.sched.makespan)
+    for key in ("unit", "op"):
+        assert abs(sum(bd[key].values()) - c.sched.makespan) < 1e-6
+    assert "装权重" in bd["unit"] and "矩阵乘" in bd["op"] and "注意力" in bd["op"]
+    assert set(c.binary.nodes) >= {"matmul", "attn", "norm", "add"}
+    assert c.info["template_breakdown"]["total"] == c.info["layer_cycles"]

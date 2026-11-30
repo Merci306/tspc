@@ -541,14 +541,24 @@ def gdn_norm(o, ms_units, ush: int, z, fz: str, sz: float, w, sw: float, s_o: fl
     return encode(y / so, fo)
 
 
-def conv_apply(rows, wrows, sx: float, sw: float, so: float, silu: bool, fa: str = "i8", fo: str = "i8"):
-    """因果深度卷积的一行输出:Σ_t x_t·w_t(float32,按 t 顺序累加),可选 SiLU,编码成输出格式。"""
-    acc = np.zeros(len(rows[0]), F32)
+def conv_acc(acc, rows, wrows, sx: float, sw: float, fa: str = "i8"):
+    """因果深度卷积的累加:acc += Σ_t x_t·w_t(float32,按 t 顺序逐项累加;acc = None 表示从 0 开始)。"""
+    acc = np.zeros(len(rows[0]), F32) if acc is None else acc
     for x, w in zip(rows, wrows):
         acc = (acc + gdn_val(x, fa, sx) * (np.asarray(w, F32) * F32(sw))).astype(F32)
+    return acc
+
+
+def conv_out(acc, so: float, silu: bool, fo: str = "i8"):
     if silu:
         acc = (acc / (1 + np.exp(-acc))).astype(F32)
     return encode(np.asarray(acc, np.float64) / so, fo)
+
+
+def conv_apply(rows, wrows, sx: float, sw: float, so: float, silu: bool, fa: str = "i8", fo: str = "i8"):
+    """因果深度卷积的一行输出:Σ_t x_t·w_t(float32,按 t 顺序累加),可选 SiLU,编码成输出格式。
+    芯片上 K 大时分成若干组(每组一条 VXM 指令)经累加器 slot 接力,逐项累加顺序不变,结果逐位相同。"""
+    return conv_out(conv_acc(None, rows, wrows, sx, sw, fa), so, silu, fo)
 
 
 def conv1d(x, hist, w, sx, sw, so, silu, fa="i8", fo="i8"):
@@ -605,15 +615,30 @@ def index_key(acc, valid) -> np.ndarray:
     return key
 
 
+def topk_merge(prev_pos, prev_key, key, k: int, off: int):
+    """流式 top-k 的一步:已有的 k 个(位置, 键)与新 tile 的键(位置 off + lane)合并,按(键降序, 位置升序)取前 k 个。
+    这个顺序是全序,所以逐 tile 合并的结果与一次对全部位置取 top-k 完全一致。"""
+    pos = np.arange(len(key), dtype=np.int64) + off
+    key = np.asarray(key, np.int64)
+    if prev_pos is not None:
+        pos, key = np.concatenate([np.asarray(prev_pos, np.int64), pos]), np.concatenate([np.asarray(prev_key, np.int64), key])
+    o = np.lexsort((pos, -key))[:k]
+    return pos[o], key[o]
+
+
 def index_topk(qi, kit, valid, H, di, k, scale, head_w, fq="i8", fk="i8"):
     """tsp.topk_index 的参考实现:返回 [1, k] 个位置号。"""
     ush = UNIT_SHIFT[fq] + UNIT_SHIFT[fk]
-    uq, uk = units(qi[0], fq), units(kit, fk)                    # uk: [di, S]
-    acc = None
-    for h in range(H):
-        acc = index_acc(acc, uq[h * di:(h + 1) * di] @ uk, ush, scale, head_w[h])
-    key = index_key(acc, valid[0])
-    return np.argsort(-key, kind="stable")[:k][None, :].astype(np.int32)
+    uk = units(kit, fk)                                          # uk: [di, S]
+    out = []
+    for b in range(qi.shape[0]):                                 # 每个 token 各选各的
+        uq = units(qi[b], fq)
+        acc = None
+        for h in range(H):
+            acc = index_acc(acc, uq[h * di:(h + 1) * di] @ uk, ush, scale, head_w[h])
+        key = index_key(acc, valid[0])
+        out.append(np.argsort(-key, kind="stable")[:k])
+    return np.array(out, np.int32)
 
 
 def moe_ffn(x, wg, w1, w2, k, scale_gate, scale1, scale2, relu):

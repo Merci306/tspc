@@ -524,10 +524,13 @@ class RouteOp(_Isa):
     scale = prop_def(FloatAttr)
     reg0 = prop_def(IntegerAttr)
     slot = opt_prop_def(IntegerAttr)     # 设了 slot:分数取自 VXM 累加器(float32,转成保序整数键),操作数是有效位掩码行
+    off = opt_prop_def(IntegerAttr)      # 位置号 = off + lane(indexer 的第 off/V 个位置 tile)
+    merge = opt_prop_def(UnitAttr)       # 与 idx[reg0..] 里已有的 k 个(位置, 键)合并后再取 top-k(流式 top-k,跨 tile)
 
-    def __init__(self, logits, k, n_experts, scale, reg0, chip=0, slot=None):
+    def __init__(self, logits, k, n_experts, scale, reg0, chip=0, slot=None, off=None, merge=False):
         super().__init__(operands=[logits],
-                         properties=_props(chip, k=k, n_experts=n_experts, scale=scale, reg0=reg0, slot=slot))
+                         properties=_props(chip, k=k, n_experts=n_experts, scale=scale, reg0=reg0, slot=slot,
+                                           off=off or None, merge=merge))
 
 
 @irdl_op_definition

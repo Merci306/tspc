@@ -48,6 +48,7 @@ class Binary:
     instrs: list
     preloads: list       # [(chip, slice, addr, tensor, index, byte, xform)]
     outputs: list        # [(chip, slice, addr, tensor, index, shape, byte)]
+    nodes: list = field(default_factory=list)    # 第 i 个张量层节点的种类(指令的 src 指向这里;时间拆解用)
 
 
 def _iattr(op, name):
@@ -103,7 +104,8 @@ def emit(prog) -> Binary:
         instrs.append(Instr(_iattr(op, "cycle"), chip_of(op), unit_of(op), port_of(op), op.name,
                             args, ins, out, link_in, link_out, src.value.data if src is not None else None))
     instrs.sort(key=lambda i: i.cycle)
-    return Binary(instrs, preloads, outputs)
+    nk = prog.attributes.get("node_kinds")
+    return Binary(instrs, preloads, outputs, [a.data for a in nk.data] if nk is not None else [])
 
 
 @dataclass
@@ -133,6 +135,7 @@ class Simulator:
                                            "shadow": np.zeros((V, V), np.int64), "acc": {}})
         self.idx = {}                                   # (chip, reg) -> 专家号
         self.g = {}                                     # (chip, reg) -> gate 权重 float32
+        self.ikey = {}                                  # (chip, reg) -> indexer 的保序整数键(流式 top-k 合并用)
         self.vacc = {}                                  # (chip, slot) -> float32[V]
         self.attn = {}                                  # (chip, slot) -> {"m": ..., "l": ...} softmax 状态
         self.tbuf = defaultdict(lambda: np.zeros((V, V), np.int8))   # (chip, SXM) 转置缓冲
@@ -227,12 +230,19 @@ class Simulator:
                 result = self._vxm(ch, a, opnd, who, ins.cycle)
             elif op == "tsp.route":
                 logits = opnd[0]
-                if "slot" in a:                        # 分数在 VXM 累加器里(indexer),操作数是有效位掩码
-                    logits = nm.index_key(self.vacc[(ch, a["slot"])], opnd[0])
-                idx, g = nm.route(logits, a["k"], a["n_experts"], a["scale"])
-                for j in range(a["k"]):
-                    r = (a["reg0"] + j) % t.n_idx_regs
-                    self.idx[(ch, r)], self.g[(ch, r)] = int(idx[j]), g[j]
+                regs = [(a["reg0"] + j) % t.n_idx_regs for j in range(a["k"])]
+                if "slot" in a:                        # 分数在 VXM 累加器里(indexer),操作数是有效位掩码;按位置 tile 流式取 top-k
+                    key = nm.index_key(self.vacc[(ch, a["slot"])], opnd[0])[:a["n_experts"]]
+                    prev = (None, None)
+                    if "merge" in a:
+                        prev = ([self.idx[(ch, r)] for r in regs], [self.ikey[(ch, r)] for r in regs])
+                    pos, kk = nm.topk_merge(*prev, key, a["k"], a.get("off", 0))
+                    for j, r in enumerate(regs):
+                        self.idx[(ch, r)], self.ikey[(ch, r)], self.g[(ch, r)] = int(pos[j]), int(kk[j]), np.float32(0)
+                else:
+                    idx, g = nm.route(logits, a["k"], a["n_experts"], a["scale"])
+                    for j, r in enumerate(regs):
+                        self.idx[(ch, r)], self.g[(ch, r)] = int(idx[j]), g[j]
             elif op == "tsp.send":
                 peer = t.link_peer(ch, a["link"])
                 if peer is None:
@@ -338,6 +348,15 @@ class Simulator:
             K = len(opnd) // 2
             fs = a["fs"]
             return nm.conv_apply(opnd[:K], opnd[K:], fs[0], fs[1], fs[2], fs[3] > 0, fa, fo)
+        if fn in ("cacc", "cfin"):                   # 分组卷积:各组经累加器 slot 接力,最后一组输出
+            K, fs, key = len(opnd) // 2, a["fs"], (ch, a["slot"])
+            if "first" not in a and key not in self.vacc:
+                raise Hazard(f"{who} @ 第 {cycle} 拍: 卷积累加器 {a['slot']} 未初始化")
+            acc = nm.conv_acc(None if "first" in a else self.vacc[key], opnd[:K], opnd[K:], fs[0], fs[1], fa)
+            if fn == "cacc":
+                self.vacc[key] = acc
+                return None
+            return nm.conv_out(acc, fs[2], fs[3] > 0, fo)
         if fn.startswith("gdn_"):
             return self._gdn(ch, fn, a, opnd, who, cycle)
         if fn == "iacc":                             # indexer:acc += w_h·ReLU(分数)

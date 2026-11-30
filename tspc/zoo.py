@@ -29,6 +29,8 @@ class AttnSpec:
     attended: object = None                # 函数 ctx -> 实际参与注意力的位置数
     state_bytes: float = 0.0               # 线性注意力的递推状态(每条序列)
     indexer_positions: object = None       # 函数 ctx -> indexer 需要扫描的位置数
+    indexer_heads: int = 64
+    indexer_dim: int = 128
 
 
 @dataclass
@@ -121,7 +123,8 @@ def parse(c: dict, name: str = "") -> ModelSpec:
             m.notes.append(f"DSA:indexer 每 token 扫描全部上下文,注意力只算 top-{topk} 个位置")
         a = AttnSpec("mla", w, H, 1, kl + rope, kv_bytes_per_token=kl + rope,
                      attended=(lambda ctx, k=topk: min(ctx, k)) if topk else (lambda ctx: ctx),
-                     indexer_positions=(lambda ctx: ctx) if topk else None)
+                     indexer_positions=(lambda ctx: ctx) if topk else None,
+                     indexer_heads=c.get("index_n_heads", 64), indexer_dim=c.get("index_head_dim", 128))
         moe = _moe(c, d)
         nd = c.get("first_k_dense_replace", 0)
         for l in range(L):
@@ -151,7 +154,8 @@ def parse(c: dict, name: str = "") -> ModelSpec:
                 w_ = base + [(ql, c["index_n_heads"] * c["index_head_dim"], 1), (d, c["index_head_dim"], 1)]
                 a = AttnSpec("csa", w_, H, 1, hd, kv_bytes_per_token=(hd / 4 if own_kv else 0) + c["index_head_dim"] / 4,
                              attended=lambda ctx, k=topk, w=win: min(ctx // 4, k) + min(ctx, w),
-                             indexer_positions=lambda ctx: ctx // 4)
+                             indexer_positions=lambda ctx: ctx // 4,
+                             indexer_heads=c["index_n_heads"], indexer_dim=c["index_head_dim"])
             else:
                 a = AttnSpec("hca", base, H, 1, hd, kv_bytes_per_token=hd / r if own_kv else 0,
                              attended=lambda ctx, r=r, w=win: ctx // r + min(ctx, w))
@@ -219,8 +223,12 @@ def layer_chain(m: ModelSpec, t: Target, tp: int, ctx: int, batch: int = 1, expe
             NL = a.attended(ctx) + batch
             # 序列并行:位置切到 stage 内的 tp 颗芯片(最多 8 段),每颗芯片算全部 head
             cyc = best_attn_cycles(t, NL, batch, a.q_heads, a.head_dim, a.kv_heads * a.head_dim, tp)
-            if a.indexer_positions is not None:                 # indexer:每个 token 扫一遍候选位置(同样按位置切到各芯片)
-                cyc += cdiv(a.indexer_positions(ctx), min(tp, 8)) * cdiv(batch * 64, t.vl) + 200
+            if a.indexer_positions is not None:
+                # indexer:每个 token 扫一遍候选位置(按位置切到各芯片)。每 320 个位置一个 tile:每个 token 每个
+                # indexer head 一次矩阵向量乘,两个西侧 plane 轮流 —— 周期级实测每 tile = B·H/2 拍(装 key 只要 di/8 拍)
+                tiles = cdiv(cdiv(a.indexer_positions(ctx), min(tp, 8)), t.vl)
+                cyc += tiles * max(cdiv(batch * a.indexer_heads, t.mxm_planes_per_side),
+                                   cdiv(a.indexer_dim, t.install_rows_per_cycle)) + 160
             chain.append(Layer(0, a.q_heads * a.head_dim, batch, "attn", fixed=cyc))
         if f.kind == "dense":
             chain += [Layer(f.d, 2 * f.inter, batch, "gate+up"), Layer(f.inter, f.d, batch, "down")]

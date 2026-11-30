@@ -25,7 +25,7 @@ from xdsl.dialects.builtin import DenseArrayBase, f32, f64, i32
 from .dialect import (
     ActivateOp, AddOp, AttentionOp, Conv1dOp, GdnOp, Install4Op, MatmulNvfp4Op, SparseAttentionOp, TopkIndexOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, MulOp, OutputOp, PermOp,
     PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RequantPcOp, RmsNormOp, RopeOp, RouteOp, SendOp, ShuffleOp,
-    VxmOp, WriteOp, _i, vec,
+    VxmOp, WriteOp, _i, _s, vec,
 )
 from xdsl.dialects.builtin import BFloat16Type, Float8E4M3FNType, Float8E5M2Type
 
@@ -283,8 +283,7 @@ class _Lowerer:
     # ---------------- 工具 ----------------
     def emit(self, op):
         self.blk.add_op(op)          # xDSL 的 add_op 返回 None,包一层以便取 .res
-        if self.tag_src and isinstance(op, (VxmOp, RouteOp)):
-            op.attributes["src"] = _i(self.cur_src)
+        op.attributes["src"] = _i(self.cur_src)     # 来源张量层节点号:层模板复用据此换立即数,时间拆解据此归类
         return op
 
     def preload(self, chip, s, a, name, index, byte=None, xform=None):
@@ -382,6 +381,7 @@ class _Lowerer:
             self.blk.insert_op_before(p, first) if first is not None else self.blk.add_op(p)
         for q in self.outputs:
             self.blk.add_op(q)
+        self.prog.attributes["node_kinds"] = ArrayAttr([_s(n.kind) for n in nodes])
         self.prog.attributes["sram_bytes_used"] = IntegerAttr(self.alloc.used_bytes(), i64)
         self.prog.attributes["n_chips"] = IntegerAttr(self.n_chips, i64)
         return self.prog
@@ -585,9 +585,11 @@ class _Lowerer:
         return op.res if result else None
 
     # ---------------- 各类节点 ----------------
-    def install_tile(self, chip, plane, rows_loc, reg=None, fmt=None):
+    def install_tile(self, chip, plane, rows_loc, reg=None, fmt=None, n_rows=None):
+        """装一个 320×320 的权重 tile。n_rows < V 时只装前 n_rows 行:其余行保留 plane 里的旧值,
+        调用方必须保证输入向量在这些 lane 上为 0(SXM 广播 / 收集时未指定的 lane 填 0)。"""
         V = self.V
-        for r in range(V):
+        for r in range(V if n_rows is None else n_rows):
             s, a = rows_loc(r)
             rd = self.emit(ReadOp(s, a, V, chip=chip) if reg is None else ReadIndOp(s, a, 1, reg, V, chip=chip))
             self.emit(InstallOp(rd.res, plane, r, chip=chip, fmt=fmt))
@@ -880,12 +882,29 @@ class _Lowerer:
         fs = _farr([op.scale_x.value.data, op.scale_w.value.data, op.scale_out.value.data,
                     1.0 if op.silu is not None else 0.0])
         fa, fo = _f(fmt_of(op.x)), _f(fmt_of(n.res))
+        G = max(1, self.t.vxm_alus // 2)               # 一条 VXM 指令最多 G 个抽头(每个抽头 2 个 ALU)
         for b in range(out.B):
             for tt in range(out.T):
                 rows = [hloc[(b + t, tt)] if b + t < K - 1 else x.loc[(c, "W", b + t - (K - 1), tt)] for t in range(K)]
-                locs = self.distinct(c, rows + [wloc[(t, tt)] for t in range(K)], ["W"] * K + ["E"] * K)
-                ins = [self.emit(ReadOp(*l, self.V, chip=c)).res for l in locs]
-                self.deliver(lambda ins=ins: self.vxm(ins, "conv", c, fa=fa, fo=fo, fs=fs, alus=2 * K), out, b, tt, c)
+
+                def reads(t0, t1, rows=rows, tt=tt):
+                    locs = self.distinct(c, rows[t0:t1] + [wloc[(t, tt)] for t in range(t0, t1)],
+                                         ["W"] * (t1 - t0) + ["E"] * (t1 - t0))
+                    return [self.emit(ReadOp(*l, self.V, chip=c)).res for l in locs]
+                if K <= G:
+                    ins = reads(0, K)
+                    self.deliver(lambda ins=ins: self.vxm(ins, "conv", c, fa=fa, fo=fo, fs=fs, alus=2 * K), out, b, tt, c)
+                    continue
+                # K 大(如 V4 压缩器 r = 128):按 G 个抽头一组,经累加器 slot 接力(逐项累加顺序不变),最后一组输出
+                vs = self.vslot
+                self.vslot += 1
+                starts = list(range(0, K, G))
+                for t0 in starts[:-1]:
+                    self.vxm(reads(t0, t0 + G), "cacc", c, result=False, slot=vs, first=(t0 == 0), fa=fa, fs=fs,
+                             alus=2 * G)
+                ins = reads(starts[-1], K)
+                self.deliver(lambda ins=ins, vs=vs: self.vxm(ins, "cfin", c, slot=vs, fa=fa, fo=fo, fs=fs, alus=len(ins)),
+                             out, b, tt, c)
 
     def bcast(self, c, srcs, lanes):
         """SXM 广播 / 收集:输出 lane l 取 srcs(若干源 tile 的位置,已保证互不同 slice)拼接后的第 lanes[l] 个元素。"""
@@ -997,39 +1016,53 @@ class _Lowerer:
     # ---------------- 稀疏注意力(DeepSeek V3.2 DSA / V4 CSA)----------------
     def lower_topk(self, n):
         """indexer:转置的 key cache(每个维度一行,lane = 位置)装进 MXM,每个 indexer head 一次矩阵向量乘
-        得到全部位置的分数;VXM 累加 w_h·ReLU(·);再转成保序整数键,由 route 取 top-k 写进索引寄存器。"""
+        得到全部位置的分数;VXM 累加 w_h·ReLU(·);再转成保序整数键,由 route 取 top-k 写进索引寄存器。
+        位置数超过一个向量(S > 320)时按 320 个位置一个 tile:各 tile 轮流装进西侧的两个 plane(装下一个 tile
+        与算这一个重叠),route 做流式 top-k —— 第一个 tile 直接取 top-k,之后每个 tile 与寄存器里已有的
+        k 个(位置, 键)合并再取 top-k;(键降序, 位置升序)是全序,逐 tile 合并与一次全局取 top-k 逐位一致。"""
         t, V, c, op = self.t, self.V, n.chips[0], n.op
         qi = self.acts[op.qi]
         H, di, k = op.heads.value.data, op.dim.value.data, op.k.value.data
         S = _shape(op.kit)[1]
-        if S > V or di > V:
-            raise LoweringError(f"indexer:位置数 {S} 与维数 {di} 都不能超过 {V}")
-        if k > t.n_idx_regs:
-            raise LoweringError("top-k 超过索引寄存器个数")
+        if di > V:
+            raise LoweringError(f"indexer:维数 {di} 不能超过 {V}")
+        if k > min(S, V):
+            raise LoweringError(f"indexer:top-{k} 超过位置数 {S} 或向量长度 {V}")
+        Bq = qi.B
+        if k * Bq > t.n_idx_regs:
+            raise LoweringError(f"{Bq} 个 token × top-{k} 超过索引寄存器个数 {t.n_idx_regs}")
         fq, fk = fmt_of(op.qi), fmt_of(op.kit)
-        rows = []
-        for r in range(di):
-            rows.append(self.alloc.alloc(c, "W"))
-            self.preload(c, *rows[-1], self.names[op.kit], (r, 0))
-        P = 0
-        self.install_tile(c, P, lambda r: rows[r] if r < di else self.zero_row(c), fmt=_f(fk))
-        vs = self.vslot
-        self.vslot += 1
         hw = [float(x) for x in op.head_w.get_values()]
         ush = UNIT_SHIFT[fq] + UNIT_SHIFT[fk]
-        for h in range(H):
-            gl = [h * di + r for r in range(di)]
-            ts = sorted({g // V for g in gl})
-            locs = self.distinct(c, [qi.loc[(c, "W", 0, x)] for x in ts], ["W"] * len(ts))
-            qh = self.bcast(c, locs, [ts.index(g // V) * V + g % V for g in gl])
-            mv = self.emit(MatvecOutOp(qh, P, 0, True, V, chip=c, fmt=_f(fq))).res
-            self.vxm([mv], "iacc", c, result=False, slot=vs, first=(h == 0), ush=ush or None,
-                     fs=_farr([op.scale.value.data, hw[h]]), alus=3)
-        vloc = self.alloc.alloc(c, "W")
-        self.preload(c, *vloc, self.names[op.valid], (0, 0))
         reg0 = self.reg_rr % t.n_idx_regs
-        self.reg_rr += k
-        self.emit(RouteOp(self.emit(ReadOp(*vloc, V, chip=c)).res, k, S, 0.0, reg0, chip=c, slot=vs))
+        self.reg_rr += k * Bq
+        qh = {}
+        for bq in range(Bq):                          # q 的各 head 只广播一次,所有位置 tile 共用
+            for h in range(H):
+                gl = [h * di + r for r in range(di)]
+                ts = sorted({g // V for g in gl})
+                locs = self.distinct(c, [qi.loc[(c, "W", bq, x)] for x in ts], ["W"] * len(ts))
+                qh[(bq, h)] = (locs, [ts.index(g // V) * V + g % V for g in gl])
+        ST = cdiv(S, V)
+        for st in range(ST):
+            P = st % t.mxm_planes_per_side            # 西侧 plane 轮流用
+            rows = []
+            for r in range(di):
+                rows.append(self.alloc.alloc(c, "W"))
+                self.preload(c, *rows[-1], self.names[op.kit], (r, st))
+            self.install_tile(c, P, lambda r: rows[r], fmt=_f(fk), n_rows=di)    # q_h 只占前 di 个 lane,其余为 0
+            vloc = self.alloc.alloc(c, "W")
+            self.preload(c, *vloc, self.names[op.valid], (0, st))
+            for bq in range(Bq):                      # 每个 token 各选各的 top-k,写进各自的一段索引寄存器
+                vs = self.vslot
+                self.vslot += 1
+                for h in range(H):
+                    q = self.bcast(c, *qh[(bq, h)])
+                    mv = self.emit(MatvecOutOp(q, P, 0, True, V, chip=c, fmt=_f(fq))).res
+                    self.vxm([mv], "iacc", c, result=False, slot=vs, first=(h == 0), ush=ush or None,
+                             fs=_farr([op.scale.value.data, hw[h]]), alus=3)
+                self.emit(RouteOp(self.emit(ReadOp(*vloc, V, chip=c)).res, k, min(V, S - st * V), 0.0,
+                                  (reg0 + bq * k) % t.n_idx_regs, chip=c, slot=vs, off=st * V, merge=st > 0))
         self.idx_regs[op.res] = (reg0, k)
 
     def lower_sattn(self, n):
