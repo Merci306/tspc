@@ -24,12 +24,20 @@ from xdsl.dialects.builtin import DenseArrayBase, f32, f64, i32
 
 from .dialect import (
     ActivateOp, AddOp, AttentionOp, Conv1dOp, GdnOp, Install4Op, MatmulNvfp4Op, SparseAttentionOp, TopkIndexOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, MulOp, OutputOp, PermOp,
-    PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RequantPcOp, RmsNormOp, LayerNormOp, RopeOp, RouteOp, SendOp, ShuffleOp,
+    PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RequantPcOp, RmsNormOp, LayerNormOp, RmsROp, RequantROp, RopeOp, RouteOp, SendOp, ShuffleOp,
     VxmOp, WriteOp, _i, _s, vec,
 )
 from xdsl.dialects.builtin import BFloat16Type, Float8E4M3FNType, Float8E5M2Type
 
 from .numerics import KFMT_PLANES, NVFP4_BLOCK, SQ_FMT, UNIT_SHIFT, kshard_headroom, rope_partner, shard_ranges
+
+
+def kshard_tiles(K: int, S: int, s: int, V: int, block: int = 0) -> list:
+    """行切分第 s 段用到的输入 tile(按 320 列一块)。"""
+    if block:
+        lo, hi = s * block, min(K, (s + 1) * block)
+        return [kt for kt in range(cdiv(K, V)) if kt * V < hi and (kt + 1) * V > lo]
+    return [kt for kt in range(cdiv(K, V)) if kt % S == s]
 
 
 def kshards(n) -> int:
@@ -181,14 +189,17 @@ def collect_nodes(f):
             continue
         if isinstance(o, (MatmulOp, MatmulNvfp4Op)):
             pending[o.results[0]] = o
-        elif isinstance(o, (RequantOp, RequantPcOp)):
+        elif isinstance(o, (RequantOp, RequantPcOp, RequantROp)):
             mm = pending.pop(o.inp, None)
             if mm is None:
                 raise LoweringError("tsp.requant 的输入必须直接来自 linalg.matmul")
             n = Node("matmul", o, [mm_x(mm)], o.res, mm=mm)
             n.bias = o.bias if isinstance(o, RequantOp) else None
-            n.scales = o.scales if isinstance(o, RequantPcOp) else None
+            n.scales = o.scales if isinstance(o, (RequantPcOp, RequantROp)) else None
+            n.rr = o.r if isinstance(o, RequantROp) else None       # norm 融进矩阵乘:每个 token 的 r
             nodes.append(n)
+        elif isinstance(o, RmsROp):
+            nodes.append(Node("rmsr", o, [o.x], o.res))
         elif isinstance(o, RopeOp):
             nodes.append(Node("rope", o, [o.x, o.cos, o.sin], o.res))
         elif isinstance(o, AddOp):
@@ -347,6 +358,12 @@ class _Lowerer:
         if seg is not None and seg.chips is not None:
             for n in nodes:
                 n.chips = list(seg.chips[:moe_shards(n.op)] if n.kind == "moe" else seg.chips)
+        for n in nodes:                               # rms_r 跟着用它的矩阵乘走(流水线切分可能把它分到上一个 stage)
+            if n.kind == "rmsr":
+                user = next((m for m in nodes if getattr(m, "rr", None) is n.res), None)
+                if user is not None:
+                    n.chips = list(user.chips)
+        self.mark_local_cols(nodes)
         weights = {v for n in nodes for v in self.weight_operands(n)}
 
         # 激活张量:函数参数(没被本段用到的参数直接忽略),以及段外产生的输入(段的边界)
@@ -361,8 +378,12 @@ class _Lowerer:
                 if v not in produced and v not in self.acts:
                     self.acts[v] = self.new_act(f"__in{len(self.acts)}", v)
         for n in nodes:
+            if n.kind == "rmsr":                      # r 不是激活张量:存在各芯片的 VXM slot 里
+                continue
             act = self.new_act(ret_name.get(n.res, f"t{len(self.acts)}"), n.res)
-            if n.kind == "matmul":
+            if n.kind == "matmul" and hasattr(n, "local_owner"):
+                act.prod = (lambda node, a_: lambda nt: node.local_owner(a_.lt(nt)))(n, act)
+            elif n.kind == "matmul":
                 act.prod = (lambda node, a_: lambda nt: self.chip_plane(node, a_.lt(nt))[0])(n, act)
             elif n.kind in (("moe", "attn", "sattn", "topk", "norm", "rope", "shuffle", "conv", "gdn")):
                 act.prod = (lambda c: lambda nt: c)(n.chips[0])
@@ -375,6 +396,7 @@ class _Lowerer:
             if n.kind not in ("add", "norm", "matmul") and any(self.acts[v].x2 for v in [*n.ins, n.res] if v in self.acts):
                 raise LoweringError(f"{n.op.name} 暂不支持 16 位(bf16)激活")
 
+        self.mark_add_fusion(nodes, list(ret_name))
         self.analyze_needs(nodes, list(ret_name))
         if seg is not None:
             self.join_carry(seg)
@@ -438,10 +460,57 @@ class _Lowerer:
                 n.plane0 = self.plane_rr % self.t.n_planes
                 self.plane_rr += cdiv(cdiv(_shape(n.res)[1], self.V), self.tp)
 
+    def mark_add_fusion(self, nodes, rets):
+        """残差加融进前面矩阵乘的输出:矩阵乘的结果只被这个加法用时,输出那条 VXM 指令顺带读残差、做加法,
+        直接写出加法的结果(重量化的中间舍入照旧,数值与分开算逐位相同)。"""
+        pnode = {n.res: n for n in nodes}
+        uses = defaultdict(int)
+        for n in nodes:
+            for v in n.ins:
+                uses[v] += 1
+        for v in rets:
+            uses[v] += 1
+        for i, A in enumerate(nodes):
+            if A.kind != "add":
+                continue
+            for first, (v, other) in ((True, (A.op.a, A.op.b)), (False, (A.op.b, A.op.a))):
+                M = pnode.get(v)
+                if (M is None or M.kind != "matmul" or uses[v] != 1 or hasattr(M, "local_owner")
+                        or isinstance(M.mm, MatmulNvfp4Op) or self.acts[v].x2 or M.chips != A.chips):
+                    continue
+                if kshards(M) and len(A.chips) == 1:
+                    continue
+                M.fuse = (A, i, other, first)
+                A.fused = True
+                break
+
+    def mark_local_cols(self, nodes):
+        """按 head 切的注意力:q、k、v 的投影改成“谁要谁算”—— 每个输出列 tile 在需要它的每颗芯片上各算一份
+        (跨两组的 tile 两边都算),省掉 QKV 的 all-gather。owner(nt) 是包含该 tile 第一列的那组所在的芯片。"""
+        from .lower_attention import head_chips, head_shards, kv_ops
+        pnode = {n.res: n for n in nodes}
+        for n in nodes:
+            if n.kind != "attn" or head_shards(n.op) <= 1:
+                continue
+            op, G = n.op, head_shards(n.op)
+            H, hd, KVH = op.heads.value.data, op.head_dim.value.data, kv_ops(op)[4]
+            hch = head_chips(n, G)
+            for v, per in ((op.q, H // G), (op.k_new, KVH // G), (op.v_new, KVH // G)):
+                m = pnode.get(v)
+                if m is None or m.kind != "matmul" or kshards(m):
+                    continue
+                m.local_owner = (lambda hch, per: lambda nt: hch[min(len(hch) - 1, (nt * self.V // hd) // max(1, per))])(hch, per)
+
     def analyze_needs(self, nodes, rets):
         t = self.t
         pnode = {n.res: n for n in nodes}
         for n in nodes:
+            if n.kind == "rmsr":                   # norm 融进矩阵乘:每颗芯片各算一份 r(输入要在各芯片的西侧)
+                x = self.acts[n.ins[0]]
+                for b in range(x.B):
+                    for tt in range(x.T):
+                        for c in n.chips:
+                            x.needs[(b, tt)].add((c, "W"))
             if n.kind == "norm":                   # 一个 token 的所有 tile 都要在同一颗芯片的西侧(每个副本各一份)
                 x = self.acts[n.ins[0]]
                 for b in range(x.B):
@@ -466,13 +535,29 @@ class _Lowerer:
                     for b in range(a.B):
                         for tt in range(a.T):
                             a.needs[(b, tt)].add((n.chips[0], side))
-            if n.kind == "matmul" and kshards(n):    # 行切分:第 kt 块只在它那一段的芯片上用
+            if n.kind == "matmul" and kshards(n):    # 行切分:第 kt 块只在用到它的那一段的芯片上用
                 x, S = self.acts[n.ins[0]], kshards(n)
+                kb = n.op.k_block.value.data if getattr(n.op, "k_block", None) is not None else 0
+                K = _shape(mm_x(n.mm))[1]
                 sides = {t.plane_side(self.kplane(n, nt)) for nt in range(cdiv(_shape(n.res)[1], self.V))}
+                src = pnode.get(n.ins[0])
+                if kb and src is not None and src.kind == "attn":
+                    from .lower_attention import head_shards
+                    G = head_shards(src.op)
+                    if G == S and src.op.heads.value.data // G * src.op.head_dim.value.data == kb:
+                        n.kblock_ok = (S, kb)
+                for s in range(S):
+                    for kt in kshard_tiles(K, S, s, self.V, kb):
+                        for b in range(x.B):
+                            for sd in sides:
+                                x.needs[(b, kt)].add((n.chips[s % len(n.chips)], sd))
+            elif n.kind == "matmul" and hasattr(n, "local_owner"):    # 谁要谁算:输入在每颗芯片两侧都备一份
+                x = self.acts[n.ins[0]]
                 for b in range(x.B):
                     for kt in range(x.T):
-                        for sd in sides:
-                            x.needs[(b, kt)].add((n.chips[(kt % S) % len(n.chips)], sd))
+                        for c in n.chips:
+                            for sd in "WE":
+                                x.needs[(b, kt)].add((c, sd))
             elif n.kind == "matmul":
                 x = self.acts[n.ins[0]]
                 N = _shape(n.res)[1]
@@ -683,8 +768,8 @@ class _Lowerer:
         x, out = self.acts[n.ins[0]], self.acts[n.res]
         K, N = _shape(mm_x(n.mm))[1], _shape(n.res)[1]
         KT, NT = cdiv(K, V), cdiv(N, V)
-        if n.bias is not None or isinstance(n.mm, MatmulNvfp4Op):
-            raise LoweringError("行切分暂不支持 bias 与 NVFP4 权重")
+        if n.bias is not None or isinstance(n.mm, MatmulNvfp4Op) or getattr(n, "rr", None) is not None:
+            raise LoweringError("行切分暂不支持 bias、NVFP4 权重与 requant_r")
         wname = self.names[mm_w(n.mm)[0]]
         xf, fo, wf = fmt_of(mm_x(n.mm)), fmt_of(n.res), fmt_of(mm_w(n.mm)[0])
         ush = UNIT_SHIFT[xf] + UNIT_SHIFT[wf]
@@ -694,7 +779,13 @@ class _Lowerer:
         kf = n.op.k_fmt.data if getattr(n.op, "k_fmt", None) is not None else None
         NP = KFMT_PLANES[kf] if kf else 4             # 每个部分和 tile 的字节平面数
         chips, B = n.chips, x.B
-        shards = [s for s in range(S) if any(kt % S == s for kt in range(KT))]
+        if getattr(n, "fuse", None):                  # 融了残差加:输出的使用者看加法的结果
+            out = self.acts[n.fuse[0].res]
+        kb = n.op.k_block.value.data if getattr(n.op, "k_block", None) is not None else 0
+        tiles_of = {s: kshard_tiles(K, S, s, V, kb) for s in range(S)}
+        shards = [s for s in range(S) if tiles_of[s]]
+        if kb and getattr(n, "kblock_ok", None) != (S, kb):
+            raise LoweringError("k_block 行切分只能接在按 head 切、每组正好 k_block 列的注意力后面(输入 tile 在组外为 0)")
         users = sorted({c for need in out.needs.values() for c, _ in need})
         reps = [c for c in chips if c in users] or chips[:1]
         extern = set(users) - set(reps)
@@ -723,7 +814,7 @@ class _Lowerer:
             parts[s] = pa
         for s in shards:
             c = chips[s % len(chips)]
-            kts = [kt for kt in range(KT) if kt % S == s]
+            kts = tiles_of[s]
             wloc, work = {}, defaultdict(list)
             for nt in range(NT):
                 p = self.kplane(n, nt)
@@ -770,8 +861,7 @@ class _Lowerer:
                                  result=False, slot=slot, first=(i == 0), alus=2, fb=_f(kf) if kf else None,
                                  fs=_farr([kshard_headroom(S)]) if kf else None)
                     extra = [self.emit(ReadOp(*l, V, chip=c)).res for l in scale_planes(c, nt)] if pc and not kf else []
-                    self.deliver_parts(lambda part, c=c, slot=slot, extra=extra: self.vxm(
-                        extra, fn, c, slot=slot, scale=scale, pc=pc and not kf, fo=_f(fo), part=part), out, b, nt, c, only)
+                    self.emit_out(n, c, b, nt, extra, fn, dict(slot=slot, scale=scale, pc=pc and not kf, fo=_f(fo)), only)
 
     def lower_matmul(self, n):
         S = kshards(n)
@@ -783,12 +873,29 @@ class _Lowerer:
         KT, NT = cdiv(K, V), cdiv(N, V)
         wname = self.names[mm_w(n.mm)[0]]
         fn = "requant_relu" if n.op.relu is not None else "requant"
-        scale = n.op.scale.value.data if isinstance(n.op, RequantOp) else 1.0
+        scale = n.op.scale.value.data if getattr(n.op, "scale", None) is not None else 1.0
+        rr = getattr(n, "rr", None)
+        if rr is not None:                            # norm 融进矩阵乘:输出重量化时再乘本芯片 slot 里的 r
+            fn = "requant_r_relu" if n.op.relu is not None else "requant_r"
         fp4 = isinstance(n.mm, MatmulNvfp4Op)
-        wloc = {}
+        # 每个输出列 tile 在哪些 (芯片, plane) 上算:普通列切分各算一份;“谁要谁算”时需要它的每颗芯片各算一份
+        assign, only_of = [], {}
+        if hasattr(n, "local_owner"):
+            cnt = defaultdict(int)
+            for nt in range(NT):
+                users = {c for b in range(x.B) for c, _ in out.needs[(b, nt)]}
+                cs = sorted(users & set(n.chips)) or [n.local_owner(nt)]
+                extern = users - set(cs)
+                for i, c in enumerate(cs):
+                    assign.append((nt, c, (getattr(n, "plane0", 0) + cnt[c]) % t.n_planes))
+                    cnt[c] += 1
+                    only_of[(nt, c)] = {c} | (extern if i == 0 else set())
+        else:
+            assign = [(nt, *self.chip_plane(n, nt)) for nt in range(NT)]
+        wlocs = defaultdict(dict)                     # 芯片 -> {(kt, r, nt) 或 FP4 的键: 位置}
         work = defaultdict(list)
-        for nt in range(NT):
-            c, p = self.chip_plane(n, nt)
+        for nt, c, p in assign:
+            wloc = wlocs[c]
             for kt in range(KT):
                 work[(c, p)].append((nt, kt))
                 if fp4:
@@ -798,13 +905,11 @@ class _Lowerer:
                     s, a = self.alloc.alloc(c, t.plane_side(p))
                     wloc[(kt, r, nt)] = (s, a)
                     self.preload(c, s, a, wname, (kt * V + r, nt))
-        # bias:int32 拆成 4 个字节平面,放在 plane 对侧的 4 个不同 slice 上(同拍读出、互不抢读口,
-        # 也不会和本组里读 x 的那个 slice 冲突)
         # bias(int32)和逐通道 scale(float32)都拆成 4 个字节平面,放在 plane 对侧、互不相同的 slice 上
-        planes = {}                                  # (nt, 名字) -> [4 个位置]
+        # (同拍读出、互不抢读口,也不会和本组里读 x 的那个 slice 冲突)
+        planes = {}                                  # (nt, 芯片, 名字) -> [4 个位置]
         extras = [(nm_, v) for nm_, v in (("bias", n.bias), ("scales", getattr(n, "scales", None))) if v is not None]
-        for nt in range(NT):
-            c, p = self.chip_plane(n, nt)
+        for nt, c, p in assign:
             other = "E" if t.plane_side(p) == "W" else "W"
             used = set()
             for key, v in extras:
@@ -814,13 +919,14 @@ class _Lowerer:
                     used.add(s)
                     locs.append((s, a))
                     self.preload(c, s, a, self.names[v], (nt,), byte=byte)
-                planes[(nt, key)] = locs
+                planes[(nt, c, key)] = locs
         pc = getattr(n, "scales", None) is not None
         xf, fo = fmt_of(mm_x(n.mm)), fmt_of(n.res)
         wf = "nvfp4" if fp4 else fmt_of(mm_w(n.mm)[0])
         ush = UNIT_SHIFT[xf] + UNIT_SHIFT[wf]
         for (c, p), (nt, kt) in self.interleave(work):
             side = t.plane_side(p)
+            wloc = wlocs[c]
             if fp4:
                 self.install_fp4_tile(c, p, kt, nt, wloc)
             else:
@@ -831,9 +937,10 @@ class _Lowerer:
                     self.emit(MatvecOp(xr.res, p, b, kt == 0, chip=c, fmt=xf))
                     continue
                 mv = self.emit(MatvecOutOp(xr.res, p, b, kt == 0, V, chip=c, fmt=xf))
-                extra = [self.emit(ReadOp(*loc, V, chip=c)).res for key, _ in extras for loc in planes[(nt, key)]]
-                self.deliver_parts(lambda part, mv=mv, c=c, extra=extra: self.vxm(
-                    [mv.res, *extra], fn, c, scale=scale, pc=pc, fo=_f(fo), ush=ush or None, part=part), out, b, nt, c)
+                extra = [self.emit(ReadOp(*loc, V, chip=c)).res for key, _ in extras for loc in planes[(nt, c, key)]]
+                rs = self.r_slot[(rr, c)] + b if rr is not None else None
+                self.emit_out(n, c, b, nt, [mv.res, *extra], fn, dict(scale=scale, pc=pc, fo=_f(fo), ush=ush or None, slot=rs),
+                              only_of.get((nt, c)))
 
     def read_operands(self, c, b, tt, acts):
         """读逐元素算子的多个操作数;若两个操作数恰好在同一个 slice(读口冲突且必须同拍到达),
@@ -858,6 +965,25 @@ class _Lowerer:
         locs = self.distinct(c, locs, ["W"] * len(locs))
         return [self.emit(ReadOp(s, a, self.V, chip=c)).res for s, a in locs]
 
+    def emit_out(self, M, c, b, tt, ins, fn, kw, only=None):
+        """矩阵乘输出的那条 VXM 指令(重量化)。M 融了残差加时:同一条指令顺带读残差 tile、做加法,
+        投递的是加法的结果(指令归到加法节点名下,层模板复用据此替换各层的残差系数)。"""
+        fz = getattr(M, "fuse", None)
+        if fz is None:
+            self.deliver_parts(lambda part: self.vxm(ins, fn, c, part=part, **kw), self.acts[M.res], b, tt, c, only)
+            return
+        A, ai, other, first = fz
+        saved, self.cur_src = self.cur_src, ai
+        resid = self.read_tiles(c, b, tt, [self.acts[other]])
+        relu = fn.endswith("_relu")
+        base = fn[:-5] if relu else fn
+        ffn = {"requant": "rqadd", "requant_r": "rqadd", "kout": "koadd", "prq": "pqadd"}[base]
+        kw = dict(kw, fa=_f(fmt_of(M.res)), fb=_f(fmt_of(other)), fo=_f(fmt_of(A.res)),
+                  fs=_farr([A.op.scale_a.value.data, A.op.scale_b.value.data, float(first), float(relu),
+                            float(base == "requant_r")]))
+        self.deliver_parts(lambda part: self.vxm(ins + resid, ffn, c, part=part, **kw), self.acts[A.res], b, tt, c, only)
+        self.cur_src = saved
+
     def wanted(self, out, b, tt, only):
         """only 给定时:这个 tile 在 only 里的芯片上有没有需求(没有就不必算,免得读出的值没人用)。"""
         return only is None or any(c in only for c, _ in out.needs[(b, out.tiles(tt)[0])])
@@ -871,6 +997,8 @@ class _Lowerer:
             self.deliver(lambda part=part: make(part), out, b, out.tiles(tt)[part], c, only)
 
     def lower_add(self, n):
+        if getattr(n, "fused", False):              # 已融进前面矩阵乘的输出
+            return
         a, b_, out = self.acts[n.op.a], self.acts[n.op.b], self.acts[n.res]
         sa, sb = n.op.scale_a.value.data, n.op.scale_b.value.data
         fk = dict(fa=_f(fmt_of(n.op.a)), fb=_f(fmt_of(n.op.b)), fo=_f(fmt_of(n.res)))
@@ -1018,6 +1146,51 @@ class _Lowerer:
         for i, c in enumerate(reps):
             only = None if len(reps) == 1 else ({c} | extern if i == 0 else {c})
             (self.lower_layernorm if isinstance(n.op, LayerNormOp) else self.lower_rmsnorm)(n, c, only)
+
+    def lower_rmsr(self, n):
+        """norm 融进矩阵乘:只算 r = 1/rms(x)(方法同 RMSNorm 的前半段),在 stage 的每颗芯片上各存一份在 VXM slot 里;
+        norm 的权重已折进后面矩阵乘的权重,r 在那些矩阵乘输出重量化时乘上 —— 矩阵乘不必等 norm,直接从 x 开始。"""
+        t, V, op = self.t, self.V, n.op
+        x = self.acts[op.x]
+        if x.x2:
+            raise LoweringError("rms_r 暂不支持 16 位输入")
+        D, T = _shape(op.x)[1], x.T1
+        s_in, eps = op.scale_in.value.data, op.eps.value.data
+        fa = fmt_of(op.x)
+        slots = self.__dict__.setdefault("r_slot", {})
+        for c in n.chips:
+            ones, used = [], set()
+            for _ in range(min(8, t.install_rows_per_cycle)):
+                s, a = self.alloc.alloc(c, "W", avoid=used)
+                used.add(s)
+                ones.append((s, a))
+                self.preload(c, s, a, "__ones__", (0, 0), xform="ones")
+            for p in ((0,) if fa != "i8" else (0, 1)):
+                self.install_tile(c, p, lambda r: ones[r % len(ones)])
+            vs = self.vslot
+            self.vslot += x.B
+            slots[(n.res, c)] = vs
+            for b in range(x.B):
+                for tt in range(T):
+                    (rx,) = self.read_tiles(c, b, tt, [x])
+                    last = tt == T - 1
+                    if fa != "i8":
+                        sq = self.vxm([rx], "sqf", c, fa=fa)
+                        if not last:
+                            self.emit(MatvecOp(sq, 0, b, tt == 0, chip=c, fmt=SQ_FMT))
+                            continue
+                        ms = self.emit(MatvecOutOp(sq, 0, b, tt == 0, V, chip=c, fmt=SQ_FMT)).res
+                        self.vxm([ms], "rms", c, result=False, slot=vs + b, scale=s_in, scale_b=eps, dim=D,
+                                 lanes=T * V, fa=fa, ush=UNIT_SHIFT[SQ_FMT])
+                        continue
+                    hi, lo = self.vxm([rx], "sqhi", c), self.vxm([rx], "sqlo", c)
+                    if not last:
+                        self.emit(MatvecOp(hi, 0, b, tt == 0, chip=c))
+                        self.emit(MatvecOp(lo, 1, b, tt == 0, chip=c))
+                        continue
+                    mh = self.emit(MatvecOutOp(hi, 0, b, tt == 0, V, chip=c)).res
+                    ml = self.emit(MatvecOutOp(lo, 1, b, tt == 0, V, chip=c)).res
+                    self.vxm([mh, ml], "rms", c, result=False, slot=vs + b, scale=s_in, scale_b=eps, dim=D, lanes=T * V)
 
     def lower_rmsnorm(self, n, c, only=None):
         """RMSNorm:Σx² 用 MXM 的全 1 矩阵求和(结果自动广播到所有 lane)。x² 超出 int8,拆成高低两个字节,

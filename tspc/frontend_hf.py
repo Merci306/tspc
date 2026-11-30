@@ -138,6 +138,7 @@ class QuantLlama:
     out_fmt: str = "act"                         # logits 的格式:"act" 或 "bf16"(FP8 logits 的前几名常被舍成同一个值,argmax 失真)
     down_shards: int = 0                         # > 0:FFN 的 down 按行切分(Megatron 式,k_shards)
     down_fmt: str = ""                           # 行切分部分和的传输格式:"" = float32;"e4m3x2" / "e4m3"
+    fold_norm: bool = False                      # RMSNorm 融进后面的矩阵乘(权重已折进 W,r 在输出重量化时乘上)
 
     @property
     def logits_fmt(self):
@@ -198,6 +199,22 @@ class QuantLlama:
             args.extend([f"%w{wname}: tensor<{K}x{Nn}xi8>", f"%s{wname}: tensor<{Nn}xf32>"])
             return y
 
+        def lin_r(x, K, wname, Nn, r):            # norm 融进矩阵乘:直接吃残差流,输出时乘 r 与逐通道 scale
+            e, z, acc, y = fresh("e"), fresh("z"), fresh("a"), fresh("y")
+            body.extend([
+                f"  {e} = tensor.empty() : {T(Nn, 'i32')}",
+                f"  {z} = linalg.fill ins(%c0 : i32) outs({e} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",
+                f"  {acc} = linalg.matmul ins({x}, %w{wname} : {T(K)}, tensor<{K}x{Nn}xi8>) outs({z} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",
+                f'  {y} = "tsp.requant_r"({acc}, {r}, %s{wname}) : ({T(Nn, "i32")}, tensor<{N}xf32>, tensor<{Nn}xf32>) -> {T(Nn)}'])
+            args.extend([f"%w{wname}: tensor<{K}x{Nn}xi8>", f"%s{wname}: tensor<{Nn}xf32>"])
+            return y
+
+        def rms_r(x, s_in):
+            r = fresh("rr")
+            body.append(f'  {r} = "tsp.rms_r"({x}) <{{scale_in = {s_in:.10e} : f64, eps = {S.eps:.6e} : f64}}> : '
+                        f'({T(d, RT)}) -> tensor<{N}xf32>')
+            return r
+
         def norm(x, wname, s_in, s_out):
             y = fresh("n")
             body.append(f'  {y} = "tsp.rmsnorm"({x}, %{wname}) <{{scale_in = {s_in:.10e} : f64, '
@@ -221,10 +238,16 @@ class QuantLlama:
         for l in range(L):
             P = f"L{l}"
             sh, sa_ = a[f"h{l}"], a[f"a{l}"]
-            an = norm(h, f"n1{P}", sh, sh * self.weights[f"n1{P}s"] / sa_)
-            q = rope(lin(an, d, f"q{P}", H * hd), H * hd, "cos", "sin")
-            k = rope(lin(an, d, f"k{P}", kvd), kvd, "cosk", "sink")
-            v = lin(an, d, f"v{P}", kvd)
+            if self.fold_norm:
+                r1 = rms_r(h, sh)
+                q = rope(lin_r(h, d, f"q{P}", H * hd, r1), H * hd, "cos", "sin")
+                k = rope(lin_r(h, d, f"k{P}", kvd, r1), kvd, "cosk", "sink")
+                v = lin_r(h, d, f"v{P}", kvd, r1)
+            else:
+                an = norm(h, f"n1{P}", sh, sh * self.weights[f"n1{P}s"] / sa_)
+                q = rope(lin(an, d, f"q{P}", H * hd), H * hd, "cos", "sin")
+                k = rope(lin(an, d, f"k{P}", kvd), kvd, "cosk", "sink")
+                v = lin(an, d, f"v{P}", kvd)
             att = fresh("att")
             cache = f"tensor<{Lm}x{kvd}x{AT}>"
             body.append(f'  {att} = "tsp.attention"({q}, %kc{P}, %vc{P}, {k}, {v}, %mask) <{{heads = {H} : i64, '
@@ -236,8 +259,12 @@ class QuantLlama:
             args += [f"%kc{P}: {cache}", f"%vc{P}: {cache}"]
             o = lin(att, H * hd, f"o{P}", d)
             h = add(h, o, sh / a[f"hm{l}"], a[f"o{l}"] / a[f"hm{l}"])
-            m = norm(h, f"n2{P}", a[f"hm{l}"], a[f"hm{l}"] * self.weights[f"n2{P}s"] / a[f"m{l}"])
-            g, u = lin(m, d, f"g{P}", F), lin(m, d, f"u{P}", F)
+            if self.fold_norm:
+                r2 = rms_r(h, a[f"hm{l}"])
+                g, u = lin_r(h, d, f"g{P}", F, r2), lin_r(h, d, f"u{P}", F, r2)
+            else:
+                m = norm(h, f"n2{P}", a[f"hm{l}"], a[f"hm{l}"] * self.weights[f"n2{P}s"] / a[f"m{l}"])
+                g, u = lin(m, d, f"g{P}", F), lin(m, d, f"u{P}", F)
             silu = make_lut(lambda t: t / (1 + np.exp(-t)), a[f"g{l}"], a[f"sg{l}"], self.act_fmt, self.act_fmt)
             sg, gu = fresh("sg"), fresh("gu")
             body.append(f'  {sg} = "tsp.lut"({g}) <{{table = array<i8: {", ".join(map(str, silu))}>}}> : ({T(F)}) -> {T(F)}')
@@ -258,7 +285,7 @@ class QuantLlama:
 
 
 def quantize(S: LlamaShape, W, calib_tokens, lmax=64, act_fmt="e4m3", weight_fmt="i8", resid_fmt="act",
-             out_fmt="act", headroom=1.0) -> QuantLlama:
+             out_fmt="act", headroom=1.0, fold_norm=False) -> QuantLlama:
     """在 calib_tokens 上跑 float 前向做校准,再把权重量化(int8 逐通道,或 NVFP4);激活格式默认 FP8 E4M3。
     headroom:激活 scale 在校准最大值之上留的余量(新文本常超出校准范围,FP8 饱和会截断)。"""
     rec = {}
@@ -266,7 +293,7 @@ def quantize(S: LlamaShape, W, calib_tokens, lmax=64, act_fmt="e4m3", weight_fmt
     qmax = ACT_TYPE[act_fmt][1]
     act = {k: max(v, 1e-6) * headroom / qmax for k, v in rec.items()}
     qm = QuantLlama(S, lmax, act=act, emb=W["emb"].astype(np.float64), act_fmt=act_fmt, weight_fmt=weight_fmt,
-                    resid_fmt=resid_fmt, out_fmt=out_fmt)
+                    resid_fmt=resid_fmt, out_fmt=out_fmt, fold_norm=fold_norm)
 
     def qw(name, m):                              # 线性层权重 [out, in] -> 存进 qm.weights,返回每个输出通道的 scale
         if weight_fmt == "nvfp4":
@@ -279,7 +306,10 @@ def quantize(S: LlamaShape, W, calib_tokens, lmax=64, act_fmt="e4m3", weight_fmt
     for l in range(S.n_layers):
         P = f"L{l}"
         for key in "qkvogud":
-            qm._qs[f"{key}{P}"] = qw(f"{key}{P}", W[l][key])
+            m_ = W[l][key]
+            if fold_norm and key in "qkvgu":             # norm 的权重沿输入维折进去:W'[o, i] = W[o, i]·w[i]
+                m_ = np.asarray(m_, np.float64) * np.asarray(W[l]["n1" if key in "qkv" else "n2"], np.float64)[None, :]
+            qm._qs[f"{key}{P}"] = qw(f"{key}{P}", m_)
         for nk in ("n1", "n2"):
             s = float(np.abs(W[l][nk]).max()) / 127.0
             w[f"{nk}{P}"] = np.clip(np.rint(W[l][nk] / s), -127, 127).astype(np.int8)
@@ -290,8 +320,9 @@ def quantize(S: LlamaShape, W, calib_tokens, lmax=64, act_fmt="e4m3", weight_fmt
     # 逐通道重量化的 scale = 输入激活 scale × 权重通道 scale / 输出激活 scale
     for l in range(S.n_layers):
         P = f"L{l}"
-        for key, (sin_, sout) in {"q": (f"a{l}", f"q{l}"), "k": (f"a{l}", f"k{l}"), "v": (f"a{l}", f"v{l}"),
-                                  "o": (f"att{l}", f"o{l}"), "g": (f"m{l}", f"g{l}"), "u": (f"m{l}", f"u{l}"),
+        a1, a2 = (f"h{l}", f"hm{l}") if fold_norm else (f"a{l}", f"m{l}")      # 折叠后矩阵乘直接吃残差流
+        for key, (sin_, sout) in {"q": (a1, f"q{l}"), "k": (a1, f"k{l}"), "v": (a1, f"v{l}"),
+                                  "o": (f"att{l}", f"o{l}"), "g": (a2, f"g{l}"), "u": (a2, f"u{l}"),
                                   "d": (f"gu{l}", f"dn{l}")}.items():
             w[f"s{key}{P}"] = (act[sin_] * qm._qs[f"{key}{P}"] / act[sout]).astype(np.float32)
     w["slm"] = (act["f"] * qm._qs["lm"] / act["logits"]).astype(np.float32)

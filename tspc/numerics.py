@@ -133,7 +133,14 @@ def matmul_real(x, fx: str, w, fw: str) -> np.ndarray:
     return acc.astype(np.float64) * 2.0 ** -(UNIT_SHIFT[fx] + UNIT_SHIFT[fw])
 
 
-def matmul_kshards(x, fx: str, w, fw: str, S: int, tile: int = 320) -> np.ndarray:
+def kshard_rows(K: int, S: int, s: int, tile: int = 320, block: int = 0) -> list:
+    """行切分第 s 段的行号:block > 0 时是连续的 [s·block, (s+1)·block);否则 K 按 tile 行一块、第 kt 块归第 kt % S 段。"""
+    if block:
+        return list(range(s * block, min(K, (s + 1) * block)))
+    return [k for k in range(K) if (k // tile) % S == s]
+
+
+def matmul_kshards(x, fx: str, w, fw: str, S: int, tile: int = 320, block: int = 0) -> np.ndarray:
     """行切分(Megatron 式)矩阵乘的累加值:K 按 tile 行一块,第 kt 块归第 kt % S 段;每段的精确部分和
     舍入成 float32,再按段的顺序用 float32 相加。返回 float64 数组(值是那个 float32 和)。"""
     xu, wu = units(x, fx), units(w, fw)
@@ -141,7 +148,7 @@ def matmul_kshards(x, fx: str, w, fw: str, S: int, tile: int = 320) -> np.ndarra
     K = wu.shape[0]
     total = None
     for s in range(S):
-        rows = [k for k in range(K) if (k // tile) % S == s]
+        rows = kshard_rows(K, S, s, tile, block)
         if not rows:                                # K 不足 S 块时这一段没有数据,不参与求和
             continue
         part = ((xu[:, rows] @ wu[rows]).astype(np.float64) * sh).astype(np.float32)
@@ -157,7 +164,8 @@ def kshard_headroom(S: int) -> float:
     return float(2 ** max(0, (S - 1).bit_length()))
 
 
-def kshard_out(x, fx: str, w, fw: str, S: int, scale, relu: bool, fo: str, pf: str, tile: int = 320) -> np.ndarray:
+def kshard_out(x, fx: str, w, fw: str, S: int, scale, relu: bool, fo: str, pf: str, tile: int = 320,
+               block: int = 0) -> np.ndarray:
     """行切分、部分和用低精度传输:每段 v_s = 精确部分和 × scale(scale 是标量或逐通道向量),编码成 pf
     (先除以 H = kshard_headroom(S) 防饱和;e4m3x2 两个字节平面 / e4m3 一个),解码后乘回 H、按段的顺序用 float32 相加,
     最后 relu、编码成输出格式。"""
@@ -167,7 +175,7 @@ def kshard_out(x, fx: str, w, fw: str, S: int, scale, relu: bool, fo: str, pf: s
     H = kshard_headroom(S)
     total = None
     for s in range(S):
-        rows = [k for k in range(wu.shape[0]) if (k // tile) % S == s]
+        rows = kshard_rows(wu.shape[0], S, s, tile, block)
         if not rows:
             continue
         v = (xu[:, rows] @ wu[rows]).astype(np.float64) * sh * sc
@@ -513,6 +521,16 @@ SQ_FMT, SQ_SCALE = "e4m3", 448.0
 def sq_fp(x, fa: str) -> np.ndarray:
     v = decode(x, fa)
     return encode(v * v / SQ_SCALE, SQ_FMT)
+
+
+def rms_rvec(x, scale_in, eps, fa: str = "i8") -> np.ndarray:
+    """tsp.rms_r:每行一个 r(float32),与 RMSNorm 用的完全相同。"""
+    D = x.shape[1]
+    if fa == "i8":
+        ms = (np.asarray(x, np.int64) ** 2).sum(axis=1)
+    else:
+        ms = decode(sq_fp(x, fa), SQ_FMT).sum(axis=1) * SQ_SCALE
+    return rms_r(ms, D, scale_in, eps)
 
 
 def rmsnorm(x, w, scale_in, scale_out, eps, fa: str = "i8", fo: str = "i8") -> np.ndarray:

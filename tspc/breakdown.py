@@ -12,7 +12,7 @@ UNIT_CAT = {"tsp.install": "装权重", "tsp.install4": "装权重", "tsp.activa
             "tsp.read": "SRAM 读写", "tsp.read_ind": "SRAM 读写", "tsp.write": "写回 SRAM",
             "tsp.send": "芯片间链路", "tsp.recv": "芯片间链路",
             "tsp.tload": "SXM", "tsp.temit": "SXM", "tsp.perm": "SXM"}
-OP_NAME = {"matmul": "矩阵乘", "attn": "注意力", "sattn": "稀疏注意力", "topk": "indexer", "norm": "RMSNorm",
+OP_NAME = {"matmul": "矩阵乘", "attn": "注意力", "sattn": "稀疏注意力", "topk": "indexer", "norm": "RMSNorm", "rmsr": "RMSNorm(r)",
            "add": "残差加", "lut": "查表激活", "mul": "逐元素乘", "rope": "RoPE", "shuffle": "列重排", "moe": "MoE",
            "gdn": "GatedDeltaNet", "conv": "短卷积"}
 WAIT = "等待(流水 / 横穿芯片 / 链路延迟)"
@@ -180,7 +180,7 @@ def critical_path(binary) -> dict:
         elif ins.op in ("tsp.matvec", "tsp.matvec_out"):
             plane_mv[(ch, a["plane"])] = i
             macc[(ch, a["plane"], a["slot"])] = i
-        elif ins.op == "tsp.vxm" and a.get("fn") in _VACC_FNS:
+        elif ins.op == "tsp.vxm" and a.get("fn") in _VACC_FNS and "slot" in a:
             slot_last[(ch, a["slot"])] = i
         elif ins.op == "tsp.route":
             for j in range(a["k"]):

@@ -18,7 +18,7 @@ from xdsl.parser import Parser
 from . import numerics as nm
 from .dialect import (TSP, AddOp, AttentionOp, LutOp, MoeFfnOp, MulOp, ProgramOp, RequantOp, RequantPcOp,
                       RmsNormOp, RopeOp, ShuffleOp, Conv1dOp, GdnOp, SparseAttentionOp, TopkIndexOp, MatmulNvfp4Op,
-                      LayerNormOp)
+                      LayerNormOp, RmsROp, RequantROp)
 from xdsl.dialects.builtin import Float32Type
 
 from .lowering import LowerToISA, fmt_of
@@ -202,7 +202,11 @@ def _kshard_acc(o, env, F):
     if not isinstance(mm, MatmulOp):
         raise ValueError("k_shards 只能用在矩阵乘的输出上")
     x, w = mm.inputs
-    return nm.matmul_kshards(env[x], F(x), env[w], F(w), o.k_shards.value.data)
+    return nm.matmul_kshards(env[x], F(x), env[w], F(w), o.k_shards.value.data, block=_kblock(o))
+
+
+def _kblock(o):
+    return o.k_block.value.data if o.k_block is not None else 0
 
 
 def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
@@ -221,7 +225,7 @@ def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
             x, w = mm.inputs
             sc = o.scale.value.data if isinstance(o, RequantOp) else env[o.scales]
             env[o.res] = nm.kshard_out(env[x], F(x), env[w], F(w), o.k_shards.value.data, sc, o.relu is not None,
-                                       F(o.res), o.k_fmt.data)
+                                       F(o.res), o.k_fmt.data, block=_kblock(o))
         elif isinstance(o, RequantOp):
             acc = _kshard_acc(o, env, F) if o.k_shards is not None else env[o.inp]
             if o.bias is not None:
@@ -244,6 +248,14 @@ def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
         elif isinstance(o, RmsNormOp):
             env[o.res] = nm.rmsnorm(env[o.x], env[o.w], o.scale_in.value.data, o.scale_out.value.data,
                                     o.eps.value.data, F(o.x), F(o.res))
+        elif isinstance(o, RmsROp):
+            env[o.res] = nm.rms_rvec(env[o.x], o.scale_in.value.data, o.eps.value.data, F(o.x))
+        elif isinstance(o, RequantROp):
+            acc = np.asarray(env[o.inp], np.float64) * np.asarray(env[o.r], np.float32).astype(np.float64)[:, None]
+            if o.scales is not None:
+                env[o.res] = nm.requant_pc(acc, env[o.scales], o.relu is not None, F(o.res))
+            else:
+                env[o.res] = nm.requant(acc, o.scale.value.data, o.relu is not None, F(o.res))
         elif isinstance(o, LayerNormOp):
             env[o.res] = nm.layernorm(env[o.x], env[o.w], env[o.b], o.scale_in.value.data, o.scale_out.value.data,
                                       o.scale_b.value.data, o.eps.value.data, F(o.x), F(o.res))

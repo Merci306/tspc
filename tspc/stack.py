@@ -30,11 +30,13 @@ HEAD = 1 << 30
 
 # 允许逐层不同的标量属性:节点种类 -> {指令的 fn: {指令参数: 节点属性}}
 PATCH = {
-    "matmul": {"requant": {"scale": "scale"}, "requant_relu": {"scale": "scale"}, "prq": {"scale": "scale"}, "kstore": {"scale": "scale"},
+    "matmul": {"requant": {"scale": "scale"}, "requant_relu": {"scale": "scale"}, "requant_r": {"scale": "scale"},
+               "requant_r_relu": {"scale": "scale"}, "prq": {"scale": "scale"}, "kstore": {"scale": "scale"},
                "prq_relu": {"scale": "scale"}},
     "add": {"add2": {"scale": "scale_a", "scale_b": "scale_b"}},
     "mul": {"mul2": {"scale": "scale"}},
     "lut": {"lut": {"table": "table"}},
+    "rmsr": {"rms": {"scale": "scale_in", "scale_b": "eps"}},
     "norm": {"rms": {"scale": "scale_in", "scale_b": "eps"}, "rmsmul": {"scale": "scale_out"},
              "lnst": {"scale": "scale_in", "scale_b": "eps"}, "lnmul": {"scale": "scale_out", "scale_b": "scale_b"}},
     "attn": {"smax": {"scale": "scale_qk"}, "sexp": {"scale": "scale_qk"}, "anorm": {"scale": "scale_out"}},
@@ -62,6 +64,22 @@ PATCH_FN = {
     "conv": {fn: lambda op: {"fs": [op.scale_x.value.data, op.scale_w.value.data, op.scale_out.value.data,
                                     1.0 if op.silu is not None else 0.0]} for fn in ("conv", "cacc", "cfin")},
 }
+def _fused_add_args(op):
+    """残差加融进前面矩阵乘的输出:这条指令的各个标量 —— 加法的两个系数、哪个操作数是矩阵乘、relu、是否乘 r,
+    以及矩阵乘重量化的 scale(经加法的操作数找到那个重量化)。"""
+    from .dialect import RequantOp, RequantPcOp, RequantROp
+    rq_types = (RequantOp, RequantPcOp, RequantROp)
+    first = isinstance(op.a.owner, rq_types)
+    rq = (op.a if first else op.b).owner
+    out = {"fs": [op.scale_a.value.data, op.scale_b.value.data, float(first), float(rq.relu is not None),
+                  float(isinstance(rq, RequantROp))]}
+    sc = getattr(rq, "scale", None)
+    if sc is not None:
+        out["scale"] = sc.value.data
+    return out
+
+
+PATCH_FN["add"] = {fn: _fused_add_args for fn in ("rqadd", "koadd", "pqadd")}
 PATCHABLE.update({"gdn": {"scales"}, "conv": {"scale_x", "scale_w", "scale_out"}})
 
 
@@ -132,6 +150,11 @@ def plan(f) -> Plan:
             layer[n] = HEAD                      # 用到全局权重:末层 norm、lm_head ……
         else:
             layer[n] = max(srcs, default=-1)
+    for n in nodes:                              # rms_r(norm 融进矩阵乘)属于用它的矩阵乘所在的层
+        if n.kind == "rmsr":
+            user = next((m for m in nodes if getattr(m, "rr", None) is n.res), None)
+            if user is not None:
+                layer[n] = layer[user]
     ids = sorted({l for l in layer.values() if l != HEAD})
     if any(l < 0 for l in ids):
         raise NotStackable("第一层之前还有算子")
@@ -270,7 +293,7 @@ def profile(binary: Binary, t: Target, iface=frozenset()) -> Profile:
             ev(("mv", ch, a["plane"]), c)
             ev(("macc", ch, a["plane"], a["slot"]), c)
         elif op == "tsp.vxm":
-            if a["fn"] in _VACC_FNS:
+            if a["fn"] in _VACC_FNS and "slot" in a:
                 ev(("vslot", ch, a["slot"]), c)
             if a["fn"] == "gacc":
                 ev(("reg", ch, a["reg"]), c)

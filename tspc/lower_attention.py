@@ -66,6 +66,27 @@ def n_shards(op) -> int:
     return s.value.data if s is not None else 1
 
 
+def head_shards(op) -> int:
+    """按 head 切的组数(省略 = 1)。"""
+    s = getattr(op, "head_shards", None)
+    return s.value.data if s is not None else 1
+
+
+def head_chips(n, G):
+    if G > len(n.chips):
+        raise AttentionLoweringError(f"按 head 切成 {G} 组,但这一层只有 {len(n.chips)} 颗芯片")
+    return n.chips[:G]
+
+
+def head_group_cols(op, g, G):
+    """第 g 组 head 用到的列:(q 列区间, kv 列区间)。"""
+    H, hd = op.heads.value.data, op.head_dim.value.data
+    KVH = kv_ops(op)[4]
+    Hg, grp = H // G, H // KVH
+    h0 = g * Hg
+    return (h0 * hd, (h0 + Hg) * hd), ((h0 // grp) * hd, ((h0 + Hg - 1) // grp + 1) * hd)
+
+
 def attn_prefix(op) -> int:
     """稀疏注意力:排在最前面、经索引寄存器间接取的压缩行数 k。"""
     return list(op.sel.type.get_shape())[1] if isinstance(op, SparseAttentionOp) else 0
@@ -85,6 +106,22 @@ def attn_needs(L, n, t):
     q, kn, vn = L.acts[op.q], L.acts[kn_v], L.acts[vn_v]
     H, KVH, hd, Lc, B = attn_dims(op, q)
     KT = cdiv(KVH * hd, t.vl)
+    G = head_shards(op)
+    if G > 1:                                         # 按 head 切:第 g 组只要自己那几个 head 的 q 列、kv 列
+        V = t.vl
+        for g, c in enumerate(head_chips(n, G)):
+            (q0, q1), (k0, k1) = head_group_cols(op, g, G)
+            kts = [kt for kt in range(KT) if kt * V < k1 and (kt + 1) * V > k0]
+            sides = {t.plane_side(kt) for kt in kts}
+            for b in range(B):
+                for qt in range(q.T):
+                    if qt * V < q1 and (qt + 1) * V > q0:
+                        for s in sides:
+                            q.needs[(b, qt)].add((c, s))
+                for kt in kts:
+                    kn.needs[(b, kt)].add((c, t.plane_side(kt)))
+                    vn.needs[(b, kt)].add((c, t.plane_side(kt)))
+        return
     S = n_shards(op)
     chips = shard_chips(n, S)
     pre = attn_prefix(op)
@@ -141,9 +178,19 @@ def lower_attention(L, n):
     # K 与 V 是同一个张量(MLA 吸收形式:KV cache 每个位置只存一份潜向量,所有 head 共享)时只存一份
     alias = kc_v is vc_v and kn_v is vn_v
 
-    def core(c, plist, dest, lse_dest):
+    def core(c, plist, dest, lse_dest, hs=None, only=None):
         """在芯片 c 上对位置 plist(全局位置号)做两遍 softmax 注意力,结果投递到 dest。
-        lse_dest 不为 None 时,再把每个 query 的 lse = m + ln(Σe/127) 按 4 个字节平面投递出去(序列并行合并用)。"""
+        lse_dest 不为 None 时,再把每个 query 的 lse = m + ln(Σe/127) 按 4 个字节平面投递出去(序列并行合并用)。
+        hs = (h0, Hg):只算第 h0 ~ h0+Hg-1 个 head(按 head 切;须是整组 kv head),输出 tile 只含这些 head 的列,
+        只投递到 only 里的芯片。"""
+        h0, Hg = hs if hs is not None else (0, H)
+        J = B * Hg
+        QG = [(j0, min(J, j0 + V)) for j0 in range(0, J, V)]
+        if sparse:
+            QG = [(b * Hg, (b + 1) * Hg) for b in range(B)]
+        # 这组 head 用到的 kv 列(整组 kv head)落在哪几个 kv 分块里;每个分块占一个 MXM plane
+        kc0, kc1 = (h0 // grp) * hd, ((h0 + Hg - 1) // grp + 1) * hd
+        kts = [kt for kt in range(KT) if kt * V < kc1 and (kt + 1) * V > kc0]
         NLc = len(plist)
         NB = cdiv(NLc, V)
 
@@ -174,7 +221,7 @@ def lower_attention(L, n):
         cbase = {}
         if sparse and any(p < pre for p in plist):    # 压缩 cache:每个 kv 分块的所有行放在同一 slice 的连续地址上
             Sc = list(op.ck.type.get_shape())[0]
-            for kt in range(KT):
+            for kt in kts:
                 cbase[kt] = alloc.alloc(c, side(kt), n=Sc)
                 for r in range(Sc):
                     L.preload(c, cbase[kt][0], cbase[kt][1] + r, L.names[op.ck], (r, kt))
@@ -182,12 +229,12 @@ def lower_attention(L, n):
         for li, p in enumerate(plist):
             s, a = alloc.alloc(c, "W", avoid=avoid)
             mask_loc[(0, li)] = (s, a)
-            L.preload(c, s, a, mask_name, (p, 0), xform=f"maskT:{H}")
+            L.preload(c, s, a, mask_name, (p, 0), xform=f"maskT:{Hg}")
             used = {s}
             for g in range(1, len(QG)):              # query 超过 320 个时,每组一份 mask 的转置布局
                 mask_loc[(g, li)] = alloc.alloc(c, "W", avoid=avoid)
-                L.preload(c, *mask_loc[(g, li)], mask_name, (p, 0), xform=f"maskT:{H}:{QG[g][0]}")
-            for kt in range(KT):
+                L.preload(c, *mask_loc[(g, li)], mask_name, (p, 0), xform=f"maskT:{Hg}:{QG[g][0]}")
+            for kt in kts:
                 if p < pre:
                     krow[(li, kt)] = vrow[(li, kt)] = (cbase[kt][0], Ind(cbase[kt][1], 1, (reg0 + p) % t.n_idx_regs))
                 elif p < pre + Lc:
@@ -206,19 +253,21 @@ def lower_attention(L, n):
                     vrow[(li, kt)] = vn.loc[(c, side(kt), p - pre - Lc, kt)]
 
         def chunks_of(j):
-            g = (j % H) // grp
-            return [vt for vt in range(KT) if g * hd < (vt + 1) * V and (g + 1) * hd > vt * V]
+            g = (h0 + j % Hg) // grp
+            return [vt for vt in kts if g * hd < (vt + 1) * V and (g + 1) * hd > vt * V]
 
-        P1 = KT if KT < t.n_planes else 0           # 全 1 矩阵用空闲的 plane;kv 占满 4 个 plane 时借用 plane 0
+        free = [p_ for p_ in range(t.n_planes) if p_ not in kts]
+        P1 = free[0] if free else 0                 # 全 1 矩阵用空闲的 plane;kv 占满 4 个 plane 时借用 plane 0
         lbase = L.vslot
         L.vslot += J
         oj_loc = {}
         for gi, (j0, j1) in enumerate(QG):          # query 按 320 个一组:每组各自构造 q 权重、走两遍 softmax、做 AV
             # ---------- A. 构造 q 权重并装进 MXM ----------
-            for kt in range(KT):
+            for kt in kts:
                 u, first = sxm(kt), True
                 for j in range(j0, j1):
-                    b, h = divmod(j, H)
+                    b, hh = divmod(j, Hg)
+                    h = h0 + hh
                     g = h // grp
                     d0, d1 = max(0, kt * V - g * hd), min(hd, (kt + 1) * V - g * hd)
                     if d0 >= d1:
@@ -239,21 +288,21 @@ def lower_attention(L, n):
             if sparse:                               # 这组(第 gi 个 token)经自己那段索引寄存器取压缩行
                 for li, p in enumerate(plist):
                     if p < pre:
-                        for kt in range(KT):
+                        for kt in kts:
                             krow[(li, kt)] = vrow[(li, kt)] = (cbase[kt][0], Ind(cbase[kt][1], 1,
                                                                                (reg0 + gi * pre + p) % t.n_idx_regs))
             # ---------- B. softmax 两遍:smax 求最大值;sexp 产出未归一化的权重 e = rint(127·exp(z - m)) ----------
             slot = L.vslot
             L.vslot += 1
             pt_loc = {}
-            blocs = {li: distinct([krow[(li, kt)] for kt in range(KT)] + [mask_loc[(gi, li)]],
-                                  [side(kt) for kt in range(KT)] + ["W"]) for li in range(NLc)}
+            blocs = {li: distinct([krow[(li, kt)] for kt in kts] + [mask_loc[(gi, li)]],
+                                  [side(kt) for kt in kts] + ["W"]) for li in range(NLc)}
             for fn in ("smax", "sexp"):
                 for li in range(NLc):
                     locs = blocs[li]
-                    parts = [emit(MatvecOutOp(read(locs[kt]), kt, 0, True, V, chip=c, fmt=fk)).res for kt in range(KT)]
+                    parts = [emit(MatvecOutOp(read(locs[i]), kt, 0, True, V, chip=c, fmt=fk)).res for i, kt in enumerate(kts)]
                     ins = parts + [read(locs[-1])]
-                    kw = dict(scale=sqk, slot=slot, nparts=KT, masked=True, ush=ush_qk or None, first=(li == 0))
+                    kw = dict(scale=sqk, slot=slot, nparts=len(kts), masked=True, ush=ush_qk or None, first=(li == 0))
                     if fn == "sexp":
                         v = L.vxm(ins, "sexp", c, **kw)
                         pt_loc[li] = alloc.alloc(c, "W")
@@ -289,7 +338,7 @@ def lower_attention(L, n):
                         continue
                     ls = emit(MatvecOutOp(x, P1, j - j0, nb == 0, V, chip=c)).res
                     L.vxm([ls], "lsum", c, result=False, slot=lbase + j)
-            for vt in range(KT):
+            for vt in kts:
                 js = [j for j in range(j0, j1) if vt in chunks_of(j)]
                 for nb in range(NB):
                     for r in range(V):
@@ -321,8 +370,12 @@ def lower_attention(L, n):
                     if gl >= H * hd:
                         break
                     h, d = divmod(gl, hd)
+                    if not h0 <= h < h0 + Hg:                # 按 head 切:别的 head 的列留 0
+                        continue
                     kl = (h // grp) * hd + d
-                    srcs.setdefault((b * H + h, kl // V), {})[i] = kl % V
+                    srcs.setdefault((b * Hg + h - h0, kl // V), {})[i] = kl % V
+                if not srcs:
+                    continue
                 keys = sorted(srcs)
                 cap = t.sxm_perms_per_cycle
                 partial = None                       # 来源多于每拍置换数时分几轮:前几轮的部分和先写回 SRAM
@@ -342,8 +395,19 @@ def lower_attention(L, n):
                         partial = alloc.alloc(c, "W")
                         emit(WriteOp(L.vxm(perms, "sum", c), *partial, chip=c))
                         continue
-                    L.deliver(lambda perms=perms: L.vxm(perms, "sum", c), dest, b, ot, c)
+                    L.deliver(lambda perms=perms: L.vxm(perms, "sum", c), dest, b, ot, c, only)
 
+    G = head_shards(op)
+    if G > 1:                                         # 按 head 切:第 g 组 head 在 chips[g] 上对全部位置做注意力
+        if S > 1 or sparse:
+            raise AttentionLoweringError("按 head 切暂不能与序列并行 / 稀疏注意力同时用")
+        Hg = H // G
+        if H % G or Hg % grp:
+            raise AttentionLoweringError(f"按 head 切成 {G} 组:每组必须是整组 kv head(heads={H}, kv_heads={KVH})")
+        hchips = head_chips(n, G)
+        for g in range(G):
+            core(hchips[g], list(range(NL)), out, None, hs=(g * Hg, Hg), only={hchips[g]})
+        return
     if S == 1:
         core(n.chips[0], list(range(NL)), out, None)
         return

@@ -34,7 +34,7 @@ from .dialect import (
 )
 
 _VACC_FNS = ("gacc", "gout", "smax", "ssum", "sprob", "rms", "rmsmul",
-             "gdn_acc", "gdn_gate", "gdn_mix", "gdn_sq", "gdn_norm", "gdn_upd", "iacc", "ikey", "sexp", "lsum", "anorm", "lsep", "spm", "spw", "cacc", "cfin", "lnsx", "lnst", "lnmul", "accp", "accadd", "padd", "prq", "prq_relu", "fstore", "kstore", "kplane", "kadd", "kout", "kout_relu")     # 使用 VXM 累加器 slot 的函数
+             "gdn_acc", "gdn_gate", "gdn_mix", "gdn_sq", "gdn_norm", "gdn_upd", "iacc", "ikey", "sexp", "lsum", "anorm", "lsep", "spm", "spw", "cacc", "cfin", "lnsx", "lnst", "lnmul", "accp", "accadd", "padd", "prq", "prq_relu", "fstore", "kstore", "kplane", "kadd", "kout", "kout_relu", "requant_r", "requant_r_relu", "rqadd", "koadd", "pqadd")     # 使用 VXM 累加器 slot 的函数
 from .target import Target
 
 
@@ -188,7 +188,7 @@ class _Scheduler:
         if isinstance(op, VxmOp) and op.fn.data == "gacc":
             return max(self.vacc[(ch, op.slot.value.data)], self.regs[(ch, op.reg.value.data)]["route"]) + 1
         if isinstance(op, VxmOp) and op.fn.data in _VACC_FNS:
-            return self.vacc[(ch, op.slot.value.data)] + 1
+            return self.vacc[(ch, op.slot.value.data)] + 1 if op.slot is not None else 0
         if isinstance(op, TLoadOp):
             s = self.tr[(ch, op.unit.data)]
             # 块的第一行:等上一块全部读出;其余行:等本块第一行(它负责清零)
@@ -224,7 +224,8 @@ class _Scheduler:
             if op.slot is not None:
                 key = (ch, op.slot.value.data)
                 self.vacc[key] = max(self.vacc[key], c)
-        elif isinstance(op, VxmOp) and op.fn.data in _VACC_FNS:
+        elif (isinstance(op, VxmOp) and op.fn.data in _VACC_FNS and op.slot is not None
+              and op.fn.data not in ("requant_r", "requant_r_relu", "rqadd")):     # 这几个只读 r 的 slot
             key = (ch, op.slot.value.data)
             self.vacc[key] = max(self.vacc[key], c)
             if op.fn.data == "gacc":

@@ -310,21 +310,46 @@ class Simulator:
             return nm.plane16(r, a["part"])
         return r
 
+    def _requant(self, ch, a, opnd, relu, use_r, fo, sh, who, cycle):
+        """矩阵乘输出的重量化:opnd = [累加值, (bias 的 4 个字节平面), (逐通道 scale 的 4 个字节平面)]。"""
+        acc, rest = opnd[0].astype(np.int64), list(opnd[1:])
+        scales = None
+        if "pc" in a:                                # 逐通道 scale:最后 4 个字节平面拼回 float32
+            scales, rest = nm.float32_from_planes(rest[-4:]), rest[:-4]
+        if len(rest) == 4:                           # 带 bias:4 个字节平面拼回 int32
+            acc = acc + nm.int32_from_planes(rest)
+        acc = acc.astype(np.float64) * sh
+        if use_r:                                    # norm 融进矩阵乘:乘上本芯片 slot 里每个 token 的 r
+            st = self.attn.get((ch, a["slot"]))
+            if st is None or "r" not in st:
+                raise Hazard(f"{who} @ 第 {cycle} 拍: rms_r 的 r(slot {a['slot']})未就绪")
+            acc = acc * np.asarray(st["r"], np.float32).astype(np.float64)
+        if scales is not None:
+            return nm.requant_pc(acc, scales, relu, fo)
+        return nm.requant(acc, a["scale"], relu, fo)
+
     def _vxm_core(self, ch, a, opnd, who, cycle):
         fn = a["fn"]
         fa, fb, fo = a.get("fa", "i8"), a.get("fb", "i8"), a.get("fo", "i8")
         sh = 2.0 ** -a.get("ush", 0)                 # MXM 整数单位 -> 实数
-        if fn in ("requant", "requant_relu"):
-            acc, rest = opnd[0].astype(np.int64), list(opnd[1:])
-            scales = None
-            if "pc" in a:                            # 逐通道 scale:最后 4 个字节平面拼回 float32
-                scales, rest = nm.float32_from_planes(rest[-4:]), rest[:-4]
-            if len(rest) == 4:                       # 带 bias:4 个字节平面拼回 int32
-                acc = acc + nm.int32_from_planes(rest)
-            acc = acc.astype(np.float64) * sh
-            if scales is not None:
-                return nm.requant_pc(acc, scales, fn == "requant_relu", fo)
-            return nm.requant(acc, a["scale"], fn == "requant_relu", fo)
+        if fn in ("rqadd", "koadd", "pqadd"):         # 残差加融进矩阵乘输出:先按原样重量化(中间舍入不变),再加残差
+            sa, sb, first, relu, use_r = a["fs"][0], a["fs"][1], a["fs"][2] > 0, a["fs"][3] > 0, a["fs"][4] > 0
+            nr = 2 if fb == "e4m3x2" else 1
+            core, res = list(opnd[:-nr]), opnd[-nr:]
+            r = nm.pair16(*res) if nr == 2 else res[0]
+            if fn == "rqadd":
+                h = self._requant(ch, a, core, relu, use_r, fa, sh, who, cycle)
+            else:
+                acc = self.vacc[(ch, a["slot"])].astype(np.float64)
+                if fn == "koadd":
+                    h = nm.requant(acc, 1.0, relu, fa)
+                elif "pc" in a:
+                    h = nm.requant_pc(acc, nm.float32_from_planes(core[-4:]), relu, fa)
+                else:
+                    h = nm.requant(acc, a["scale"], relu, fa)
+            return nm.add2(h, r, sa, sb, fa, fb, fo) if first else nm.add2(r, h, sa, sb, fb, fa, fo)
+        if fn in ("requant", "requant_relu", "requant_r", "requant_r_relu"):
+            return self._requant(ch, a, opnd, fn.endswith("_relu"), fn in ("requant_r", "requant_r_relu"), fo, sh, who, cycle)
         if fn == "rope":
             return nm.rope_apply(*opnd, fa=fa, fo=fo)
         if fn == "sqf":

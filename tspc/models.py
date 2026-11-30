@@ -68,6 +68,8 @@ class LMConfig:
     row_shards: int = 0          # > 0:o_proj 与 down 按行切分(Megatron 式,k_shards),部分和一跳 all-reduce
     row_o: bool = True           # 行切分时 o_proj 也切(False:只切 FFN 的 down)
     row_fmt: str = ""            # 行切分部分和的传输格式:"" = float32;"e4m3x2" / "e4m3"
+    head_shards: int = 1         # > 1:注意力按 head 切到 stage 的各芯片(QKV 谁要谁算,o_proj 按 head 组行切分)
+    fold_norm: bool = False      # RMSNorm 融进后面的矩阵乘:权重折进 W(W' = diag(w)·W),r = 1/rms 在输出重量化时乘上
 
     @property
     def kvd(self):
@@ -89,14 +91,28 @@ def lm_text(cfg: LMConfig, N: int, n_layers: int | None = None) -> str:
         cnt[0] += 1
         return f"%{p}{cnt[0]}"
 
-    def mm(x, K, w, Nn, scale=6e-4, ks=0):
+    def mm(x, K, w, Nn, scale=6e-4, ks=0, kb=0):
         e, z, a, y = fresh("e"), fresh("z"), fresh("a"), fresh("y")
         body.extend([
             f"  {e} = tensor.empty() : {T(Nn, 'i32')}",
             f"  {z} = linalg.fill ins(%c0 : i32) outs({e} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",
             f"  {a} = linalg.matmul ins({x}, {w} : {T(K)}, tensor<{K}x{Nn}xi8>) outs({z} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",
-            f'  {y} = "tsp.requant"({a}) <{{scale = {scale:.6e} : f64{f", k_shards = {ks} : i64" if ks else ""}{f", k_fmt = \"{cfg.row_fmt}\"" if ks and cfg.row_fmt else ""}}}> : ({T(Nn, "i32")}) -> {T(Nn)}'])
+            f'  {y} = "tsp.requant"({a}) <{{scale = {scale:.6e} : f64{f", k_shards = {ks} : i64" if ks else ""}{f", k_block = {kb} : i64" if kb else ""}{f", k_fmt = \"{cfg.row_fmt}\"" if ks and cfg.row_fmt else ""}}}> : ({T(Nn, "i32")}) -> {T(Nn)}'])
         return y
+
+    def mm_r(x, K, w, Nn, r, scale=8e-4):
+        e, z, a, y = fresh("e"), fresh("z"), fresh("a"), fresh("y")
+        body.extend([
+            f"  {e} = tensor.empty() : {T(Nn, 'i32')}",
+            f"  {z} = linalg.fill ins(%c0 : i32) outs({e} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",
+            f"  {a} = linalg.matmul ins({x}, {w} : {T(K)}, tensor<{K}x{Nn}xi8>) outs({z} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",
+            f'  {y} = "tsp.requant_r"({a}, {r}) <{{scale = {scale:.6e} : f64}}> : ({T(Nn, "i32")}, tensor<{N}xf32>) -> {T(Nn)}'])
+        return y
+
+    def rms_r(x):
+        r = fresh("rr")
+        body.append(f'  {r} = "tsp.rms_r"({x}) <{{scale_in = 5.0e-02 : f64, eps = 1.0e-05 : f64}}> : ({T(d)}) -> tensor<{N}xf32>')
+        return r
 
     def norm(x, w):
         y = fresh("n")
@@ -116,16 +132,31 @@ def lm_text(cfg: LMConfig, N: int, n_layers: int | None = None) -> str:
                  f"%wv{P}: tensor<{d}x{kvd}xi8>", f"%kc{P}: tensor<{Lm}x{kvd}xi8>", f"%vc{P}: tensor<{Lm}x{kvd}xi8>",
                  f"%wo{P}: tensor<{H * hd}x{d}xi8>", f"%n2{P}: tensor<{d}xi8>", f"%wg{P}: tensor<{d}x{ffn}xi8>",
                  f"%wu{P}: tensor<{d}x{ffn}xi8>", f"%wd{P}: tensor<{ffn}x{d}xi8>"]
-        a = norm(h, f"%n1{P}")
-        q, k, v = mm(a, d, f"%wq{P}", H * hd), mm(a, d, f"%wk{P}", kvd), mm(a, d, f"%wv{P}", kvd)
+        if cfg.fold_norm:                             # norm 的权重已折进 QKV / gate、up 的权重
+            args = [a_ for a_ in args if not a_.startswith((f"%n1{P}:", f"%n2{P}:"))]
+        if cfg.fold_norm:                             # norm 融进矩阵乘:QKV 直接吃残差流 h,输出时乘 r
+            r1 = rms_r(h)
+            q, k, v = mm_r(h, d, f"%wq{P}", H * hd, r1), mm_r(h, d, f"%wk{P}", kvd, r1), mm_r(h, d, f"%wv{P}", kvd, r1)
+        else:
+            a = norm(h, f"%n1{P}")
+            q, k, v = mm(a, d, f"%wq{P}", H * hd), mm(a, d, f"%wk{P}", kvd), mm(a, d, f"%wv{P}", kvd)
         att = fresh("att")
         body.append(f'  {att} = "tsp.attention"({q}, %kc{P}, %vc{P}, {k}, {v}, %mask) <{{heads = {H} : i64, '
                     f'kv_heads = {KVH} : i64, head_dim = {hd} : i64, scale_qk = 5.0e-05 : f64, scale_out = 7.874e-03 : f64'
-                    f'{f", seq_shards = {cfg.attn_shards} : i64" if cfg.attn_shards > 1 else ""}}}> : '
+                    f'{f", seq_shards = {cfg.attn_shards} : i64" if cfg.attn_shards > 1 else ""}'
+                    f'{f", head_shards = {cfg.head_shards} : i64" if cfg.head_shards > 1 else ""}}}> : '
                     f'({T(H * hd)}, tensor<{Lm}x{kvd}xi8>, tensor<{Lm}x{kvd}xi8>, {T(kvd)}, {T(kvd)}, tensor<{N}x{Lm + N}xi8>) -> {T(H * hd)}')
-        h = add(h, mm(att, H * hd, f"%wo{P}", d, ks=cfg.row_shards if cfg.row_o else 0), cfg.res_scale[l % len(cfg.res_scale)])
-        f2 = norm(h, f"%n2{P}")
-        g, u = mm(f2, d, f"%wg{P}", ffn), mm(f2, d, f"%wu{P}", ffn)
+        if cfg.head_shards > 1:                       # 按 head 切:o_proj 按 head 组行切分(每段正好是本组的列)
+            o = mm(att, H * hd, f"%wo{P}", d, ks=cfg.head_shards, kb=H // cfg.head_shards * hd)
+        else:
+            o = mm(att, H * hd, f"%wo{P}", d, ks=cfg.row_shards if cfg.row_o else 0)
+        h = add(h, o, cfg.res_scale[l % len(cfg.res_scale)])
+        if cfg.fold_norm:
+            r2 = rms_r(h)
+            g, u = mm_r(h, d, f"%wg{P}", ffn, r2), mm_r(h, d, f"%wu{P}", ffn, r2)
+        else:
+            f2 = norm(h, f"%n2{P}")
+            g, u = mm(f2, d, f"%wg{P}", ffn), mm(f2, d, f"%wu{P}", ffn)
         sg, gu = fresh("sg"), fresh("gu")
         body.append(f'  {sg} = "tsp.lut"({g}) <{{table = array<i8: {silu}>}}> : ({T(ffn)}) -> {T(ffn)}')
         body.append(f'  {gu} = "tsp.mul"({sg}, {u}) <{{scale = 1.0e-02 : f64}}> : ({T(ffn)}, {T(ffn)}) -> {T(ffn)}')

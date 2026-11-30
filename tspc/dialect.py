@@ -96,6 +96,7 @@ class RequantOp(IRDLOperation):
     relu = opt_prop_def(UnitAttr)
     k_shards = opt_prop_def(IntegerAttr)  # 行切分(Megatron 式):见 numerics.matmul_kshards
     k_fmt = opt_prop_def(StringAttr)      # 行切分时各段部分和的传输格式:省略 = float32;e4m3x2 / e4m3 = 先乘 scale 再编码(见 numerics.kshard_out)
+    k_block = opt_prop_def(IntegerAttr)   # 行切分按连续的 k_block 行分段(第 s 段 = 第 s·k_block 行起;按 head 切的注意力之后用)
 
 
 @irdl_op_definition
@@ -108,6 +109,7 @@ class RequantPcOp(IRDLOperation):
     relu = opt_prop_def(UnitAttr)
     k_shards = opt_prop_def(IntegerAttr)
     k_fmt = opt_prop_def(StringAttr)
+    k_block = opt_prop_def(IntegerAttr)
 
 
 @irdl_op_definition
@@ -166,6 +168,30 @@ class RmsNormOp(IRDLOperation):
 
 
 @irdl_op_definition
+class RmsROp(IRDLOperation):
+    """RMSNorm 的统计量(norm 融进矩阵乘时用):r[b] = 1/sqrt(mean((x[b]·scale_in)²) + eps),float32 [B]。
+    norm 的权重 w 折进下一个矩阵乘的权重(W' = diag(w)·W),r 在那个矩阵乘的输出重量化时乘上(tsp.requant_r)。"""
+    name = "tsp.rms_r"
+    x = operand_def(TensorType)
+    res = result_def(TensorType)
+    scale_in = prop_def(FloatAttr)
+    eps = prop_def(FloatAttr)
+
+
+@irdl_op_definition
+class RequantROp(IRDLOperation):
+    """带每个 token 一个系数 r 的重量化(norm 融进矩阵乘):y[b, j] = encode(acc[b, j] · r[b] · s_j),
+    s_j = scales[j](给了逐通道 scale 时)否则 = scale;可选 relu。"""
+    name = "tsp.requant_r"
+    inp = operand_def(TensorType)
+    r = operand_def(TensorType)
+    scales = opt_operand_def(TensorType)
+    res = result_def(TensorType)
+    scale = opt_prop_def(FloatAttr)
+    relu = opt_prop_def(UnitAttr)
+
+
+@irdl_op_definition
 class LayerNormOp(IRDLOperation):
     """LayerNorm(语义见 numerics.layernorm):μ = mean(x),r = 1/sqrt(var(x·scale_in) + eps);
     y = encode((x − μ)·w·r·scale_out + b·scale_b),w、b 是 int8 [D](scale_out 含 s_x·s_w/s_y,scale_b = s_b/s_y)。
@@ -203,6 +229,7 @@ class AttentionOp(IRDLOperation):
     scale_qk = prop_def(FloatAttr)
     scale_out = prop_def(FloatAttr)
     seq_shards = opt_prop_def(IntegerAttr)    # 序列并行:位置分成几段、各段在一颗芯片上算,最后按 log-sum-exp 合并(省略 = 1)
+    head_shards = opt_prop_def(IntegerAttr)   # 按 head 切:heads 分成几组(每组整组 kv head)、各组在一颗芯片上对全部位置做注意力
 
 
 @irdl_op_definition
@@ -626,5 +653,5 @@ class RecvOp(_Isa):
 
 ISA_OPS = (ReadOp, ReadIndOp, WriteOp, InstallOp, Install4Op, ActivateOp, MatvecOp, MatvecOutOp, VxmOp,
            RouteOp, SendOp, RecvOp, TLoadOp, TEmitOp, PermOp)
-TSP = Dialect("tsp", [RequantOp, RequantPcOp, RopeOp, AddOp, LutOp, MulOp, RmsNormOp, LayerNormOp, AttentionOp, MatmulNvfp4Op, SparseAttentionOp, ShuffleOp, TopkIndexOp, Conv1dOp, GdnOp, MoeFfnOp,
+TSP = Dialect("tsp", [RequantOp, RequantPcOp, RmsROp, RequantROp, RopeOp, AddOp, LutOp, MulOp, RmsNormOp, LayerNormOp, AttentionOp, MatmulNvfp4Op, SparseAttentionOp, ShuffleOp, TopkIndexOp, Conv1dOp, GdnOp, MoeFfnOp,
                       ProgramOp, PreloadOp, OutputOp, *ISA_OPS], [LinkType])
