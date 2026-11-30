@@ -63,16 +63,17 @@ class LM:
 
     def reset(self):
         self.spec = self.io()
+        self.stateful = any(kind != "append" for _, kind, _, _ in self.spec)
         self.buf = {nm: np.zeros(shape, dt) for nm, _, shape, dt in self.spec}
         self.length = 0
         self.cycles = 0
         self.calls = 0
         self._lastN = 0
 
-    def program(self, N):
-        key = (id(self.m), self.L, N)
+    def program(self, N, parents=None):
+        key = (id(self.m), self.L, N, tuple(parents) if parents is not None else None)
         if key not in self.cache:
-            text = self.m.mlir(N, self.L)
+            text = self.m.mlir(N, self.L) if parents is None else self.m.mlir(N, self.L, parents=parents)
             self.cache[key] = (text, compile_mlir(text, self.t) if self.backend == "sim" else None)
         return self.cache[key]
 
@@ -81,7 +82,11 @@ class LM:
         visible[i]:token i 能看到的 cache 行(布尔数组),默认是前 length 行;
         positions:各 token 的位置(RoPE 用),默认 length, length+1, ……"""
         N, Lm = len(tokens), self.m.lmax
-        text, c = self.program(N)
+        # 带定长状态的模型做树式验证:GDN 的状态、短卷积的窗口要沿父节点走,程序按树的形状编译
+        parents = [a_[-2] if len(a_) > 1 else -1 for a_ in anc]
+        self._parents = parents
+        tree = self.stateful and parents != list(range(-1, N - 1))
+        text, c = self.program(N, parents if tree else None)
         mask = np.zeros((N, Lm + N), np.int8)
         for i in range(N):
             mask[i, :Lm] = (np.arange(Lm) < self.length) if visible is None else visible[i]
@@ -124,17 +129,19 @@ class LM:
                     if rows != list(range(self._lastN)):
                         raise NotImplementedError("程序只返回了最后的状态,不能部分回滚")
                     self.buf[nm] = st[0]
-                else:                                  # 程序返回每个 token 之后的状态:取最后一个被接受的 token 那份
-                    if rows != list(range(len(rows))):
-                        raise NotImplementedError("线性注意力的状态只能按前缀回滚(链式投机解码);树式需要按分支保存状态")
-                    self.buf[nm] = st[len(rows) - 1]
+                else:                                  # 程序返回每个节点之后的状态:取被接受路径末端节点那份
+                    par = getattr(self, "_parents", list(range(-1, len(st) - 1)))
+                    if any(par[r] != (rows[j - 1] if j else -1) for j, r in enumerate(rows)):
+                        raise ValueError(f"接受的行 {rows} 不是树里从根出发的一条路径")
+                    self.buf[nm] = st[rows[-1]]
             else:
                 self.buf[nm] = np.concatenate([self.buf[nm], new[nm][rows]])[-shape[0]:]
         self.length += len(rows)
 
-    def save(self):
-        """drafter 回滚用的快照:长度 + 定长状态 / 短卷积历史(KV cache 只靠长度回滚,多出的行由 mask 屏蔽)。"""
-        return self.length, {nm: self.buf[nm].copy() for nm, kind, *_ in self.spec if kind != "append"}
+    def save(self, full=False):
+        """drafter 回滚用的快照:长度 + 定长状态 / 短卷积历史(KV cache 只靠长度回滚,多出的行由 mask 屏蔽)。
+        full:连 KV cache 一起存(树式逐分支起草时,后一个分支会覆盖前一个分支写过的行)。"""
+        return self.length, {nm: self.buf[nm].copy() for nm, kind, *_ in self.spec if full or kind != "append"}
 
     def restore(self, snap):
         self.length, bufs = snap
@@ -236,11 +243,22 @@ def spec_tree(target: LM, drafter: LM, prompt, n_new, depth=4, width=2) -> RunRe
         base = drafter.length
         lg, kv = drafter.forward([last], [[0]])
         drafter.append(kv, [0])                        # 第 base 行 = last
-        top = list(np.argsort(-np.asarray(lg[0], np.int16), kind="stable")[:width])
+        top = list(np.argsort(-np.asarray(lg[0], np.float64), kind="stable")[:width])     # logits 已解码成实数
         branches = [[int(c)] for c in top]
         rows = [[] for _ in range(width)]                  # 各分支临时追加的 drafter cache 行
         node_kv = {}
-        for dpt in range(1, depth):
+        s1, snaps = drafter.save(full=drafter.stateful), []
+        if drafter.stateful:                               # drafter 带定长状态(GDN):各分支从同一个快照出发,逐个分支起草
+            for b in range(width):
+                drafter.restore(s1)
+                sn = []
+                for dpt in range(1, depth):
+                    lg, kv = drafter.forward([branches[b][-1]], [[0]])
+                    drafter.append(kv, [0])
+                    sn.append(drafter.save(full=True))     # 处理完本分支第 dpt-1 个 token 之后(连 KV cache)
+                    branches[b].append(argmax(lg[0]))
+                snaps.append(sn)
+        for dpt in range(1, depth if not drafter.stateful else 1):
             vis = []
             for b in range(width):
                 v = np.arange(drafter.m.lmax) <= base
@@ -274,9 +292,13 @@ def spec_tree(target: LM, drafter: LM, prompt, n_new, depth=4, width=2) -> RunRe
         prev = 0 if n == 0 else 1 + b * depth + n - 1
         new = branches[b][:n] + [preds[prev]]
         target.append(kv, [0] + [1 + b * depth + j for j in range(n)])
-        # drafter cache 重建:保留 last,再按顺序放回被接受节点的 k/v(最后一个节点若被接受需补算)
-        drafter.length = base + 1
-        drafter.append_rows([node_kv[(b, j)] for j in range(min(n, depth - 1))])
+        if drafter.stateful:                               # 回到“处理完 last 与被接受的 n 个节点”之后的快照
+            m_ = min(n, depth - 1)                         # n == depth 时最后一个节点没处理过,下面补算
+            drafter.restore(s1 if m_ == 0 else snaps[b][m_ - 1])
+        else:
+            # drafter cache 重建:保留 last,再按顺序放回被接受节点的 k/v(最后一个节点若被接受需补算)
+            drafter.length = base + 1
+            drafter.append_rows([node_kv[(b, j)] for j in range(min(n, depth - 1))])
         if n == depth:
             _, kv2 = drafter.forward([branches[b][-1]], [[0]])
             drafter.append(kv2, [0])

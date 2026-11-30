@@ -306,6 +306,7 @@ class Conv1dOp(IRDLOperation):
     scale_w = prop_def(FloatAttr)
     scale_out = prop_def(FloatAttr)
     silu = opt_prop_def(UnitAttr)
+    parents = opt_prop_def(DenseArrayBase)   # 树式投机解码:每个新 token 的父节点(-1 = 接在历史之后),窗口沿祖先链取
 
 
 @irdl_op_definition
@@ -334,6 +335,7 @@ class GdnOp(IRDLOperation):
     dk = prop_def(IntegerAttr)
     dv = prop_def(IntegerAttr)
     scales = prop_def(DenseArrayBase)    # f64:[s_q, s_k, s_v, s_a, s_b, s_z, s_w, s_o(o 的量化参考尺度), s_out, eps]
+    parents = opt_prop_def(DenseArrayBase)   # 树式投机解码:每个节点从父节点的状态继续递推(-1 = 输入状态);状态结果须是 [N·dk, H·dv]
 
 
 @irdl_op_definition

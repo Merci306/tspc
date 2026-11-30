@@ -75,3 +75,50 @@ def test_hybrid_chain_specdec(hyb):
     assert any(a < 4 for a in sd.accepted)                       # 出现过部分接受(状态真的回滚了)
     full = spec_chain(LM(qm, backend="ref"), LM(qm, backend="ref"), prompt, n, k=3)    # drafter = 目标模型:全部接受
     assert full.tokens == ref.tokens and all(a == 4 for a in full.accepted[:-1])
+
+
+def test_hybrid_tree_specdec(hyb):
+    """GDN 树式投机解码:目标模型按树验证(GDN 的状态、短卷积的窗口沿父节点走,每个节点一份状态),
+    取被接受路径末端节点的状态;drafter 含 GDN 时各分支从同一个快照出发逐个起草。输出与贪心逐 token 一致。"""
+    from tspc.specrun import spec_tree
+    S, W, qm = hyb
+    prompt, n = [1, 2, 3], 10
+    ref = greedy(LM(qm, backend="ref"), prompt, n)
+    sd = spec_tree(LM(qm, check=True), LM(qm, n_layers=1, check=True), prompt, n, depth=3, width=2)
+    assert sd.tokens == ref.tokens
+    full = spec_tree(LM(qm, backend="ref"), LM(qm, backend="ref"), prompt, n, depth=3, width=2)
+    assert full.tokens == ref.tokens and all(a == 4 for a in full.accepted[:-1])      # drafter = 目标:整条分支都接受
+
+
+def test_gdn_tree_matches_chain_paths():
+    """树式 GDN / 短卷积的参考实现:每个节点的输出与状态,等于沿它的祖先链单独做链式递推的结果。"""
+    import numpy as np
+    from tspc import numerics as nm
+    rng = np.random.default_rng(0)
+    H, KH, dk, dv, N = 2, 1, 8, 8, 5
+    parents = [-1, 0, 0, 1, 2]
+    f8 = lambda *s: nm.encode(rng.normal(0, 3, s), "e4m3")        # noqa: E731
+    q, k, z = f8(N, KH * dk), f8(N, KH * dk), f8(N, H * dv)
+    v, a, b = f8(N, H * dv), f8(N, H), f8(N, H)
+    st = rng.normal(0, 0.1, (dk, H * dv)).astype(np.float32)
+    alog, dtb = np.zeros(H, np.float32), np.zeros(H, np.float32)
+    w = np.full(dv, 100, np.int8)
+    sc = [0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.01, 0.5, 0.05, 1e-6]
+    fm = ["e4m3"] * 7
+    y, states = nm.gdn(q, k, v, a, b, z, st, alog, dtb, w, H, KH, dk, dv, sc, *fm, all_states=True, parents=parents)
+    for nd in range(N):
+        path = [nd]
+        while parents[path[-1]] >= 0:
+            path.append(parents[path[-1]])
+        path = path[::-1]
+        yc, sc_ = nm.gdn(q[path], k[path], v[path], a[path], b[path], z[path], st, alog, dtb, w, H, KH, dk, dv, sc, *fm)
+        assert np.array_equal(y[nd], yc[-1]) and np.array_equal(states[nd * dk:(nd + 1) * dk], sc_)
+    hist, cw = f8(3, 6), rng.integers(-100, 100, (4, 6), dtype=np.int8)
+    x = f8(N, 6)
+    out = nm.conv1d(x, hist, cw, 0.3, 0.01, 0.3, True, "e4m3", "e4m3", parents=parents)
+    for nd in range(N):
+        path = [nd]
+        while parents[path[-1]] >= 0:
+            path.append(parents[path[-1]])
+        oc = nm.conv1d(x[path[::-1]], hist, cw, 0.3, 0.01, 0.3, True, "e4m3", "e4m3")
+        assert np.array_equal(out[nd], oc[-1])

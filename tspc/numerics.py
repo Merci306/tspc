@@ -653,15 +653,27 @@ def conv_apply(rows, wrows, sx: float, sw: float, so: float, silu: bool, fa: str
     return conv_out(conv_acc(None, rows, wrows, sx, sw, fa), so, silu, fo)
 
 
-def conv1d(x, hist, w, sx, sw, so, silu, fa="i8", fo="i8"):
+def conv_window(n: int, K: int, parents=None) -> list:
+    """第 n 个新 token 的卷积窗口在 [hist(K-1 行) | x] 里的下标(从旧到新)。parents 给定时沿祖先链取,
+    祖先不够 K-1 个就用历史行补。"""
+    if parents is None:
+        return [n + t for t in range(K)]
+    path = [n]
+    while len(path) < K and parents[path[-1]] >= 0:
+        path.append(int(parents[path[-1]]))
+    m = K - len(path)
+    return [K - 1 - m + j for j in range(m)] + [K - 1 + p for p in reversed(path)]
+
+
+def conv1d(x, hist, w, sx, sw, so, silu, fa="i8", fo="i8", parents=None):
     xx = np.concatenate([np.asarray(hist), np.asarray(x)], 0)
     K = w.shape[0]
-    return np.stack([conv_apply([xx[n + t] for t in range(K)], [w[t] for t in range(K)], sx, sw, so, silu, fa, fo)
-                     for n in range(x.shape[0])])
+    return np.stack([conv_apply([xx[i] for i in conv_window(n, K, parents)], [w[t] for t in range(K)], sx, sw, so, silu,
+                                fa, fo) for n in range(x.shape[0])])
 
 
 def gdn(q, k, v, a, b, z, state, alog, dtb, w, H, KH, dk, dv, sc, fq="i8", fk="i8", fv="i8", fa="i8", fb="i8",
-        fz="i8", fo="i8", all_states=False):
+        fz="i8", fo="i8", all_states=False, parents=None):
     """tsp.gdn 的参考实现(按 token 依次递推),返回 (y [N, H·dv], 新状态 [dk, H·dv] float32)。
     all_states:返回每个 token 之后的状态,按 token 依次堆成 [N·dk, H·dv](投机解码按接受长度回滚用)。"""
     s_q, s_k, s_v, s_a, s_b, s_z, s_w, s_o, s_out, eps = sc
@@ -675,6 +687,8 @@ def gdn(q, k, v, a, b, z, state, alog, dtb, w, H, KH, dk, dv, sc, fq="i8", fk="i
     out = np.zeros((q.shape[0], lanes), np.int8)
     hist = []
     for n in range(q.shape[0]):
+        if parents is not None:                  # 树:从父节点的状态继续(-1 = 输入状态)
+            S = (np.asarray(state, F32) if parents[n] < 0 else hist[parents[n]]).copy()
         kb = [gdn_val(k[n][kl + i], fk, s_k) for i in range(dk)]
         qb = [gdn_val(q[n][kl + i], fq, s_q) for i in range(dk)]
         acc = None

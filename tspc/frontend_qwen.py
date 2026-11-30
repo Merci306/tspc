@@ -191,8 +191,10 @@ class QuantHybrid:
         ck, sk = rope_tables(positions, S.kv_heads, S.head_dim, S.theta)
         return {"x": x, "cos": cq, "sin": sq, "cosk": ck, "sink": sk}
 
-    def mlir(self, N: int, n_layers: int | None = None) -> str:
+    def mlir(self, N: int, n_layers: int | None = None, parents=None) -> str:
+        """parents:树式投机解码时每个新 token 的父节点(GDN 的状态、短卷积的窗口都沿父节点走);None = 链式。"""
         S, a, sc = self.S, self.act, self.sc
+        pa = f", parents = array<i64: {', '.join(map(str, parents))}>" if parents is not None else ""
         L = S.n_layers if n_layers is None else n_layers
         d, F, Vv, Lm, C = S.d, S.ffn, S.vocab, self.lmax, S.C
         H, KVH, hd, kvd = S.heads, S.kv_heads, S.head_dim, S.kvd
@@ -249,7 +251,7 @@ class QuantHybrid:
                 qkv = tag(f"qkv{l}", lin(an, d, f"qkv{P}", C))
                 cv = fresh("cv")
                 body.append(f'  {cv} = "tsp.conv1d"({qkv}, %cv{P}, %cw{P}) <{{scale_x = {a[f"qkv{l}"]:.10e} : f64, '
-                            f'scale_w = {sc[f"cw{P}"]:.10e} : f64, scale_out = {a[f"qkvc{l}"]:.10e} : f64, silu}}> : '
+                            f'scale_w = {sc[f"cw{P}"]:.10e} : f64, scale_out = {a[f"qkvc{l}"]:.10e} : f64, silu{pa}}}> : '
                             f'({T(C)}, tensor<{S.conv - 1}x{C}x{AT}>, tensor<{S.conv}x{C}xi8>) -> {T(C)}')
                 args += [f"%cv{P}: tensor<{S.conv - 1}x{C}x{AT}>", f"%cw{P}: tensor<{S.conv}x{C}xi8>"]
                 tag(f"qkvc{l}", cv)
@@ -260,7 +262,7 @@ class QuantHybrid:
                 scales = [s, s, s, a[f"ga{l}"], a[f"gb{l}"], a[f"z{l}"], sc[f"nw{P}"], a[f"o{l}"], a[f"y{l}"], S.eps]
                 body.append(f'  {y}, {st} = "tsp.gdn"({q}, {k}, {v}, {ga}, {gb}, {z}, %ss{P}, %alog{P}, %dtb{P}, %nw{P}) '
                             f'<{{heads = {S.hv} : i64, kv_heads = {S.hk} : i64, dk = {S.dk} : i64, dv = {S.dv} : i64, '
-                            f'scales = array<f64: {", ".join(f"{x:.10e}" for x in scales)}>}}> : '
+                            f'scales = array<f64: {", ".join(f"{x:.10e}" for x in scales)}>{pa}}}> : '
                             f'({T(KD)}, {T(KD)}, {T(VD)}, {T(S.hv)}, {T(S.hv)}, {T(VD)}, tensor<{S.dk}x{VD}xf32>, '
                             f'tensor<{S.hv}xf32>, tensor<{S.hv}xf32>, tensor<{S.dv}xi8>) -> ({T(VD)}, tensor<{N * S.dk}x{VD}xf32>)')   # 每个 token 之后的状态
                 args += [f"%ss{P}: tensor<{S.dk}x{VD}xf32>", f"%alog{P}: tensor<{S.hv}xf32>",

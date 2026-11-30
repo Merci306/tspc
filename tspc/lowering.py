@@ -29,7 +29,7 @@ from .dialect import (
 )
 from xdsl.dialects.builtin import BFloat16Type, Float8E4M3FNType, Float8E5M2Type
 
-from .numerics import KFMT_PLANES, NVFP4_BLOCK, SQ_FMT, UNIT_SHIFT, kshard_headroom, rope_partner, shard_ranges
+from .numerics import KFMT_PLANES, NVFP4_BLOCK, SQ_FMT, UNIT_SHIFT, conv_window, kshard_headroom, rope_partner, shard_ranges
 
 
 def kshard_tiles(K: int, S: int, s: int, V: int, block: int = 0) -> list:
@@ -1291,6 +1291,7 @@ class _Lowerer:
     def lower_conv(self, n):
         """因果深度卷积:输出第 b 行 = Σ_t xx[b+t]·w[t],xx = [hist(K-1 行) | x]。K 个输入行 + K 个权重行同拍进 VXM。"""
         V, c, op = self.V, n.chips[0], n.op
+        pars = [int(v) for v in op.parents.get_values()] if op.parents is not None else None
         x, out = self.acts[op.x], self.acts[n.res]
         K, C = _shape(op.w)
         T = cdiv(C, V)
@@ -1308,7 +1309,8 @@ class _Lowerer:
         G = max(1, self.t.vxm_alus // 2)               # 一条 VXM 指令最多 G 个抽头(每个抽头 2 个 ALU)
         for b in range(out.B):
             for tt in range(out.T):
-                rows = [hloc[(b + t, tt)] if b + t < K - 1 else x.loc[(c, "W", b + t - (K - 1), tt)] for t in range(K)]
+                win = conv_window(b, K, pars)              # 树式时沿祖先链取窗口
+                rows = [hloc[(i, tt)] if i < K - 1 else x.loc[(c, "W", i - (K - 1), tt)] for i in win]
 
                 def reads(t0, t1, rows=rows, tt=tt):
                     locs = self.distinct(c, rows[t0:t1] + [wloc[(t, tt)] for t in range(t0, t1)],
@@ -1370,9 +1372,18 @@ class _Lowerer:
         allst = _shape(op.state_out)[0] != dk
         if allst and _shape(op.state_out)[0] != out.B * dk:
             raise LoweringError(f"Gated DeltaNet:状态结果的行数应为 dk 或 N·dk,得到 {_shape(op.state_out)[0]}")
+        pars = [int(v) for v in op.parents.get_values()] if op.parents is not None else None
+        if pars is not None and not (allst or out.B == 1):
+            raise LoweringError("树式 Gated DeltaNet 的状态结果必须是 [N·dk, H·dv](每个节点一份)")
+        tree = pars is not None and out.B > 1
+
+        def src(bb, i, tt):                         # 第 bb 个节点递推前的状态行:链式 = 原地;树式 = 父节点的快照
+            if not tree or pars[bb] < 0:
+                return sloc[(i, tt)]
+            return snap[(pars[bb], i, tt)]
         snap = {}
-        if allst:
-            for bb in range(out.B - 1):
+        if allst or tree:
+            for bb in range(out.B if tree else out.B - 1):     # 树式:每个节点各一份快照,输入状态不动
                 for i in range(dk):
                     for tt in range(T):
                         used, snap[(bb, i, tt)] = set(), []
@@ -1420,7 +1431,7 @@ class _Lowerer:
                 for i in range(dk):
                     kb = self.bcast(c, kl, row_lanes(i))
                     qb = self.bcast(c, ql, row_lanes(i))
-                    sp = [self.emit(ReadOp(*l, V, chip=c)).res for l in sloc[(i, tt)]]
+                    sp = [self.emit(ReadOp(*l, V, chip=c)).res for l in src(bb, i, tt)]
                     self.vxm([kb, qb] + sp, "gdn_acc", c, result=False, slot=base, first=(i == 0), fa=fk, fb=fq,
                              fs=_farr([s_k, s_q]), alus=5)
                 ats, alanes = tiles_of(a, heads)
@@ -1442,16 +1453,20 @@ class _Lowerer:
                     fs=_farr([s_o, eps, float(dv), s_z, s_w, s_out]), alus=8), out, bb, tt, c)
                 for i in range(dk):
                     kb = self.bcast(c, kl, row_lanes(i))
-                    sp = [self.emit(ReadOp(*l, V, chip=c)).res for l in sloc[(i, tt)]]
+                    sp = [self.emit(ReadOp(*l, V, chip=c)).res for l in src(bb, i, tt)]
                     upd = self.emit(VxmOp([kb] + sp, "gdn_upd", vec(f32, V), chip=c, slot=base, fa=fk,
                                           fs=_farr([s_k]), alus=3)).res
+                    if tree:                           # 树式:只写本节点的快照
+                        for byte, (s_, a_) in enumerate(snap[(bb, i, tt)]):
+                            self.emit(WriteOp(upd, s_, a_, chip=c, byte=byte))
+                        continue
                     for byte, (s_, a_) in enumerate(sloc[(i, tt)]):
                         self.emit(WriteOp(upd, s_, a_, chip=c, byte=byte))
                     if allst and bb < out.B - 1:       # 中间状态:这一行再写一份到第 bb 个 token 的快照
                         for byte, (s_, a_) in enumerate(snap[(bb, i, tt)]):
                             self.emit(WriteOp(upd, s_, a_, chip=c, byte=byte))
         if allst:                                      # [N·dk, H·dv]:第 bb 个 token 之后的状态;最后一个就是原地更新的那份
-            locs_of = lambda bb, i, tt: snap[(bb, i, tt)] if bb < out.B - 1 else sloc[(i, tt)]     # noqa: E731
+            locs_of = lambda bb, i, tt: snap[(bb, i, tt)] if tree or bb < out.B - 1 else sloc[(i, tt)]     # noqa: E731
             self.extra_out[op.state_out] = [(c, s_, a_, (bb * dk + i, tt), byte, (out.B * dk, lanes))
                                             for bb in range(out.B) for i in range(dk) for tt in range(T)
                                             for byte, (s_, a_) in enumerate(locs_of(bb, i, tt))]

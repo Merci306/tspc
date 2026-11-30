@@ -205,6 +205,12 @@ def _kshard_acc(o, env, F):
     return nm.matmul_kshards(env[x], F(x), env[w], F(w), o.k_shards.value.data, block=_kblock(o))
 
 
+def _parents(o):
+    """树式投机解码:conv1d / gdn 上的父节点数组(省略 = 链式)。"""
+    p = getattr(o, "parents", None)
+    return [int(v) for v in p.get_values()] if p is not None else None
+
+
 def _kblock(o):
     return o.k_block.value.data if o.k_block is not None else 0
 
@@ -283,14 +289,14 @@ def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
             env[o.res] = np.stack(rows)
         elif isinstance(o, Conv1dOp):
             env[o.res] = nm.conv1d(env[o.x], env[o.hist], env[o.w], o.scale_x.value.data, o.scale_w.value.data,
-                                   o.scale_out.value.data, o.silu is not None, F(o.x), F(o.res))
+                                   o.scale_out.value.data, o.silu is not None, F(o.x), F(o.res), parents=_parents(o))
         elif isinstance(o, GdnOp):
             g = lambda x: getattr(o, x).value.data          # noqa: E731
             env[o.res], env[o.state_out] = nm.gdn(
                 *(env[getattr(o, x)] for x in ("q", "k", "v", "a", "b", "z", "state", "a_log", "dt_bias", "w")),
                 g("heads"), g("kv_heads"), g("dk"), g("dv"), [float(x) for x in o.scales.get_values()],
                 *(F(getattr(o, x)) for x in ("q", "k", "v", "a", "b", "z")), F(o.res),
-                all_states=list(o.state_out.type.get_shape())[0] != g("dk"))
+                all_states=list(o.state_out.type.get_shape())[0] != g("dk"), parents=_parents(o))
         elif isinstance(o, MoeFfnOp):
             env[o.res] = nm.moe_ffn(env[o.x], env[o.wg], env[o.w1], env[o.w2], o.k.value.data,
                                     o.scale_gate.value.data, o.scale1.value.data, o.scale2.value.data,
