@@ -609,8 +609,9 @@ def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: 
     info = {"layers": L, "period": p.period, "stages": stages, "offsets": offs, "head_offset": dh,
             "layer_cycles": prof_t.makespan, "template_instr": n_t, "boundary_instr": n_b,
             "head_instr": len(bin_h.instrs) if bin_h else 0, "template_s": t_tmpl, "total_s": time.time() - t0}
-    from .breakdown import breakdown
+    from .breakdown import breakdown, idle_gaps
     info["template_breakdown"] = breakdown(bin_t, prof_t.makespan, target.c2c_ser)
+    info["template_gaps"] = idle_gaps(bin_t, prof_t.makespan, target.c2c_ser)
     if bin_h is not None:
         info["head_breakdown"] = breakdown(bin_h, prof_h.makespan, target.c2c_ser)
     if not materialize:

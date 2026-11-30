@@ -424,11 +424,12 @@ class _Lowerer:
     def analyze_needs(self, nodes, rets):
         t = self.t
         for n in nodes:
-            if n.kind == "norm":                   # 一个 token 的所有 tile 都要在同一颗芯片的西侧
+            if n.kind == "norm":                   # 一个 token 的所有 tile 都要在同一颗芯片的西侧(每个副本各一份)
                 x = self.acts[n.ins[0]]
                 for b in range(x.B):
                     for tt in range(x.T):
-                        x.needs[(b, tt)].add((n.chips[0], "W"))
+                        for c in self.norm_replicas(n):
+                            x.needs[(b, tt)].add((c, "W"))
             if n.kind in ("conv", "gdn", "topk"):  # 激活输入都在西侧(gdn 的 q、k、a、b 经 SXM_W 广播)
                 for v in n.ins:
                     a = self.acts[v]
@@ -528,9 +529,10 @@ class _Lowerer:
                 op.properties["addr"] = _i(real[op.addr.value.data])
 
     # ---------------- 投递 ----------------
-    def deliver(self, make_vxm, act: Act, b, tt, p):
+    def deliver(self, make_vxm, act: Act, b, tt, p, only=None):
+        """把 (b, tt) 这个 tile 从芯片 p 送到它的所有需求位置;only 给定时只送到这些芯片(冗余计算的各副本各送各的)。"""
         t = self.t
-        need = act.needs[(b, tt)]
+        need = act.needs[(b, tt)] if only is None else {(c, s) for c, s in act.needs[(b, tt)] if c in only}
         by_dir = {-1: [], +1: []}
         for (c, side) in sorted(need):
             if c == p:
@@ -716,13 +718,17 @@ class _Lowerer:
         locs = self.distinct(c, locs, ["W"] * len(locs))
         return [self.emit(ReadOp(s, a, self.V, chip=c)).res for s, a in locs]
 
-    def deliver_parts(self, make, out, b, tt, c):
+    def wanted(self, out, b, tt, only):
+        """only 给定时:这个 tile 在 only 里的芯片上有没有需求(没有就不必算,免得读出的值没人用)。"""
+        return only is None or any(c in only for c, _ in out.needs[(b, out.tiles(tt)[0])])
+
+    def deliver_parts(self, make, out, b, tt, c, only=None):
         """输出 16 位时 hi、lo 各一条 VXM 指令(part = 0 / 1),分别投递到物理 tile tt 和 T1 + tt。"""
         if not out.x2:
-            self.deliver(lambda: make(None), out, b, tt, c)
+            self.deliver(lambda: make(None), out, b, tt, c, only)
             return
         for part in (0, 1):
-            self.deliver(lambda part=part: make(part), out, b, out.tiles(tt)[part], c)
+            self.deliver(lambda part=part: make(part), out, b, out.tiles(tt)[part], c, only)
 
     def lower_add(self, n):
         a, b_, out = self.acts[n.op.a], self.acts[n.op.b], self.acts[n.res]
@@ -784,13 +790,12 @@ class _Lowerer:
                 self.deliver(lambda rx=rx, xs=xs, rc=rc, rs=rs: self.vxm(
                     [rx, xs, rc, rs], "rope", c, fa=_f(fmt_of(n.op.x)), fo=_f(fmt_of(n.res))), out, b, tt, c)
 
-    def lower_layernorm(self, n):
+    def lower_layernorm(self, n, c, only=None):
         """LayerNorm:在 RMSNorm 的做法上再用全 1 矩阵求 Σx。
         int8:x² 的高低字节走 plane 0 / 1,x 本身走 plane 0 的另一个累加器 slot —— Σx、Σx² 都是精确整数;
         FP8:x²/SQ_SCALE 编码成 E4M3 走 plane 0,x 走 plane 1(按 FP8 整数单位精确累加)。
         μ 和 1/σ 存进 VXM slot,再逐 tile 算 (x − μ)·w·r·scale_out + b·scale_b。"""
         t, V, op = self.t, self.V, n.op
-        c = n.chips[0]
         x, out = self.acts[op.x], self.acts[n.res]
         if x.x2:
             raise LoweringError("LayerNorm 暂不支持 16 位输入")
@@ -837,20 +842,33 @@ class _Lowerer:
                         self.vxm(res, "lnst", c, result=False, slot=vs + b, scale=s_in, scale_b=eps, dim=D,
                                  fa=fa, ush=UNIT_SHIFT[SQ_FMT])
             for tt in range(T):
+                if not self.wanted(out, b, tt, only):
+                    continue
                 rxs = self.read_tiles(c, b, tt, [x])
                 rw = self.emit(ReadOp(*wloc[tt], V, chip=c)).res
                 rb = self.emit(ReadOp(*bloc[tt], V, chip=c)).res
                 self.deliver_parts(lambda part, rxs=rxs, rw=rw, rb=rb: self.vxm(
                     rxs + [rw, rb], "lnmul", c, slot=vs + b, scale=s_out, scale_b=s_b, fa=_f(fa), fo=_f(fo), part=part),
-                    out, b, tt, c)
+                    out, b, tt, c, only)
+
+    def norm_replicas(self, n):
+        """RMSNorm / LayerNorm 在 stage 的每颗芯片上各算一遍:输入照样要 all-gather 一跳,
+        但输出就在本地,省掉“算完再广播给各芯片的矩阵乘”那一跳链路(约 500 拍)。"""
+        return list(n.chips) if len(n.chips) > 1 else n.chips[:1]
 
     def lower_norm(self, n):
+        out = self.acts[n.res]
+        users = {c for need in out.needs.values() for c, _ in need}
+        reps = [c for c in self.norm_replicas(n) if c in users] or n.chips[:1]   # 只在用得到输出的芯片上算
+        extern = users - set(reps)
+        for i, c in enumerate(reps):
+            only = None if len(reps) == 1 else ({c} | extern if i == 0 else {c})
+            (self.lower_layernorm if isinstance(n.op, LayerNormOp) else self.lower_rmsnorm)(n, c, only)
+
+    def lower_rmsnorm(self, n, c, only=None):
         """RMSNorm:Σx² 用 MXM 的全 1 矩阵求和(结果自动广播到所有 lane)。x² 超出 int8,拆成高低两个字节,
         分别走 plane 0 / plane 1 同拍求和,VXM 精确拼回;1/rms 存在 VXM slot 里,再逐 tile 乘 x 和 w。"""
-        if isinstance(n.op, LayerNormOp):
-            return self.lower_layernorm(n)
         t, V = self.t, self.V
-        c = n.chips[0]
         x, out = self.acts[n.op.x], self.acts[n.res]
         D = _shape(n.op.x)[1]
         T = x.T1                                     # 逻辑 tile 数(16 位输入每个逻辑 tile 读 hi、lo 两个)
@@ -896,10 +914,12 @@ class _Lowerer:
                 ml = self.emit(MatvecOutOp(lo, 1, b, tt == 0, V, chip=c)).res
                 self.vxm([mh, ml], "rms", c, result=False, slot=vs + b, scale=s_in, scale_b=eps, dim=D, lanes=T * V)
             for tt in range(T):
+                if not self.wanted(out, b, tt, only):
+                    continue
                 rxs = self.read_tiles(c, b, tt, [x])
                 rw = self.emit(ReadOp(*wloc[tt], V, chip=c)).res
                 self.deliver_parts(lambda part, rxs=rxs, rw=rw: self.vxm(rxs + [rw], "rmsmul", c, slot=vs + b, scale=s_out,
-                                                                         fa=_f(fa), fo=_f(fo), part=part), out, b, tt, c)
+                                                                         fa=_f(fa), fo=_f(fo), part=part), out, b, tt, c, only)
 
     def lower_shuffle(self, n):
         """每个输出 tile:来源 tile 各经一次 SXM 置换(互不重叠的 lane),VXM 把它们相加(码字与 0 相加不变)。"""

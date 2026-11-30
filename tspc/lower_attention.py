@@ -348,9 +348,12 @@ def lower_attention(L, n):
         core(n.chips[0], list(range(NL)), out, None)
         return
 
-    # ---------- 序列并行:各段在自己的芯片上算,合并在第一颗芯片上 ----------
+    # ---------- 序列并行:各段在自己的芯片上算;合并在每颗要用输出的芯片上各做一遍 ----------
+    # (部分结果本来就要过一跳链路;各自合并之后输出就在本地,省掉“合并完再广播给 o_proj 各芯片”那一跳)
     chips = shard_chips(n, S)
-    c0 = chips[0]
+    users = {c for need in out.needs.values() for c, _ in need}
+    reps = [c for c in n.chips if c in users] or [chips[0]]
+    extern = users - set(reps)
     parts, lses = [], []
     for i, (lo, hi) in enumerate(shard_ranges(NL, S)):
         ci = chips[i]
@@ -358,51 +361,58 @@ def lower_attention(L, n):
         part.prod = (lambda ci: lambda tt: ci)(ci)
         for b in range(B):
             for ot in range(out.T):
-                part.needs[(b, ot)] = {(c0, "W")}
-                part.loc[(c0, "W", b, ot)] = alloc.alloc(c0, "W")
+                part.needs[(b, ot)] = {(r, "W") for r in reps}
+                for r in reps:
+                    part.loc[(r, "W", b, ot)] = alloc.alloc(r, "W")
         lse = Act(f"{out.name}_lse{i}", 4, J)
         lse.prod = part.prod
         for byte in range(4):
             for gi in range(len(QG)):                # 每组 query 一个 tile
-                lse.needs[(byte, gi)] = {(c0, "W")}
-                lse.loc[(c0, "W", byte, gi)] = alloc.alloc(c0, "W")
+                lse.needs[(byte, gi)] = {(r, "W") for r in reps}
+                for r in reps:
+                    lse.loc[(r, "W", byte, gi)] = alloc.alloc(r, "W")
         core(ci, list(range(lo, hi)), part, lse)
         parts.append(part)
         lses.append(lse)
-
-    def read0(loc):
-        return emit(ReadOp(*loc, V, chip=c0)).res
-
-    def dist0(locs):
-        return L.distinct(c0, locs, ["W"] * len(locs))
-
-    # 合并权重:M = max_i lse_i,s = Σ exp(lse_i - M),w_i = rint(127·exp(lse_i - M)/s)(每个 query 一个 lane,每组一个 tile)
-    wloc = {}
-    for gi in range(len(QG)):
-        slot = L.vslot
-        L.vslot += 1
-        locs = dist0([ls.loc[(c0, "W", byte, gi)] for ls in lses for byte in range(4)])
-        L.vxm([read0(l) for l in locs], "spm", c0, result=False, slot=slot, alus=min(3 * S, t.vxm_alus))
-        for i, ls in enumerate(lses):
-            locs = dist0([ls.loc[(c0, "W", byte, gi)] for byte in range(4)])
-            w = L.vxm([read0(l) for l in locs], "spw", c0, slot=slot, alus=3)
-            wloc[(i, gi)] = alloc.alloc(c0, "W")
-            emit(WriteOp(w, *wloc[(i, gi)], chip=c0))
     if S > t.sxm_perms_per_cycle:
         raise AttentionLoweringError(f"序列并行 {S} 段超过 SXM 每拍置换数")
-    for b in range(B):
-        for ot in range(out.T):
-            # 输出 lane (h, d) 用 query j = b·H + h 的权重:SXM 把权重从 lane j 广播过去
-            js = [b * H + (ot * V + i) // hd if ot * V + i < H * hd else -1 for i in range(V)]
-            gs = sorted({j // V for j in js if j >= 0})          # 这个输出 tile 用到哪几组 query 的权重
-            perm = [gs.index(j // V) * V + j % V if j >= 0 else -1 for j in js]
-            locs = dist0([parts[i].loc[(c0, "W", b, ot)] for i in range(S)] + [wloc[(i, g)] for i in range(S) for g in gs])
-            ys = [read0(l) for l in locs[:S]]
-            wl = locs[S:]
-            ws = [emit(PermOp([read0(l) for l in wl[i * len(gs):(i + 1) * len(gs)]], "SXM_W", _perm(perm), V,
-                               chip=c0)).res for i in range(S)]
-            # 合并只算一次、先写进 SRAM,再用廉价的 copy 投递(投递往东西两侧各要一条 VXM 指令,
-            # 合并本身占满 16 个 ALU,两份同拍会超过容量)
-            tmp = alloc.alloc(c0, "W")
-            emit(WriteOp(L.vxm(ys + ws, "spcomb", c0, fa=_f(fo), fo=_f(fo), alus=min(2 * S, t.vxm_alus)), *tmp, chip=c0))
-            L.deliver(lambda tmp=tmp: L.vxm([read0(tmp)], "copy", c0), out, b, ot, c0)
+
+    for ri, c0 in enumerate(reps):
+        only = ({c0} | extern) if ri == 0 else {c0}
+
+        def read0(loc, c0=c0):
+            return emit(ReadOp(*loc, V, chip=c0)).res
+
+        def dist0(locs, c0=c0):
+            return L.distinct(c0, locs, ["W"] * len(locs))
+
+        # 合并权重:M = max_i lse_i,s = Σ exp(lse_i - M),w_i = rint(127·exp(lse_i - M)/s)(每个 query 一个 lane,每组一个 tile)
+        wloc = {}
+        for gi in range(len(QG)):
+            slot = L.vslot
+            L.vslot += 1
+            locs = dist0([ls.loc[(c0, "W", byte, gi)] for ls in lses for byte in range(4)])
+            L.vxm([read0(l) for l in locs], "spm", c0, result=False, slot=slot, alus=min(3 * S, t.vxm_alus))
+            for i, ls in enumerate(lses):
+                locs = dist0([ls.loc[(c0, "W", byte, gi)] for byte in range(4)])
+                w = L.vxm([read0(l) for l in locs], "spw", c0, slot=slot, alus=3)
+                wloc[(i, gi)] = alloc.alloc(c0, "W")
+                emit(WriteOp(w, *wloc[(i, gi)], chip=c0))
+        for b in range(B):
+            for ot in range(out.T):
+                if not any(c in only for c, _ in out.needs[(b, ot)]):
+                    continue
+                # 输出 lane (h, d) 用 query j = b·H + h 的权重:SXM 把权重从 lane j 广播过去
+                js = [b * H + (ot * V + i) // hd if ot * V + i < H * hd else -1 for i in range(V)]
+                gs = sorted({j // V for j in js if j >= 0})          # 这个输出 tile 用到哪几组 query 的权重
+                perm = [gs.index(j // V) * V + j % V if j >= 0 else -1 for j in js]
+                locs = dist0([parts[i].loc[(c0, "W", b, ot)] for i in range(S)] + [wloc[(i, g)] for i in range(S) for g in gs])
+                ys = [read0(l) for l in locs[:S]]
+                wl = locs[S:]
+                ws = [emit(PermOp([read0(l) for l in wl[i * len(gs):(i + 1) * len(gs)]], "SXM_W", _perm(perm), V,
+                                   chip=c0)).res for i in range(S)]
+                # 合并只算一次、先写进 SRAM,再用廉价的 copy 投递(投递往东西两侧各要一条 VXM 指令,
+                # 合并本身占满 16 个 ALU,两份同拍会超过容量)
+                tmp = alloc.alloc(c0, "W")
+                emit(WriteOp(L.vxm(ys + ws, "spcomb", c0, fa=_f(fo), fo=_f(fo), alus=min(2 * S, t.vxm_alus)), *tmp, chip=c0))
+                L.deliver(lambda tmp=tmp, c0=c0: L.vxm([read0(tmp, c0)], "copy", c0), out, b, ot, c0, only)

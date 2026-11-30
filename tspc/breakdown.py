@@ -59,3 +59,35 @@ def format_breakdown(bd: dict, t=None, title: str = "") -> str:
         parts = [f"{k} {v / total * 100:.0f}%" for k, v in bd[key].items() if v / total >= 0.005]
         lines.append(f"  {label}:" + ",".join(parts))
     return "\n".join(lines)
+
+
+def idle_gaps(binary, makespan=None, ser: int = 20) -> dict:
+    """“等待”拆开看:每段空闲(一条指令都没在发射)由哪类指令结束 —— recv 结束的是链路延迟,
+    matvec / VXM 结束的是流水线延迟(数据横穿芯片、MXM 出结果)…… 返回 {结束它的指令类别 / 来源算子: 拍数}。"""
+    end = makespan if makespan is not None else max((i.cycle + 1 for i in binary.instrs), default=0)
+    busy = [False] * end
+    starts = defaultdict(list)
+    nodes = getattr(binary, "nodes", []) or []
+    for ins in binary.instrs:
+        dur = ser if ins.port in ("tx", "rx") else 1
+        for c in range(ins.cycle, min(end, ins.cycle + dur)):
+            busy[c] = True
+        starts[ins.cycle].append(ins)
+    acc = defaultdict(int)
+    c = 0
+    while c < end:
+        if busy[c]:
+            c += 1
+            continue
+        s = c
+        while c < end and not busy[c]:
+            c += 1
+        nxt = starts.get(c, [])
+        if not nxt:
+            acc["程序结尾"] += c - s
+            continue
+        pick = next((i for i in nxt if i.op == "tsp.recv"), nxt[0])
+        cat = "链路到达(recv)" if pick.op == "tsp.recv" else UNIT_CAT.get(pick.op, pick.op)
+        kind = nodes[pick.src] if pick.src is not None and pick.src < len(nodes) else "other"
+        acc[f"{cat} / {OP_NAME.get(kind, kind)}"] += c - s
+    return dict(sorted(acc.items(), key=lambda kv: -kv[1]))
