@@ -220,7 +220,7 @@ SXM:lane 置换(`tsp.perm`)+ 320×320 转置器(`tsp.tload` 写行、`tsp.temit`
 ## 实测结果
 
 ### 测试
-`pytest -q`:**207 个全部通过**(PyTorch 前端的测试在没装 torch 的环境里跳过),包括:
+`pytest -q`:**212 个全部通过**(PyTorch 前端与 FX 导入的测试需要 torch,没装时跳过),包括:
 - **注意力按 head 切**:组边界落在 tile 中间(相邻两组共用 q tile 与输出 tile)、整齐对齐、配 16 位 / FP8 部分和、多 token + 层模板复用 + 两个 stage,逐字节对拍;注意力数值与不切相同;
 - **norm 与残差加融进矩阵乘**:toy 模型(单芯片 / TP = 2 / TP = 4 + 按 head 切)、层模板复用、HF LLaMA(逐通道 scale)逐字节对拍;残差加融合在所有已有测试里自动生效、结果不变;
 - **行切分(Megatron 式)**:单芯片 / TP = 2 / TP = 4(含序列并行)/ 层模板复用 + 两个 stage 逐字节对拍;float32、16 位、FP8 三种部分和格式;逐通道 scale;与不切分的输出接近;
@@ -639,6 +639,15 @@ SXM:lane 置换(`tsp.perm`)+ 320×320 转置器(`tsp.tload` 写行、`tsp.temit`
 - **并行编译**(`driver.compile_many`,`LM.precompile()`):多进程同时编译各档程序。xDSL 的降级与调度是纯 Python,只有进程才能真正并行。12 层 d = 768 的模型,N = 1 / 2 / 4 / 8 / 16 五档:串行 90 s,5 个进程 57 s。瓶颈在最大的那一档。
 - **静态校验**(`driver.verify`):模拟器的只查时序模式,不做任何数值运算。值编号、stream 的时空点、端口容量、链路收发时刻、SRAM 读前已写、影子缓冲容量与激活的 tile、MXM 累加器先清零再累加,全部照常核对。比完整模拟快得多。提前一拍的 recv / matvec / VXM / write、按另一种链路延迟校验,都会被抓出来。
 - **OpInfo 式对拍**(`tests/test_opinfo.py`):每种算子一张样例表,按 格式(int8 / FP8 / 16 位)× 形状(整齐 / 带 padding / 多 tile)× 芯片数 展开成 63 个样例。每个样例要么与参考实现逐字节一致,要么在降级时报“不支持”;不支持的组合必须正好是表里列出的那些。第一次跑就抓到一个真 bug:FP8 输入带 int32 bias 的矩阵乘,模拟器把 bias 加在 MXM 的整数单位上(FP8 时一个单位是 2⁻⁹),而 IR 语义是加在实数累加值上。int8 输入时两者单位相同,所以以前没被发现。
+- **静态校验 8B 整张指令表**:Llama-3-8B(最佳组合:down 行切分 + norm 融合 + 残差加融合)完整展开成 5270 万条指令(编译 539 s),静态校验 130 s 全部通过,核对出 297678 拍 = 331 µs,与编译器算的完全一致,内存峰值 51.5 GB。以前大模型的拼接正确性只靠小模型的逐字节对拍间接保证,现在整张指令表直接校验过。
+- **HF 模型的 FX 规范化**(`frontend_fx.import_llama`):`torch.export` 抓出 ATen 级的计算图(HF 自带的 symbolic_trace 在 transformers 4.57 + torch 2.9 下已不能用),再按子图模式认结构,不依赖模块名、参数名:
+  - rsqrt(mean(pow(x, 2)) + eps) → 乘 x → 乘 w,认作 RMSNorm;
+  - 从注意力节点往回穿过 view / transpose / RoPE / repeat_kv,找到 q、k、v 投影;往前找到 o_proj;
+  - q、k 路径上的 neg + cat 是 RoPE 的 rotate_half,θ 由 inv_freq 拟合;
+  - silu(gate) × up → down 认作 SwiGLU;
+  - head 数、head_dim 从张量形状读。
+  
+  认出的结果整理成与手写前端相同的(形状, 权重),交给同一套量化和 MLIR 生成。llama-160m 的结果与手写前端逐元素相同。随机初始化的 GQA 小 LLaMA 与 HF 的 float 前向一致,量化后上模拟芯片逐字节对拍。带 bias 的投影(Qwen2)、带缩放的 RoPE(Llama 3)会明确报“不支持”,不会悄悄算错。
 
 ### 70B 级模型的单 token decode 估算
 batch=1,上下文 2048,int8 权重。注意力核心按 `tsp.attention` 的实现计时(对周期级模拟拟合),norm 的延迟未计入。
@@ -707,7 +716,7 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 387 tok/s;8 → 65
 - [x] 层模板复用(借鉴 torch_tpu):一层编译、多层盖章,段级调度让相邻层重叠
 - [x] 层模板复用扩展:跨流水线 stage(边界模板)、混合层型(周期 P)、不展开指令表的大模型编译;多跳路由
 - [x] 编译器核心提速 3.7×(属性对象缓存、端口占满时跳转);持久化编译缓存;Chrome / Perfetto 时间线
-- [x] 借鉴 torch_tpu:按 N 分桶 + 多进程并行编译;静态校验(只查时序的模拟);OpInfo 式对拍(63 个样例)
+- [x] 借鉴 torch_tpu:按 N 分桶 + 多进程并行编译;静态校验(只查时序的模拟);OpInfo 式对拍(63 个样例);HF 模型的 FX 规范化(torch.export + 子图模式识别)
 
 **算子与模型结构**
 - [x] 矩阵乘(int32 bias、逐通道重量化)、残差加、逐元素乘、查表激活、RMSNorm(全 1 矩阵求和)、LayerNorm(再求 Σx)、RoPE
@@ -768,9 +777,8 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 387 tok/s;8 → 65
 
 ### 路线图(按优先级)
 
-1. **HF 模型的 FX 规范化**(借鉴 torch_tpu 的最后一项):用 torch.fx 追踪 HF 模型,把 RMSNorm、RoPE、注意力(含 GQA 的 repeat_kv)、SwiGLU 这些子图规范化成 tsp 算子,不必为每种模型手写前端。
-2. **注意力按 head 切 × 序列并行的组合。** G 组 × S 段(G·S = tp),中等上下文时可能两头都占;按 head 切再配 LayerNorm / MoE 等其余算子。
-3. **块式 drafter(DFlash / DSpark 式)。** 一次前向出整块草稿,需要训练好的 drafter 权重;随机权重下的接受率没有意义。
+1. **注意力按 head 切 × 序列并行的组合。** G 组 × S 段(G·S = tp),中等上下文时可能两头都占;按 head 切再配 LayerNorm / MoE 等其余算子。
+2. **块式 drafter(DFlash / DSpark 式)。** 一次前向出整块草稿,需要训练好的 drafter 权重;随机权重下的接受率没有意义。
 
 ## 参考资料
 - Abts et al., *Think Fast: A Tensor Streaming Processor (TSP) for Accelerating Deep Learning Workloads*, ISCA 2020
