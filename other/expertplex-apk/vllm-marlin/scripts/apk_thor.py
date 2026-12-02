@@ -15,8 +15,8 @@ import sys
 import torch
 
 # ── 路径 ─────────────────────────────────────────────────────────────────
-PROD_SO = '/home/user/apk_thor_build/build/apk_moe_prod_sm110.so'  # pinned mapped flag 工具
-APK_SO  = '/home/user/apk_thor_build/build/_moe_C_apk_sm110.so'   # tile 级 kernel
+PROD_SO = os.path.expanduser('~/apk_thor_build/build/apk_moe_prod_sm110.so')  # pinned mapped flag 工具
+APK_SO  = os.path.expanduser('~/apk_thor_build/build/_moe_C_apk_sm110.so')   # tile 级 kernel
 
 # ── APKController：管理 pinned mapped flag ────────────────────────────────
 class APKControllerThor:

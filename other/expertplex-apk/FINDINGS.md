@@ -1,6 +1,6 @@
 # ExpertPlex APK 移植到 RTX 5090 (sm_120) — 实测结论
 
-日期 2026-08-12 · 论文 arXiv 2607.18002 · 机器 RTX 5090 (sm_120, 170 SM, CUDA 13.2)
+日期 2026-08-12 · 论文 arXiv 2607.18002 · RTX 5090 (sm_120, 170 SM, CUDA 13.2)
 源码 `~/claude_fa_test/apk/{p1_caps.cu, p2_apk.cu}`
 
 ---
@@ -128,7 +128,7 @@ APK decode op (16 tiles) 在持续 prefill 下完成:
 
 ## 四、诚实的边界:哪些做不了
 
-三台/四台机器的现实:
+可用的四种硬件及其限制:
 - 5090 sm_120 · 单卡 · 无 IB
 - Thor sm_110 · 单卡 · 无 IB · 统一内存
 - Orin sm_87 · 单卡 · 无 IB · **Ampere,无 cluster/DSMEM/TMA**
@@ -545,7 +545,7 @@ GPU 是**先广度铺满所有 SM 再回填第二轮**。另外 `grid=504` 实�
 
 ## 七、可复现产物
 
-RTX 5090 上的目录 `~/claude_fa_test/apk/`:
+源码见本目录的 `microbench/`(运行日志未上传):
 - `p1_caps.cu`     — 能力矩阵探测(纯 PTX,可移植到 sm_110/sm_87/sm_86)
 - `p2_apk.cu`      — APK 原型 + 优先级流/满载对抗基线
 - `p3_apk_opt.cu`  — 加两个优化的变体消融版

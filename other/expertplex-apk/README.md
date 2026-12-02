@@ -5,7 +5,7 @@
 - 实测结论和被否证的假设见 [`FINDINGS.md`](FINDINGS.md)（2026-08 写于 5090，第八节是 Thor 的跨架构实测）。
 - 把抢占接进 CUTLASS 持久 kernel 的设计和约束见 [`INTEGRATION.md`](INTEGRATION.md)。
 - 这里只收源代码和文档。编译出的可执行文件、`.o` / `.so`、运行日志都没有上传；Marlin 的生成文件（`sm*_kernel_*.cu`、`kernel_selector.h`）由 `generate_kernels.py` 重新生成。
-- `FINDINGS.md` 里的服务器 IP 已替换为机器名，一处本机路径已删去，其余内容未改。
+- 服务器 IP、用户名和本机路径已全部删去（脚本里的路径改成了 `~/...`），其余内容未改。
 
 ## 目录
 
@@ -64,4 +64,4 @@
 
 - Marlin 代码来自 vLLM，原文件头的 Apache-2.0 许可声明保留不变。
 - 当时编译 `_moe_C_apk_sm110.so` 的命令没有保存下来。需要重建时，先在 `marlin_moe_wna16/` 里运行 `generate_kernels.py` 生成各 `sm80_kernel_*.cu` 和 `kernel_selector.h`，再与 `ops.cu` 一起按 vLLM 的方式编译。
-- 脚本里写死了 Thor 上的路径（`/home/user/...` 下的 `.so`、模型目录和 `~/.local` 的 site-packages），换机器要改。
+- 脚本假设文件在 home 目录下的固定位置（`~/apk_thor_build/` 下的 `.so`、`~/models/` 下的模型、`~/.local` 的 site-packages），换机器要改。

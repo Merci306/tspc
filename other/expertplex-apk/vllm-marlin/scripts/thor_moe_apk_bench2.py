@@ -4,7 +4,7 @@ Measures baseline (flag=0) vs preempted (flag=1) MoE layer latency.
 Model shape: Qwen1.5-MoE-A2.7B-Chat (H=2048, I=1408, E=60, top-4)
 """
 import sys, os, ctypes, time, statistics
-sys.path.insert(0, '/home/user/.local/lib/python3.12/site-packages')
+sys.path.insert(0, os.path.expanduser('~/.local/lib/python3.12/site-packages'))
 os.environ['VLLM_ENABLE_V1_MULTIPROCESSING'] = '0'
 os.environ['CUDA_VISIBLE_DEVICES'] = '0'
 
@@ -14,7 +14,7 @@ print(f'device: {torch.cuda.get_device_name(0)}')
 
 # 1. Load vLLM ops, then APK override
 import vllm._custom_ops as vops
-APK_SO = '/home/user/apk_thor_build/build/_moe_C_apk_sm110.so'
+APK_SO = os.path.expanduser('~/apk_thor_build/build/_moe_C_apk_sm110.so')
 torch.ops.load_library(APK_SO)
 apk_lib = ctypes.CDLL(APK_SO)
 apk_lib.apk_set_marlin_preempt.argtypes = [ctypes.c_longlong, ctypes.c_int]

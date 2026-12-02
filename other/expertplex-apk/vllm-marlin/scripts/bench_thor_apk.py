@@ -9,12 +9,12 @@ import os, sys, ctypes, time, statistics
 os.environ['VLLM_ENABLE_V1_MULTIPROCESSING'] = '0'
 os.environ['VLLM_TORCH_COMPILE_LEVEL'] = '0'
 
-sys.path.insert(0, '/home/user/apk_thor_build')
+sys.path.insert(0, os.path.expanduser('~/apk_thor_build'))
 import torch
 
-MODEL_DIR = '/home/user/models/Qwen1.5-MoE-A2.7B-Chat'
-APK_SO    = '/home/user/apk_thor_build/build/_moe_C_apk_sm110.so'
-PROD_SO   = '/home/user/apk_thor_build/apk_moe_prod_sm110.so'  # 如果存在
+MODEL_DIR = os.path.expanduser('~/models/Qwen1.5-MoE-A2.7B-Chat')
+APK_SO    = os.path.expanduser('~/apk_thor_build/build/_moe_C_apk_sm110.so')
+PROD_SO   = os.path.expanduser('~/apk_thor_build/apk_moe_prod_sm110.so')  # 如果存在
 
 # ── Part 1: 信号延迟（pinned mapped 或 fallback）──────────────────────────
 print('=== Part 1: Signal Latency ===')

@@ -1,10 +1,10 @@
 """Thor APK speedup vs model size / K-dimension sweep."""
 import sys, os, ctypes, time
-sys.path.insert(0, '/home/user/.local/lib/python3.12/site-packages')
+sys.path.insert(0, os.path.expanduser('~/.local/lib/python3.12/site-packages'))
 os.environ['VLLM_ENABLE_V1_MULTIPROCESSING'] = '0'
 import torch, vllm._custom_ops as vops
 
-APK_SO = '/home/user/apk_thor_build/build/_moe_C_apk_sm110.so'
+APK_SO = os.path.expanduser('~/apk_thor_build/build/_moe_C_apk_sm110.so')
 torch.ops.load_library(APK_SO)
 apk_lib = ctypes.CDLL(APK_SO)
 apk_lib.apk_set_marlin_preempt.argtypes = [ctypes.c_longlong, ctypes.c_int]

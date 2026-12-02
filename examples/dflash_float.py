@@ -6,7 +6,7 @@ drafter 按官方 modeling_dflash.py 的语义自己实现(只读权重文件,�
   * 目标模型因果验证整块,按前缀接受
 用法(GPU,需要 torch 与 transformers):python examples/dflash_float.py
 """
-import glob, sys, time
+import glob, os, sys, time
 import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file
@@ -14,7 +14,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from transformers.cache_utils import DynamicCache
 
 dev, dt = "cuda:0", torch.bfloat16
-P = glob.glob("/home/user/.cache/huggingface/hub/models--z-lab--Qwen3-8B-DFlash-b16/snapshots/*/model.safetensors")[0]
+P = glob.glob(os.path.expanduser("~/.cache/huggingface/hub/models--z-lab--Qwen3-8B-DFlash-b16/snapshots/*/model.safetensors"))[0]
 Wd = {k: v.to(dev, dt) for k, v in load_file(P).items()}
 NL, H, KVH, HD, EPS, THETA, BS, MASK = 5, 32, 8, 128, 1e-6, 1e6, 16, 151669
 LAYERS = [1, 9, 17, 25, 33]
