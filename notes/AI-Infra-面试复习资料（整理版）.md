@@ -4,6 +4,7 @@
 >
 > - 正文按技术方向分章，每场面试保留原稿可识别的公司、轮次和问题。
 > - 题目下的「原文要点 / 原文示例」来自面经原作者；「详解 / 参考要点」为整理补充。
+> - 同一考点只在一处详细展开（下表「主讲」一列），其他场次只给要点并注明"详见 x.x"，避免重复。
 > - 性能数字均为原作者的示例，需结合硬件、框架版本和测试条件理解。面试中只讲自己真正做过、经得起追问的内容。
 
 ## 目录
@@ -43,26 +44,38 @@
 
 ## 高频考点交叉索引
 
-同一考点在多家面试中反复出现，复习时可以按考点串读：
+同一考点在多家面试中反复出现，复习时可以按考点串读：先读「主讲」位置的完整讲解，再看其他场次的问法。
 
-| 考点 | 出现位置 |
-|---|---|
-| MLIR：Dialect、Pass、Pattern、Lowering | 1.1 Q1–Q2、1.3、1.4 |
-| 算子融合与拆分 | 1.1 Q3、2.6 |
-| 量化：PTQ / QAT、混合精度、W4A16、FP8 / MXFP / NVFP4 | 1.1 Q4、1.4、1.5、1.6 Q4–Q5、2.1、2.2、3.7、4.2 |
-| GEMM 分块、边界处理、GEMV | 1.6 Q1–Q2、2.1、2.3 |
-| Shared Memory Bank Conflict（Padding / Swizzle / 统计） | 1.6 Q3、2.4、2.5 手撕、2.6 |
-| Ampere → Hopper → Blackwell（TMA、WGMMA、TMEM、UMMA） | 2.2、2.4、2.6、3.5 |
-| FlashAttention、Online Softmax、LSE 合并 | 1.6 Q6–Q7、2.2、2.4（FA1–FA4）、2.5（FA3）、3.2、3.4 |
-| KV Cache、PagedAttention、Prefix / Radix Cache、多级缓存 | 2.1、3.1、3.3、3.7、3.8 |
-| PD 分离、路由、调度、投机解码 | 3.2、3.3、3.5、4.3 |
-| 并行策略：TP / SP / CP / EP / PP / DP、FSDP / ZeRO | 1.2、2.2、2.5、3.2、3.3、3.7、4.1、4.2、4.3 |
-| MLA、稀疏注意力、线性注意力 | 3.2、3.4、第 5 章 |
-| 性能分析方法：Roofline、nsys / ncu、MFU | 1.1 Q10、2.3、2.4、3.7 |
-| ML 基础：正则、Dropout、BERT、双塔检索、手写 backprop | 1.2 |
-| 长上下文：RoPE 外推、Ring / Ulysses、attention sink | 2.2、3.7、4.4 Q2 / Q10 |
-| 训练算法：RLHF（PPO / DPO）、MoE 路由稳定性、Scaling Law | 4.4 |
-| 端侧部署：ONNX 导出、RKNN、MCU | 1.1、1.5 |
+| 考点 | 主讲 | 其他出现 |
+|---|---|---|
+| MLIR：Dialect、Pass、Pattern、Lowering | 1.1 Q1–Q2 | 1.3、1.4 |
+| 算子融合与拆分 | 1.1 Q3 | 2.6 |
+| 量化基础：公式、粒度、校准、PTQ / QAT | 1.6 Q4 | 1.4、1.5、4.2 |
+| 量化掉点修复、敏感度分析、混合精度 | 1.1 Q4 | 1.5、1.6 Q5、2.1 |
+| 低比特格式：W4A16、FP8、MXFP、NVFP4 | 3.7 格式表 | 2.1、2.2、3.5 |
+| GPTQ / AWQ / SmoothQuant | 4.4 Q8 | 3.8 |
+| GEMM 分块、边界处理 | 1.6 Q1–Q2 | 2.1 |
+| GEMV、memory-bound 算子 | 2.3 | 3.2 |
+| Shared Memory Bank Conflict（Padding / Swizzle / 统计） | 2.4 二面 | 1.6 Q3、2.5 手撕、2.6、3.7 |
+| Ampere → Hopper → Blackwell（TMA、WGMMA、TMEM、tcgen05） | 3.5 一 | 2.2、2.4、2.6 |
+| TMA 与 cp.async、mbarrier | 2.6 一–二 | 2.2 |
+| Occupancy、Persistent Kernel | 2.6 三 | 2.2 |
+| FlashAttention、Online Softmax | 1.6 Q6–Q7（入门）、4.4 Q1（推导与反向） | 2.4（FA1–FA4）、2.5（FA3）、3.2、3.4 |
+| LSE 合并（Ring / DCP / Split-KV） | 2.2 详解 3 | 3.4 |
+| KV Cache 优化、PagedAttention、Prefix / Radix Cache、多级缓存 | 4.3（优化清单）、3.3（多级缓存） | 1.1 Q8、2.1、3.1、3.7、3.8 |
+| PD 分离、路由、调度 | 3.2、3.5 二（路由打分） | 3.3 |
+| 投机解码 | 4.4 Q9 | 3.2 |
+| 张量并行 Column / Row | 1.2 | 3.3 |
+| Ulysses、Ring Attention、DCP | 2.2 详解 2 | 3.4、3.7、4.2、4.4 Q10 |
+| MoE EP、DeepEP、通信计算重叠 | 2.2 详解 1、2.5 一 | 3.3、3.4、4.1 |
+| 并行通信量、PP bubble、FSDP / ZeRO | 4.4 Q5 | 4.1、4.3 |
+| MLA、稀疏注意力、线性注意力 | 3.2 Q13–Q14、第 5 章 | 3.4、4.3 |
+| 性能分析方法：Roofline、nsys / ncu、MFU | 2.3 详解 2、2.4 一面 | 1.1 Q10、3.2、3.7 |
+| ML 基础：正则、Dropout、BERT、双塔检索、手写 backprop | 1.2 | — |
+| 长上下文：RoPE 外推、attention sink | 4.4 Q2 / Q10 | — |
+| 训练算法：RLHF（PPO / DPO）、MoE 路由稳定性、Scaling Law | 4.4 | — |
+| 端侧部署：ONNX 导出、RKNN、MCU | 1.1、1.5 | — |
+| 自我介绍与项目讲法 | 3.1 Q1、1.1 项目追问 | 1.5、3.8、4.5 |
 
 ## 第 1 章 AI 编译器与端侧部署
 
@@ -230,35 +243,14 @@ JD 写的是"lower to our instruction set and configuration images"，面试官�
 >
 > **原文示例**：我写过一个冗余算子消除的 Pass，注册到 PassManager 之后……
 
-在编译器（如 LLVM、MLIR、以及各类深度学习编译栈）中，PassManager（Pass 管理器） 是负责按既定顺序调度、执行和管理多个 IR（中间表示）转换/分析 Pass 的核心引擎。
+PassManager 是按既定顺序调度、执行和管理一串 IR 变换 / 分析 Pass 的引擎。可以把每个 Pass 看成流水线上的一道工序（DCE、内联、融合、lowering……），PassManager 决定工序怎么排、怎么避免重复劳动、出错时怎么定位。它的职责有四项：
 
-可以把 IR 看作流水线上的“半成品”，每个 Pass 是一道独立工序（比如死代码消除、循环展开、内存分配、算子融合、Layout 推导等），而 PassManager 就是控制整条流水线怎么排班、怎么省重复劳动、怎么报错定位的“总调度”。
+1. **编排**：把 Pass 串成有序 pipeline，满足先后依赖（例如先做常量折叠和 DCE，再做内联、向量化，最后 lowering 与代码生成）。
+2. **嵌套与并行**：IR 有层级（Module → Func → Region / Block / Op）。模块级 Pass 扫描整个 Module；函数级或特定 Op 级 Pass 在各自作用域内调度，互不干扰的子单元（如不同函数）可以多线程并行。同一作用域的多个 Pass 放在一起跑，减少反复遍历 IR。
+3. **分析缓存与失效**：CFG、支配树、活跃变量、别名分析等按需计算并缓存；每个变换 Pass 结束时声明哪些分析仍然有效，其余失效，避免用过时的分析算出错误代码。
+4. **调试与报错**：每个 Pass 前后可 dump IR、统计耗时，定位"哪个 Pass 把 IR 改坏了"；Pass 失败时中止后续 Pass，并按 Location 报错。
 
-##### 1. 核心职责：Pass 编排与执行调度
-
-- 顺序控制（Pipeline Orchestration）：编译器优化往往有先后依赖（例如先做常量折叠/死代码消除，再做内联或向量化，最后做 lowering 与代码生成）。PassManager 将一组 Pass 串成有序流水线，依次调用各 Pass 的运行入口。
-- 嵌套与作用域管理（IR Hierarchy / Scoping）：现代编译器（尤其是 MLIR）的 IR 具有层级结构（如 Module → Func → Region/Block/Operation）。PassManager 支持层级嵌套（例如 OpPassManager）：
-  - 模块级 Pass 扫描整个 Module；
-  - 函数级或特定 Op 级 Pass 可在各自作用域内独立调度，甚至在多核/多线程下对互不干扰的子单元（如不同函数）并行跑 Pass，提升编译吞吐。
-
-##### 2. 分析结果缓存与失效机制（Analysis Manager & Invalidation）
-
-很多 Pass 需要先做静态分析（如控制流图 CFG、支配树 Dominator Tree、活跃变量分析、别名/内存依赖分析）。如果每次转换都重算一遍分析，编译耗时会爆炸：
-
-- 按需计算与缓存：Pass 请求某份分析结果时，若缓存命中且有效则直接复用；未命中则触发计算并缓存。
-- Preserved Analyses（保留分析声明）：每个转换 Pass 执行完后，会声明“哪些已有分析结果依然有效（Preserved）”，哪些被破坏了。PassManager 据此让受影响的缓存失效，避免用过时的分析结果算出错代码。
-
-##### 3. Pass 流水线组织与嵌套优化
-
-- 固定管线与动态扩展：既支持静态配置好的 Pass 列表，也允许某些 Pass 在运行过程中动态生成子 Pass 或调整局部流程（例如根据目标硬件特性或 IR 形态决定是否进入特定优化阶段）。
-- Pass 融合/批处理理念：在多层级 IR 下，尽量把针对同一作用域的多个 Pass 聚在一起跑完，减少反复遍历整棵 IR 树的开销，提高缓存局部性。
-
-##### 4. 调试、可观测性与错误隔离
-
-- IR Dump 与 Pass 计时：支持在每个 Pass 前后打印 IR（如 mlir-print-ir-before-all / after-all 或按 Pass 过滤），统计单 Pass 耗时与内存占用，方便定位“哪个 Pass 把 IR 改坏了”或“编译卡在哪个 Pass”。
-- 失败短路与诊断定位：一旦某个 Pass 触发不可恢复错误或验证失败，PassManager 能及时中止后续无效 Pass，保留出错位置的源码/IR 定位信息（Location / Diagnostic）。
-
-##### 5. MLIR 中的具体机制（面试重点）
+##### MLIR 中的具体机制（面试重点）
 
 | 环节 | 机制 | 关键 API / 细节 |
 |---|---|---|
@@ -325,7 +317,7 @@ if (failed(pm.run(module)))
 
 ###### 2. 融合执行（参数折叠 + 单一 Epilogue 融合）
 
-工程上对 Conv + BatchNorm + SiLU 实际分两步完成极致优化：
+工程上对 Conv + BatchNorm + SiLU 分两步完成：
 
 - 静态常量折叠（Constant Folding）：推理阶段 BatchNorm 的均值 $\mu$、方差 $\sigma^2$、缩放 $\gamma$ 和偏置 $\beta$ 均已固定，且与 Conv 均属于线性变换，因此可直接把 BN 参数数学合并进 Conv 的权重 $W$ 与偏置 $b$ 中，使 BN 在运行时完全消失。
 - 后处理融合（Epilogue Fusion）：Conv 的累加器结果仍在寄存器（Register File）中时，直接紧接执行 SiLU 激活指令，只将最终的 $Y_3$ 一次性写回片外内存。
@@ -356,17 +348,18 @@ if (failed(pm.run(module)))
 
 ##### 四、算子融合的工程代价与边界限制
 
-算子融合并非越多越好，实际编译器（如 TensorRT、TVM、Inductor、MLIR）在决定是否融合时必须权衡以下限制：
+算子融合并非越多越好，实际编译器（如 TensorRT、TVM、Inductor、MLIR）在决定是否融合时必须权衡以下限制。这也是 2.6"大融合 kernel 为什么最后可能拆开"的答案：
 
-- 寄存器与片上存储压力（Register Pressure / SMEM Limit）：把过多复杂逻辑塞进单个 Kernel 会大幅增加单线程寄存器用量或 Shared Memory 占用，导致硬件并发线程束（Occupancy）下降，严重时触发寄存器溢出（Register Spill）反倒拖慢速度。
-- 数据依赖与同步壁垒：如果前后两个算子之间存在全局跨块归约依赖（例如前一个算子必须等所有分块都算完全局最大值，后一个算子才能继续），硬融合往往需要引入昂贵的全局同步或多次重算。
-- 形状变化与图切分复杂度：动态输入尺寸下，融合后的 Kernel 可能面临地址对齐复杂、边界条件分支增多以及编译期调优空间爆炸的问题。
+- **寄存器与片上存储压力**：把过多逻辑塞进单个 kernel，单线程寄存器用量或 Shared Memory 占用大增，Occupancy 下降，严重时寄存器溢出（Register Spill）到 Local Memory，反而更慢。
+- **数据依赖与同步壁垒**：前后算子之间有全局跨块归约依赖（例如必须等所有分块算完全局最大值才能继续）时，硬融合需要昂贵的全局同步或多次重算；kernel 内部的 barrier 和复杂分支也会让部分线程空等。
+- **丢失并行与重叠机会**：原本可以放在不同 stream 上并行的独立工作，或可以与通信重叠的计算，被绑进一个大 kernel 后反而只能串行。
+- **形状变化与调优复杂度**：动态 shape 下，融合 kernel 的地址对齐、边界分支和调优空间都会膨胀。
 
 #### Q4 做过 INT8 量化吗？精度掉了怎么修？
 
 > **原文示例**：YOLOv8 的检测头对量化很敏感，我用敏感度扫描定位到这几个层，对它们改用 FP16，其他层保持 INT8，mAP 掉点从 3.2% 控制到 0.8% 以内。
 
-INT8 量化的核心思路是把原本 FP32/FP16 的权重或激活映射到 8 位有符号/无符号整数（范围通常为 [-128, 127] 或 [0, 255]），借助缩放因子（Scale）与零点（Zero-Point）做近似计算，从而降低显存占用并调用硬件的 INT8 张量核/指令加速。
+INT8 量化的核心思路是把原本 FP32/FP16 的权重或激活映射到 8 位有符号/无符号整数（范围通常为 [-128, 127] 或 [0, 255]），借助缩放因子（Scale）与零点（Zero-Point）做近似计算，从而降低显存占用并调用硬件的 INT8 张量核/指令加速。量化公式、粒度和校准算法的基础见 1.6 Q4，本题重点讲掉点的原因和修复，是"敏感度分析 + 混合精度"的主讲位置。
 
 ##### 一、INT8 量化为什么会掉精度？
 
@@ -438,7 +431,7 @@ INT8 量化的核心思路是把原本 FP32/FP16 的权重或激活映射到 8 �
 
 > **原文示例**：用显存池化管理，预分配固定空间给 KV Cache，避免动态分配引起的内存碎片和延迟抖动。Qwen 部署时首 token 延迟控制在 80 ms 以内。PagedAttention 也是一个思路，但我们的场景显存够用，池化管理更简单高效。
 
-**补充要点**：端侧 NPU 通常要求静态 shape 和静态地址，所以常按最大上下文长度预分配 `[layers, 2, max_seq, kv_heads, head_dim]` 的连续缓冲区，decode 时按位置写入，attention 用有效长度做 mask。并发请求多、长度差异大时，再考虑分页（PagedAttention）或分桶预分配；还可以把 KV 量化为 INT8 / FP8，同时减少容量和带宽。
+**补充要点**：端侧 NPU 通常要求静态 shape 和静态地址，所以常按最大上下文长度预分配 `[layers, 2, max_seq, kv_heads, head_dim]` 的连续缓冲区，decode 时按位置写入，attention 用有效长度做 mask。并发请求多、长度差异大时，再考虑分页（PagedAttention）或分桶预分配；还可以把 KV 量化为 INT8 / FP8，同时减少容量和带宽。完整的 KV Cache 优化清单见 4.3。
 
 #### Q9 部署时遇到不支持的算子怎么办？
 
@@ -871,7 +864,7 @@ $$2\cdot\frac{p-1}{p}\cdot BSH\cdot \text{bytes}$$
 | 4 | 常见问题：动态 shape（固定输入尺寸，或导出时声明 dynamic axes）；依赖数据的 Python 控制流（改写成张量运算或 `torch.where`）；算子不支持或 opset 过低（换等价实现、升级 opset、自定义算子）；后处理（解码、NMS）难以导出（移到 CPU 侧实现）；`.item()`、in-place 操作打断追踪。导出后用 onnx-simplifier 做常量折叠和图化简 |
 | 5 | 固定输入（随机张量 + 真实图片），分别跑 torch 和 onnxruntime，比较最大绝对误差、相对误差、cosine 相似度；不一致时把中间节点加为输出逐层对比，二分定位第一个出现偏差的算子。常见原因：resize 的对齐方式（`align_corners`、取整模式）、忘记切 eval 模式（BN、dropout）、数据类型差异。原则上改 torch 侧，让它导出等价实现（从源头修复、可复现）；只有导出器本身有缺陷时才直接改 ONNX 图 |
 | 6 | 在同一验证集上对比 FP32 与量化模型的任务指标（mAP、准确率），再用逐层 cosine 相似度（RKNN 的 `accuracy_analysis`）定位问题层。阈值来自业务：例如 mAP 下降不超过 1 个点、关键类别召回率不下降，或由下游的漏检率要求反推 |
-| 7 | 补偿方法：换校准算法（KL、MMSE）；扩充并改进校准集；权重改为 per-channel；敏感层用混合精度（FP16 或 INT16）；用 SmoothQuant 或跨层均衡（cross-layer equalization）处理离群值；仍不达标再上 QAT。PTQ 可调参数：校准算法、校准样本数量与分布、量化粒度、对称 / 非对称、跳过量化的层、mean / std 预处理是否放进模型 |
+| 7 | 补偿方法：换校准算法（KL、MMSE）；扩充并改进校准集；权重改为 per-channel；敏感层用混合精度（FP16 或 INT16）；用 SmoothQuant 或跨层均衡（cross-layer equalization）处理离群值；仍不达标再上 QAT（排查顺序详见 1.1 Q4）。PTQ 可调参数：校准算法、校准样本数量与分布、量化粒度、对称 / 非对称、跳过量化的层、mean / std 预处理是否放进模型 |
 | 8 | 不同输出通道的权重分布差异大，per-tensor 只用一个 scale，会让幅值小的通道只用到很少的量化档位；per-channel 每个输出通道一个 scale，误差明显更小，而且 scale 可以在 GEMM / Conv 的输出端按通道统一乘回，几乎没有额外开销。激活若按通道量化，scale 落在归约维 K 上，无法在累加后提出，所以激活通常用 per-tensor 或 per-token |
 | 9 | MinMax（简单，受离群值影响大）、KL 散度 / Entropy（在截断误差与舍入误差之间折中）、Percentile（如按 99.99% 截断）、MSE 搜索。RKNN Toolkit 的 `quantized_algorithm` 提供 normal、mmse、kl_divergence 等选项 |
 | 10 | QAT 的工作增量：需要训练代码与带标签的数据；插入 fake quant 节点并处理 BN 折叠；微调训练（算力与调参时间）；导出时保证 Q/DQ 与部署端的量化方式一致；重新做精度验证。适用于 PTQ 怎么调都达不到要求的场景 |
@@ -900,22 +893,22 @@ $$2\cdot\frac{p-1}{p}\cdot BSH\cdot \text{bytes}$$
 
 #### 候选人背景（原稿）
 
-- 背景：双非本（机械）+ 985硕（计算机），2027届，无实习、无论文。主要项目是一个基于 MLIR 的 Tensor DSL：Python AST → 三层 dialect（语义/布局/硬件）→ LLVM IR/PTX/CUBIN，在 RTX 5090（sm_120）上 跑通 GEMM，并完成数值对齐。 目前的技术面，尽量写实：
-- 编译：能读改 MLIR/LLVM 的 C++，写过 dialect、Op、verifier 和 conversion pass； 传统编译优化（SSA、数据流分析、常见 pass）比较熟悉。算子融合只读过 TVM fuse_kernels 的源码， 图优化与融合没有实践；量化只有理论了解，没做过。
+- 背景：双非本（机械）+ 985 硕（计算机），2027 届，无实习、无论文。主要项目是一个基于 MLIR 的 Tensor DSL：Python AST → 三层 dialect（语义 / 布局 / 硬件）→ LLVM IR / PTX / CUBIN，在 RTX 5090（sm_120）上跑通 GEMM，并完成数值对齐。下面是候选人对自己技术面的如实描述：
+- 编译：能读改 MLIR / LLVM 的 C++，写过 dialect、Op、verifier 和 conversion pass；传统编译优化（SSA、数据流分析、常见 pass）比较熟悉。算子融合只读过 TVM fuse_kernels 的源码，图优化与融合没有实践；量化只有理论了解，没做过。
 - C++：了解模板、STL、对象与内存模型；API 细节需要查文档。
-- GPU：CUDA kernel（FlashAttention、FlashMLA 之类）能写；了解 SM、warp、shared memory、 bank conflict、occupancy。
+- GPU：CUDA kernel（FlashAttention、FlashMLA 之类）能写；了解 SM、warp、shared memory、bank conflict、occupancy。
 - 性能：用 roofline 判断瓶颈在算力还是带宽，用 nsys 看 timeline，对照实验自己做。
-- 生态：看过 CuTe 的 CopyAtom、TileAtom 和 Layout 相关源码，并用 CuTe 写过 kernel； 用过 Triton/TileLang，了解编译流程和一些重要的优化 pass。
+- 生态：看过 CuTe 的 CopyAtom、TileAtom 和 Layout 相关源码，并用 CuTe 写过 kernel；用过 Triton / TileLang，了解编译流程和一些重要的优化 pass。
 
 #### 面试题
 
-1. 详细讲一下怎么对matmul怎么进行分块的
-2. 不能整除的矩阵怎么处理的
-3. bank conflict怎么处理
+1. 详细讲一下 matmul 怎么分块
+2. 不能整除的矩阵怎么处理
+3. bank conflict 怎么处理
 4. 怎么做量化
 5. 怎么做混合精度量化
-6. 了解FlashAttention吗
-7. 手撕FlashAttention
+6. 了解 FlashAttention 吗
+7. 手撕 FlashAttention
 8. 内联和宏定义的区别
 9. 左值引用和右值引用
 10. 智能指针
@@ -924,7 +917,7 @@ $$2\cdot\frac{p-1}{p}\cdot BSH\cdot \text{bytes}$$
 
 #### 参考答案
 
-这 12 个问题覆盖 GPU 算子（GEMM / FlashAttention）、模型量化、现代 C++ 特性和底层编译工具链，是 AI 推理与系统岗的高频题组。
+这 12 个问题覆盖 GPU 算子（GEMM / FlashAttention）、模型量化、现代 C++ 特性和底层编译工具链，是 AI 推理与系统岗的高频题组。其中 GEMM 分块（Q1–Q2）、量化基础（Q4）、FlashAttention 入门与手写（Q6–Q7）是全书的主讲位置。
 
 ##### 一、GPU 算子与硬件微架构（1–3）
 
@@ -948,11 +941,11 @@ $$2\cdot\frac{p-1}{p}\cdot BSH\cdot \text{bytes}$$
 
 ###### 3. Bank Conflict 怎么处理？
 
-Shared Memory 在硬件上通常划分为 **32 个 Bank**（每 Bank 宽 4 字节，相邻 4 字节地址依次映射到 `Bank 0 ~ 31`）。同一 Warp 内不同线程同一拍访问**同一 Bank 的不同地址**就会触发 Bank Conflict，导致访存串行化。常见解决方法：
+Shared Memory 分为 32 个 Bank，每个 4 字节；同一 Warp 在同一拍访问**同一 Bank 的不同地址**时访存被串行化（访问同一地址是广播，不算冲突）。Bank 的组织、冲突判定和统计代码详见 2.4 二面，向量访存的分析口径见 2.6 详解四。三种解决方法：
 
-1. **Padding（内存填充）**：声明二维 SMEM 时在列宽后多加几个元素（如 `__shared__ float tile[32][33];` 或 `+4` 对齐），错开跨行同列访问的 Bank 映射。代价是浪费少量 SMEM 容量。
-2. **Swizzle（地址异或交错）**：在 CUTLASS / FlashAttention 中最常用。写入和读取 SMEM 时，对列索引按行号做位异或映射（如 `col_swizzled = col ^ (row & mask)`），在不浪费任何 SMEM 空间的前提下将原本撞在同一 Bank 的访问打散到不同 Bank，同时保持向量化指令（如 `ldmatrix`、`stmatrix`）的连续性。
-3. **调整访存粒度与线程映射（Vectorized Load / 转置存储）**：利用 128-bit 向量指令（`float4` / `ldmatrix`）合并访问，或在加载矩阵 $B$ 时按列主序（转置）写入 SMEM，确保后续计算读取时沿连续地址方向推进。
+1. **Padding**：二维数组每行多加几个元素（如 `__shared__ float tile[32][33]`），错开同列不同行的 Bank。简单，但浪费少量容量，且行首不再 16 字节对齐，不便向量化。
+2. **Swizzle**：按行号对列索引做异或（如 `col ^ (row & mask)`），不浪费容量就能把冲突打散，同时保持 `ldmatrix` / 向量化读写的连续性。CUTLASS、FlashAttention 都用这种方法；完整的转置示例见 2.5 手撕。
+3. **调整访存粒度与线程映射**：用 128-bit 向量访存（`float4` / `ldmatrix`），或在写入 SMEM 时就按后续读取的方向排布（例如 B 矩阵转置后存放），让读取沿连续地址推进。
 
 ---
 
@@ -963,23 +956,26 @@ Shared Memory 在硬件上通常划分为 **32 个 Bank**（每 Bank 宽 4 字�
 量化是将高精度浮点（FP32/BF16/FP16）映射到低比特表示（INT8/FP8/INT4/NVFP4），核心步骤如下：
 
 1. **确定映射公式**：
-   * **对称量化**：$x_q = \text{clamp}(\text{round}(x / s), -Q_{\max}, Q_{\max})$，反量化 $\hat{x} = s \cdot x_q$，适合权重。
-   * **非对称量化**：引入零点 $z$，$x_q = \text{clamp}(\text{round}(x / s) + z, Q_{\min}, Q_{\max})$，适合激活（如 ReLU 后非负分布）。
-
-2. **选择量化粒度**：权重通常按**逐通道（Per-Channel）**或**分组（Group-wise，如 group=64/128）**量化；激活常按**逐张量（Per-Tensor）**或**逐 Token（Per-Token）**动态量化。
+   - **对称量化**：$x_q = \text{clamp}(\text{round}(x / s), -Q_{\max}, Q_{\max})$，反量化 $\hat{x} = s \cdot x_q$，适合权重。
+   - **非对称量化**：引入零点 $z$，$x_q = \text{clamp}(\text{round}(x / s) + z, Q_{\min}, Q_{\max})$，适合激活（如 ReLU 后非负分布）。
+2. **选择量化粒度**：权重通常按**逐通道（Per-Channel）**或**分组（Group-wise，如 group = 64 / 128）**量化；激活常按**逐张量（Per-Tensor）**或**逐 Token（Per-Token）**动态量化。为什么权重按通道、激活按 token，见 1.5 第 8 题。
 3. **校准（PTQ）或微调（QAT）**：
-   * **PTQ（训练后量化）**：用少量代表性校准集前向跑一遍，通过 `MinMax`、`Percentile` 或 `KL 散度（Entropy）` 确定最优缩放因子 $s$；针对离群值可用 **SmoothQuant**（将激活的量化难度平滑迁移到权重）或 **AWQ / GPTQ**（基于激活幅值或二阶海森信息保护关键权重通道）。
-   * **QAT（量化感知训练）**：在训练/微调中插入伪量化节点（FakeQuant + STE 直通估计器），让权重主动适应量化噪声。
+   - **PTQ（训练后量化）**：用少量代表性校准集前向跑一遍，用 MinMax、Percentile 或 KL 散度（Entropy）确定 scale；离群值严重时用 SmoothQuant（把激活的量化难度迁移到权重）或 AWQ / GPTQ（按激活幅值或二阶信息保护关键权重通道），原理见 4.4 Q8。
+   - **QAT（量化感知训练）**：训练或微调时插入伪量化节点（FakeQuant + STE 直通估计器），让权重适应量化噪声。
+
+**对称量化公式逐步拆解**（以 INT8、$Q_{\max} = 127$ 为例）：
+
+1. **缩放 $x / s$**：$s$ 是"整数 1 对应多少真实值"。若这组数据最大绝对值为 1.0，则 $s = 1.0 / 127 \approx 0.00787$；$x = 0.372$ 时 $x / s \approx 47.24$。
+2. **取整**：round(47.24) = 47，这一步引入舍入误差。
+3. **截断**：超出 [−127, 127] 的离群值被卡在边界（INT4 时 $Q_{\max} = 7$），防止溢出翻转符号。
+4. **反量化**：$\hat{x} = s \cdot x_q = 0.00787 \times 47 \approx 0.370$，与原值相差的就是量化误差。
 
 ###### 5. 怎么做混合精度量化？
 
-混合精度量化的核心是**在算力/带宽收益与敏感层精度保护之间找帕累托最优**：
+核心是**在算力 / 带宽收益与敏感层精度之间折中**。敏感度扫描和回退流程详见 1.1 Q4，这里补充两点：
 
-1. **敏感度分析（Sensitivity Profiling）**：逐层或按算子类型将目标层单独回退到 FP16/BF16（其余层保持 INT8/INT4），在验证集上测量精度下降（如 mAP、PPL、余弦相似度或输出 MSE），排序得到高敏感层。
-2. **分层分配精度策略**：
-   * 对计算密集且鲁棒的主干层（如大部分 Linear / Conv）使用 **W8A8** 或 **W4A16**；
-   * 对数值范围剧烈波动或直接影响输出分布的层（如首尾层、检测头 Detect Head、Attention Softmax 相关投影、MoE Router）保留 **FP16/BF16**；
-   * **通道级混合精度（如 LLM.int8()）**：将激活中超过阈值的少数离群特征通道单独拆出走 FP16 矩阵乘，其余 99%+ 正常通道走 INT8，最后结果相加。
+1. **哪些层通常保留高精度**：首尾层、检测头、Attention Softmax 相关投影、MoE Router 等数值范围剧烈或直接决定输出分布的层保留 FP16 / BF16；计算量大且鲁棒的主干 Linear / Conv 用 W8A8 或 W4A16。
+2. **通道级混合精度（LLM.int8()）**：激活中超过阈值的少数离群通道单独拆出来走 FP16 矩阵乘，其余 99% 以上的通道走 INT8，最后两部分结果相加。
 
 ###### 6. 了解 FlashAttention 吗？
 
@@ -989,6 +985,8 @@ FlashAttention 的核心创新有两点：
 
 1. **分块计算（Tiling）**：将 $Q, K, V$ 切分成小块载入片上高速 SRAM，在片上直接完成局部的 $QK^T$、局部 Softmax 与乘 $V$ 累加，**全程不在 HBM 中物化完整的 $N \times N$ 注意力矩阵**，显存复杂度降为 $O(N)$。
 2. **在线 Softmax（Online Softmax）**：常规 Softmax 需要先遍历整行求全局最大值 $m$ 和指数和 $l$。Online Softmax 维护滚动最大值 $m^{(j)}$ 和滚动归一化分母 $l^{(j)}$，每读入一块新的 $K_j, V_j$，就用 $e^{m_{\text{old}} - m_{\text{new}}}$ 对历史累计结果做重缩放（Rescale），遍历完所有 $K, V$ 块后一次性除以最终的 $l$ 即可得到精确结果（FlashAttention-2 进一步把除法推迟到循环结束，并优化了 Warp 分工减少 SMEM 同步）。
+
+延伸阅读：公式推导、反向重计算和 HBM 访存复杂度见 4.4 Q1；FA1–FA4 的演进见 2.4 四；FA3 为什么能让 GEMM 与 Softmax 重叠见 2.5 四；多个分块结果的 LSE 合并见 2.2 详解 3。
 
 ###### 7. 手撕 FlashAttention（核心 Online Softmax 伪代码/C++ 骨架）
 
@@ -1061,59 +1059,51 @@ void flash_attention_row(
 
 ###### 8. 内联（`inline`）和宏定义（`#define`）的区别
 
-* **处理阶段不同**：宏在**预处理阶段**进行纯文本字符串替换；`inline` 函数在**编译阶段**由编译器根据代价模型决定是否将函数体直接展开到调用点。
-* **类型与语法检查**：宏不做任何类型检查，容易因缺少括号或参数副作用（如 `MAX(a++, b++)`）引发隐蔽 Bug；`inline` 是真正的函数，具备完整的参数类型检查、作用域规则和返回值校验。
-* **可调试性与符号**：宏展开后在调试器中难以单步跟踪；`inline` 在 Debug 模式下通常保留函数调用便于调试，且在 C++ 中具有特殊链接属性（允许在头文件中定义并被多个翻译单元包含而不报多重定义错误）。
+- **处理阶段不同**：宏在**预处理阶段**做纯文本替换；`inline` 函数在**编译阶段**由编译器按代价模型决定是否展开到调用点（`inline` 关键字只是建议）。
+- **类型与语法检查**：宏不做类型检查，容易因缺少括号或参数副作用（如 `MAX(a++, b++)`）引发隐蔽 bug；`inline` 是真正的函数，有完整的类型检查、作用域规则和返回值校验。
+- **可调试性与链接属性**：宏展开后难以单步跟踪；`inline` 函数在 Debug 模式下通常保留调用，便于调试。C++ 中 `inline` 还有特殊的链接属性：可以在头文件中定义并被多个翻译单元包含，不会报重复定义。
 
 ###### 9. 左值引用（`&`）和右值引用（`&&`）
 
-* **左值与右值**：左值（lvalue）有持久内存地址和具名身份（如变量、解引用指针）；右值（rvalue）是即将销毁的临时对象或字面量（如表达式结果 `a + b`、函数按值返回的临时量）。
-* **引用绑定规则**：
-  * 非常量左值引用 `T&` 只能绑定左值；`const T&` 既能绑定左值也能绑定右值（延长临时对象生命周期）。
-  * 右值引用 `T&&` 专门绑定右值，用于接管临时对象的内部资源。
-
-* **核心用途（移动语义与完美转发）**：
-  * **移动语义（Move Semantics）**：通过移动构造函数/移动赋值运算符（`T(T&&)`）直接“窃取”即将销毁对象的堆内存或文件句柄，避免深拷贝；`std::move` 本质只是把左值无条件强转为右值引用（`static_cast<T&&>`），本身不搬运数据。
-  * **完美转发（Perfect Forwarding）**：在模板中结合万能引用（`T&&`，当 `T` 为推导类型时）与 `std::forward<T>(arg)`，保留实参原本的左值/右值属性原封不动传递给内层函数。
+- **左值与右值**：左值（lvalue）有持久地址和名字（如变量、解引用的指针）；右值（rvalue）是即将销毁的临时对象或字面量（如表达式结果 `a + b`、按值返回的临时量）。
+- **绑定规则**：非常量左值引用 `T&` 只能绑定左值；`const T&` 左值右值都能绑定（并延长临时对象的生命周期）；右值引用 `T&&` 专门绑定右值，用于接管临时对象的资源。
+- **移动语义**：移动构造 / 移动赋值（`T(T&&)`）直接"窃取"即将销毁对象的堆内存或文件句柄，避免深拷贝。`std::move` 只是把左值强转为右值引用（`static_cast<T&&>`），本身不搬运数据。
+- **完美转发**：模板中的万能引用（`T&&`，`T` 为推导类型时）配合 `std::forward<T>(arg)`，把实参原本的左值 / 右值属性原样传给内层函数。
 
 ###### 10. 智能指针
 
-C++11 引入 RAII 机制的智能指针自动管理动态内存生命周期，防止内存泄漏与悬空指针：
+C++11 的智能指针用 RAII 自动管理动态内存，防止泄漏和悬空指针：
 
-* **`std::unique_ptr`**：**独占所有权**，禁止拷贝构造与拷贝赋值，仅支持 `std::move` 转移所有权；几乎零额外开销（与裸指针同大小），优先默认使用。
-* **`std::shared_ptr`**：**共享所有权**，内部维护一个线程安全的引用计数控制块（Control Block），最后一个 `shared_ptr` 析构时释放资源。注意避免两个对象互相持有 `shared_ptr` 导致**循环引用**（内存永不释放），且推荐使用 `std::make_shared` 合并对象与控制块的内存分配。
-* **`std::weak_ptr`**：**弱引用观察者**，依附于 `shared_ptr` 但**不增加强引用计数**，用于打破 `shared_ptr` 的循环引用或缓存观察；访问对象前必须通过 `lock()` 提升为临时的 `shared_ptr` 以确保线程安全与对象存活。
+- **`std::unique_ptr`**：**独占所有权**，不可拷贝，只能 `std::move` 转移；与裸指针同大小、几乎零开销，默认优先使用。
+- **`std::shared_ptr`**：**共享所有权**，控制块里有线程安全的引用计数，最后一个 `shared_ptr` 析构时释放资源。要避免两个对象互相持有 `shared_ptr` 造成**循环引用**；推荐用 `std::make_shared`，把对象和控制块放在一次分配里。
+- **`std::weak_ptr`**：**弱引用**，不增加强引用计数，用来打破循环引用或做缓存观察；访问前用 `lock()` 提升为临时的 `shared_ptr`，确认对象仍然存活。
 
 ###### 11. 可变参数模板（Variadic Templates）
 
-允许模板接受**任意数量、任意类型**的模板参数（C++11 引入），是实现 `std::tuple`、`std::make_shared`、自定义日志/Kernel 启动器包装的核心基础：
+允许模板接受**任意数量、任意类型**的参数（C++11），是 `std::tuple`、`std::make_shared`、日志或 kernel 启动器包装的基础：
 
-* **基本语法**：模板参数包 `typename... Args` 与函数参数包 `Args&&... args`，通过 `sizeof...(Args)` 获取参数个数。
-* **参数包展开（Pack Expansion）**：
-  1. **递归特化展开（C++11/14）**：定义基准终止函数（无参或单参重载）与递归拆分函数 `head, tail...`。
-  2. **折叠表达式（Fold Expressions，C++17）**：一行完成归约运算，如 `(std::cout << ... << args)` 或 `(args + ...)`。
-  3. **`if constexpr` 编译期分支（C++17）**：配合 `sizeof...(Args) > 0` 在编译期裁剪终止条件，无需编写多个重载函数。
+- **基本语法**：模板参数包 `typename... Args`、函数参数包 `Args&&... args`，`sizeof...(Args)` 取参数个数。
+- **参数包展开**：
+  1. **递归展开（C++11 / 14）**：写一个终止重载，再写拆成 `head, tail...` 的递归版本。
+  2. **折叠表达式（C++17）**：一行完成归约，如 `(std::cout << ... << args)`、`(args + ...)`。
+  3. **`if constexpr`（C++17）**：配合 `sizeof...(Args) > 0` 在编译期裁掉终止分支，不必写多个重载。
 
 ###### 12. 怎么看编译产物？
 
-从高级语言到可执行二进制，通常按**编译阶段分层排查**（GCC/Clang 与 NVCC 均适用）：
+按编译阶段分层查看（GCC / Clang 与 NVCC 都适用）：
 
-1. **查看汇编与中间 IR（分析指令生成、向量化与内联效果）**：
-   * **C/C++ 汇编**：`g++ -O3 -S main.cpp -o main.s`（加 `-fverbose-asm` 可附带源码变量注释）。
-   * **LLVM IR / MLIR**：`clang++ -O3 -S -emit-llvm main.cpp -o main.ll`，看循环展开、SIMD 向量化与死代码消除。
-   * **CUDA PTX 与 SASS**：`nvcc -ptx kernel.cu` 看虚拟汇编 PTX；用 `cuobjdump -sass a.out` 或 `nvdisasm` 看真实硬件指令 **SASS**（验证是否发射了 `LDG.E.128` 向量加载、`HMMA`/`WGMMA`/`UTCMMA` 张量指令以及是否存在 `LDL`/`STL` 寄存器溢出）。
+1. **汇编与中间 IR**（看指令生成、向量化与内联效果）：
+   - C / C++ 汇编：`g++ -O3 -S main.cpp -o main.s`，加 `-fverbose-asm` 附带源码变量注释。
+   - LLVM IR：`clang++ -O3 -S -emit-llvm main.cpp -o main.ll`，看循环展开、SIMD 向量化与死代码消除。
+   - CUDA：`nvcc -ptx kernel.cu` 看 PTX；`cuobjdump -sass` 或 `nvdisasm` 看真正执行的 SASS，确认是否有 `LDG.E.128` 向量加载、`HMMA` / `WGMMA` / `UTCMMA` 张量指令，以及有没有 `LDL` / `STL`（寄存器溢出）。
+2. **目标文件与符号表**（排查链接错误、ABI 冲突）：
+   - `nm -C a.out` 或 `objdump -t a.out`：看符号类型（未定义 `U`、代码段 `T`、数据段 `D`），`-C` 还原 C++ 名字修饰。
+   - `readelf -h / -S / -d a.out`：看 ELF 头、各段（`.text`、`.rodata`、`.bss`）大小和动态库依赖。
+3. **反汇编与动态依赖**（定位线上崩溃、库加载问题）：
+   - `objdump -d -C a.out`、`addr2line -e a.out <addr>`：把崩溃栈里的地址映射回源码行号。
+   - `ldd a.out`：查看运行时链接的 `.so` 路径和缺失项。
 
-2. **查看目标文件与符号表（排查链接错误、ABI 冲突与符号修饰）**：
-   * `nm -C a.out` 或 `objdump -t a.out`：查看符号类型（未定义 `U`、代码段 `T`、全局数据 `D`）并还原 C++ 名字修饰（Demangle）。
-   * `readelf -h / -S / -d a.out`：查看 ELF 文件头、各段（`.text`、`.rodata`、`.bss`）大小布局及动态库依赖。
-
-3. **反汇编与动态依赖分析（定位线上崩溃地址与共享库加载）**：
-   * `objdump -d -C a.out` 或 `addr2line -e a.out <addr>`：把崩溃堆栈里的指令地址映射回源码行号。
-   * `ldd a.out`：检查程序运行时链接的 `.so` 动态库路径与缺失项。
-
-#### 补充：两个公式的直观解释
-
-##### 一、矩阵乘 $C_{M \times N} = A_{M \times K} \times B_{K \times N}$ 的计算量（FLOPs）怎么算？
+#### 补充：矩阵乘 $C_{M \times N} = A_{M \times K} \times B_{K \times N}$ 的计算量（FLOPs）怎么算？
 
 结论：总浮点运算次数约为 $2MNK$ FLOPs（即 $MNK$ 次乘加 MACs）。
 
@@ -1134,24 +1124,7 @@ $$\text{总运算量} = (M \times N) \times 2K = 2MNK \text{ FLOPs}$$
 计算密度（Arithmetic Intensity）的顺带推论：
 
 - 三个矩阵的总元素个数为 $MK + KN + MN$。
-- 当 $M, N, K$ 都很大时，计算量 $2MNK$ 是三次方级别，而数据搬运量是平方级别——所以大矩阵乘通常是算力受限（Compute-bound），而当 $M=1$（如大模型 Decode 阶段的矩阵向量乘）时，计算量退化为 $2NK$，和权重读取量 $NK$ 同阶，就变成了显存带宽受限（Memory-bound）。
-
-##### 二、对称量化公式 $x_q = \text{clamp}(\text{round}(x / s), -Q_{\max}, Q_{\max})$ 啥意思？
-
-这句话是在把一个连续的浮点数 $x$（比如 FP16 的权重 0.372）压缩成低比特整数 $x_q$（比如 INT8 的 47）。
-
-按从内到外的顺序分三步理解：
-
-1. 缩放（$x / s$）：
-   - $s$（Scale，缩放因子）是一把“尺子的刻度单位”，代表整数里的 1 对应真实浮点数里的多少。
-   - 除以 $s$，相当于看 $x$ 占了多少个刻度。例如 INT8 对称量化范围是 [-127, 127]，假设这组数据最大绝对值是 1.0，那么 $s = 1.0 / 127 \approx 0.00787$。如果 $x = 0.372$，则 $x / s \approx 47.24$。
-2. 取整（$\text{round}(\dots)$）：
-   - 整数格式存不了小数部分，所以四舍五入到最近的整数格点：round(47.24) = 47。这一步引入的误差就是量化舍入误差。
-3. 截断（$\text{clamp}(\dots, -Q_{\max}, Q_{\max})$）：
-   - 低比特整数能表示的范围有限，例如有符号 INT8 的对称上限 $Q_{\max} = 127$（INT4 则是 $Q_{\max} = 7$）。
-   - 如果某个离群点算出来超过了 $127$（比如 150）或低于 $-127$，就强制把它卡死在 [-127, 127] 边界内，防止整数溢出反转符号。
-
-还原回去（反量化）： 推理计算完之后，只要再乘回这把尺子 $\hat{x} = s \cdot x_q = 0.00787 \times 47 \approx 0.370$，就能得到近似的原数值。
+- 当 $M, N, K$ 都很大时，计算量 $2MNK$ 是三次方级别，而数据搬运量是平方级别——所以大矩阵乘通常是算力受限（Compute-bound），而当 $M=1$（如大模型 Decode 阶段的矩阵向量乘）时，计算量退化为 $2NK$，和权重读取量 $NK$ 同阶，就变成了显存带宽受限（Memory-bound）。GEMV 怎么写见 2.3 详解 4；整个 Transformer 的计算量手推见 2.6 详解六。
 
 ## 第 2 章 GPU 架构与算子优化
 
@@ -1203,7 +1176,7 @@ $$\text{总运算量} = (M \times N) \times 2K = 2MNK \text{ FLOPs}$$
 ###### 2. NVIDIA 算子开发 vs. 寒武纪（MLU）算子开发的差异（内存模型 & 编程模型）
 
 - 编程模型：
-  - NVIDIA（CUDA / CuTe / Triton）：以 SIMT（单指令多线程） 为核心，线程组织为 Grid -> Block -> Warp (32 threads)，同时提供 wgmma（Hopper Warp Group 级）和 umma（Blackwell 单 Warp 发起 + TMEM）等张量级原语，以及 Triton 的 Block/Tile 级编程抽象。
+  - NVIDIA（CUDA / CuTe / Triton）：以 SIMT（单指令多线程） 为核心，线程组织为 Grid -> Block -> Warp (32 threads)，同时提供 wgmma（Hopper，Warp Group 级）和 tcgen05.mma（Blackwell 数据中心卡，单线程发起、累加器在 TMEM）等张量级原语，以及 Triton 的 Block/Tile 级编程抽象。
   - 寒武纪（Bang / CNNL / Triton-MLU 等）：更偏重多核任务并行 + 向量/张量指令块级计算，常见按 Core / Cluster 划分任务，在核内显式组织片上缓存搬运与向量/矩阵计算指令，整体更贴近“主机下发任务 -> 多核并行执行块级计算”的 DSA 编程范式。
 - 内存模型：
   - NVIDIA：采用硬件管理的隐式 Cache 层次 + 显式 Shared Memory（SMEM）/ 寄存器 / Blackwell TMEM。Global Memory（HBM/GDDR）经由 L2 Cache 和 SM 内的 L1/Tex/Shared Memory 统一编址，支持 cp.async 和 TMA 硬件异步搬运，L1/SMEM 命中由硬件自动或半自动管理。
@@ -1261,12 +1234,12 @@ $$\text{总运算量} = (M \times N) \times 2K = 2MNK \text{ FLOPs}$$
 
 - 当权重采用 4-bit（如 INT4 / W4A16 / NVFP4 / MXFP4）时，特征图（激活值）通常根据硬件支持与精度敏感度选择：
   - W4A16 / W4ABF16：权重 4-bit 存与搬运，激活保持 FP16 或 BF16（在 Decode 等访存受限场景下既能压低权重显存与带宽，又能保住激活精度）。
-  - NVFP4 / MXFP4（Blackwell 等低比特路线）：权重与激活均可采用 FP4 配合微缩放因子（Micro-scaling / Block Scale）参与低比特张量计算，敏感层或残差/Norm 路径仍保留 BF16/FP16。
+  - NVFP4 / MXFP4（Blackwell 等低比特路线）：权重与激活均可采用 FP4 配合微缩放因子（Micro-scaling / Block Scale）参与低比特张量计算，敏感层或残差/Norm 路径仍保留 BF16/FP16。各格式的 block 大小与 scale 格式对比见 3.7。
 
 ###### 11. 量化的模型是动态的还是静态的？
 
 - 权重：绝大多数离线部署场景下属于静态量化（缩放因子 scale 及可选 zero-point 在量化/校准阶段提前算好并固化）。
-- 激活（特征图）：既有静态量化（通过校准集统计激活分布，固定 scale，推理时无需额外统计整张量极值），也有动态量化（如按 Token 或按 Group 在运行时实时计算最大值与 scale，对长尾/突发激活分布更鲁棒，但增加在线统计与量化 Kernel 开销）；在 Blackwell 的块缩放低比特（如 MXFP4/NVFP4）中，细粒度块缩放常结合硬件/算子路径在计算前对齐应用。
+- 激活（特征图）：既有静态量化（通过校准集统计激活分布，固定 scale，推理时无需额外统计整张量极值），也有动态量化（如按 Token 或按 Group 在运行时实时计算最大值与 scale，对长尾/突发激活分布更鲁棒，但增加在线统计与量化 Kernel 开销）。Blackwell 上的 MXFP4 / NVFP4 激活通常是动态的块级量化：每 16 或 32 个元素在线算一个 scale，由 Tensor Core 在 MMA 内部应用。
 
 ###### 12. 反量化从 4-bit 到 BF16 用什么方式做？
 
@@ -1296,7 +1269,7 @@ $$\text{总运算量} = (M \times N) \times 2K = 2MNK \text{ FLOPs}$$
 ###### 16. 一条计算指令是 GEMM 还是 GEMV？
 
 - 在 NVIDIA Tensor Core 指令集（如 mma.sync、wgmma.mma_async、umma）中，底层硬件指令是固定分块形状的矩阵乘累加（GEMM Tile 指令），而不是单独为 M=1 设计的独立 GEMV 硬件指令。
-- 当推理处于 Decode 阶段（M=1 或很小 Batch） 时，虽然逻辑上是 GEMV/瘦矩阵乘，但仍会映射到 GEMM/向量化 Kernel 上执行，此时算力利用率低、主要受制于读取权重的 HBM 带宽。
+- 当推理处于 Decode 阶段（M=1 或很小 Batch） 时，虽然逻辑上是 GEMV/瘦矩阵乘，但仍会映射到 GEMM/向量化 Kernel 上执行，此时算力利用率低、主要受制于读取权重的 HBM 带宽。GEMV kernel 的写法见 2.3 详解 4。
 
 ###### 17. MatMul 算子的典型 Shape、Dtype 与 Layout
 
@@ -1319,15 +1292,13 @@ $$\text{总运算量} = (M \times N) \times 2K = 2MNK \text{ FLOPs}$$
 
 ###### 20. 矩阵乘法有哪些优化方法？多维分块如何处理？
 
-- 常见优化方法：
-  1. 多级分块（Block / Warp / Thread / Tensor Core Tiling） 提高片上数据复用；
-  2. 异步流水与双缓冲（cp.async / TMA + mbarrier / Warp Specialization） 掩盖访存延迟；
-  3. SMEM Swizzle 与向量化访存（128-bit） 消除 Bank Conflict 并吃满访存带宽；
-  4. Epilogue 融合（Bias / Activation / Quantize / Store 融合） 减少中间写回；
-  5. Split-K / Stream-K 在 M, N 较小、Tile 数量不足以铺满所有 SM 时，把 K 维拆分到多个 SM 并行计算再归约。
-- 分块与多维处理：
-  - 分块不只拆 K。在 $C_{M \times N} = A_{M \times K} \times B_{K \times N}$ 中，K 是归约（累加）维度（每次迭代累加 partial sum），而 M 和 N 是输出空间维度。
-  - 当矩阵 Shape 过大超出单块容量时，会对 M、N、K 三个维度同时做分块（外层遍历 M 和 N 的输出 Tile，内层沿 K 累加；若 M, N 很大则生成更多 Block 映射到多 SM 并行，若 K 很大则增加循环次数或做 Split-K）。
+- 常见优化方法（多级分块与流水的细节见 1.6 Q1）：
+  1. 多级分块（Block / Warp / Thread / Tensor Core）提高片上数据复用；
+  2. 异步流水与双缓冲（cp.async / TMA + mbarrier / Warp Specialization）掩盖访存延迟；
+  3. SMEM Swizzle 与 128-bit 向量化访存，消除 Bank Conflict 并吃满带宽；
+  4. Epilogue 融合（Bias / 激活 / 量化 / 写回），减少中间结果写回；
+  5. Split-K / Stream-K：M、N 较小、Tile 数不足以铺满所有 SM 时，把 K 维拆给多个 SM 并行再归约。
+- **分块不只拆 K**：K 是归约维，每次迭代累加部分和；M、N 是输出维。shape 很大时三个维度同时分块：外层遍历 M、N 的输出 Tile（Tile 多则分给更多 SM 并行），内层沿 K 累加（K 很大时循环次数增加，或做 Split-K）。
 
 ###### 21. Benchmark、理论效率与对比基底
 
@@ -1403,11 +1374,13 @@ $$O_{\text{new}} = e^{\text{LSE}_{\text{acc}} - \text{LSE}_{\text{new}}}\, O_{\t
 
 ##### 4. Ampere → Hopper → Blackwell 演进
 
-三代架构持续将数据搬运、张量计算与同步控制向专用硬件状态机和片上矩阵存储卸载：
+一句话：数据搬运、张量计算和同步逐代从线程手里卸载到专用硬件。
 
-- Ampere（sm_80 / sm_86）：引入 cp.async 异步拷贝到 Shared Memory 与 mma.sync 矩阵乘指令，线程级控制与同步仍较重。
-- Hopper（sm_90）：引入 TMA 硬件张量搬运引擎与 WGMMA（4 Warp 一组协同发射，支持直接从 SMEM 读操作数），配合 mbarrier 与 Producer-Consumer 异步流水。
-- Blackwell（sm_100 / sm_120 等）：引入第五代张量核心指令（如 TCGEN05 / UMMA 路径）与专用片上 Tensor Memory（TMEM），进一步将矩阵操作数/累加器与通用寄存器、SMEM 路径解耦；随着硬件异步程度加深，显式 software pipeline（多级缓冲、Warp 角色分工、屏障同步）成为压榨峰值的核心手段。
+- Ampere（sm_80）：cp.async 异步拷贝到 Shared Memory，mma.sync 矩阵乘，线程级控制与同步仍较重。
+- Hopper（sm_90）：TMA 硬件搬运、WGMMA（Warp Group 发射，操作数可直接读 SMEM）、mbarrier 驱动的 Producer-Consumer 流水。
+- Blackwell 数据中心卡（sm_100）：tcgen05 指令与 Tensor Memory（TMEM），累加器离开寄存器文件。消费级 Blackwell（sm_120，RTX 50 系）没有 TMEM 和 tcgen05，仍用扩展的 mma.sync。
+
+硬件越异步，越要靠显式的 software pipeline（多级缓冲、Warp 角色分工、屏障同步）才能吃满峰值。逐项对比表见 3.5 一，Hopper / Blackwell 各自的新特性清单见 2.4 三。
 
 ##### 5. Tensor Memory Pipeline 与 num_stages 选择
 
@@ -1420,7 +1393,7 @@ $$O_{\text{new}} = e^{\text{LSE}_{\text{acc}} - \text{LSE}_{\text{new}}}\, O_{\t
 
 ##### 6. Register / Shared Memory 与 Occupancy、Persistent Kernel
 
-- 对 Occupancy 的影响：每个 SM 的寄存器总量与 Shared Memory 容量固定。单个 CTA（Thread Block）申请的寄存器越多、占用的 SMEM 越大，单个 SM 能同时驻留的 Resident CTA / Warp 数就越少，Occupancy 随之下降。Occupancy 过低时，Warp 调度器在遇到访存或指令停顿时可切换的就绪 Warp 变少，延迟隐藏能力减弱。
+- 对 Occupancy 的影响：每个 SM 的寄存器和 Shared Memory 总量固定，单个 CTA 用得越多，能同时驻留的 CTA / Warp 就越少，Occupancy 下降；遇到访存或指令停顿时可切换的就绪 Warp 变少，延迟隐藏能力减弱。理论与实际 Occupancy 的区别、Occupancy 与性能的关系见 2.6 详解三。
 - Persistent Kernel 如何隐藏延迟：Persistent Kernel 让少量常驻 CTA 在启动后通过循环持续拉取多个 Tile 任务，避免反复 Grid 启动/销毁开销，并保持片上状态复用。由于常驻 CTA 数量受限、未必靠“海量冗余 Warp 轮转”来掩盖全部延迟，它更依赖 Kernel 内部的显式 software pipeline（多级缓冲预取、计算与访存重叠、细粒度屏障同步）来持续喂饱计算单元。
 
 ##### 7. Grouped GEMM：Contiguous vs. Masked 与 Tile 调度
@@ -1437,17 +1410,20 @@ Grouped GEMM 用于同时计算多组大小不一的矩阵乘（典型如 MoE �
 
 ##### 8. MXFP8 vs. Block-wise FP8
 
-两者都属于低比特浮点量化方案，主要差异体现在缩放粒度、硬件/元数据开销与流水重叠方式：
+两者都是"FP8 数据 + 分块 scale"，差别在粒度、scale 格式，以及 scale 在哪里乘：
 
-- 量化粒度：Block-wise FP8 通常按较大的二维块或通道/子块（如 128x128 等块粒度）维护缩放因子；MXFP8（Microscaling FP8）采用更细粒度的微缩放分组（通常每 32 个元素一组，配共享指数缩放因子如 E8M0），对局部动态范围变化的适应性更强，但每组对应的 Scale 数量更多。
-- Scale 开销与 Overlap：细粒度 Scale 会带来额外的 Scale 读取、对齐与反缩放/微缩放计算开销。高性能实现中，会将 Scale 预取与主数据搬运流水化，并在 Scale 准备阶段与矩阵乘（MMA）执行阶段做重叠（提前加载下一组 Scale、在片上/张量路径中流水应用缩放），避免 Scale 成为关键路径阻塞。
+| | Block-wise FP8（DeepSeek-V3 式） | MXFP8（OCP Microscaling） |
+|---|---|---|
+| 粒度 | 激活 1×128，权重 128×128 | 每 32 个元素一组 |
+| scale 格式 | FP32 | E8M0（只能是 2 的整数次幂） |
+| scale 在哪里乘 | Hopper 的 FP8 MMA 不支持块缩放：沿 K 每 128 个元素把部分和提升到 CUDA Core 上乘 scale，再以 FP32 累加 | Blackwell 的 tcgen05 block-scaled MMA 在 Tensor Core 内部直接应用，不占 CUDA Core |
+| 开销 | scale 少，但 CUDA Core 上的提升与累加要和 MMA 争发射槽 | scale 多，要按硬件布局摆好并随数据一起搬运 |
 
-- **两者在硬件上的关键差异**：DeepSeek-V3 式的 block-wise FP8 中，激活按 1×128、权重按 128×128 分块，scale 为 FP32；Hopper 的 FP8 MMA 不支持块缩放，需要沿 K 每 128 个元素把部分和提升到 CUDA Core 上乘 scale，再以 FP32 累加。MXFP8 每 32 个元素共享一个 E8M0（2 的整数次幂）scale，Blackwell 的 tcgen05 block-scaled MMA 在 Tensor Core 内部直接应用 scale，不再占用 CUDA Core。
+**Overlap 怎么做**：block-wise FP8 要把"CUDA Core 乘 scale"与下一段 K 的 MMA 交错执行（如两个 warpgroup ping-pong），否则 Tensor Core 会等；MXFP8 要把 scale 的搬运（SMEM → TMEM）纳入流水，与主数据一起预取。NVFP4、MXFP4 等格式的完整对比见 3.7。
 
 ##### 9. TMA vs. cp.async 怎么选
 
-- 选 TMA：适合规则的多维张量 Tile（如标准 GEMM、Conv、规则 Attention 分块，带明确坐标、步长与 Swizzle 布局）。TMA 由硬件张量引擎完成地址计算与搬运，能显著减少线程指令开销与寄存器占用，吞吐更高。
-- 选 cp.async：适合非规则、间接寻址或动态/细粒度访存（如 Gather/Scatter、非对齐/变长索引、自定义稀疏或复杂指针偏移）。cp.async 由线程显式控制地址与拷贝粒度，灵活性更高，适合 TMA 难以直接表达的访存模式。
+规则的多维 tile（GEMM、Conv、规则的 Attention 分块）选 TMA，省线程指令和寄存器；Gather / Scatter、变长或间接索引这类 TMA 描述不了的访存选 cp.async。两者的机制差异和选择依据详见 2.6 详解一。
 
 ### 2.3 摩尔线程 AI Infra 一面
 
@@ -1586,18 +1562,13 @@ __global__ void gemv_warp_per_row(const float* __restrict__ A,
 
 ##### 一、一面：端到端 MFU 偏低怎么排查与优化？
 
-MFU 偏低，本质是**有效计算时间占总墙上时间的比例不够高**。排查链路按“**时间线看空档 → 算子级看瓶颈 → 架构/并行级改调度**”推进：
+MFU = 模型有效 FLOPs / (耗时 × 硬件峰值)。MFU 偏低，就是**有效计算时间占墙上时间的比例不够高**。排查按"时间线看空档 → 算子级看瓶颈 → 算法与并行层减少浪费"推进：
 
-1. **端到端时间线定位（PyTorch Profiler + Nsight Systems）**：
-   * 重点看 **CPU / Host 侧气泡**：频繁的 Python 调度、Host-Device 同步（如 `.item()`、打印/校验、动态 Shape 编译/重分配）导致 GPU Stream 断流。
-   * 看 **通信与计算重叠情况**：AllReduce / AllGather / ReduceScatter / All-to-All 是否被气泡卡住，通信量与计算量是否失衡，能否通过微批次切分、通信计算重叠或调整并行拓扑（TP / PP / EP / CP）压低通信暴露时间。
-
-2. **单算子瓶颈归因（Nsight Compute）**：
-   * 挑出端到端耗时占比最高的 Top 算子，看它是 **Compute-bound** 还是 **Memory-bound**（结合 Roofline 与 DRAM/SM 吞吐）。
-   * 排查算子级低效点：是否漏用 Tensor Core、访存是否非合并、寄存器/SMEM 过多拉低 Occupancy、小 Shape 导致尾块/SM 利用率不足，或存在可融合的碎算子（如 Norm、激活、RoPE、量化/反量化）。
-
-3. **有效算量与算法层收益**：
-   * 检查是否存在大量 Padding 废算、非必要重算或低效 Attention/GEMM 实现，在保证精度与 SLO 的前提下引入算子融合、合适量化精度或更优分块/流水调度。
+1. **端到端时间线（PyTorch Profiler + Nsight Systems）**：
+   - **Host 侧气泡**：Python 调度开销、Host-Device 同步（`.item()`、打印 / 校验、动态 shape 重编译或重分配）让 GPU stream 断流。
+   - **通信是否被掩盖**：AllReduce / AllGather / ReduceScatter / All-to-All 是否暴露在关键路径上；能否通过切 micro-batch、通信计算重叠或调整并行拓扑（TP / PP / EP / CP）压低暴露时间。
+2. **单算子归因（Nsight Compute）**：挑耗时占比最高的算子，用 Roofline 判断是 compute-bound 还是 memory-bound（方法见 2.3 详解 2），再查是否漏用 Tensor Core、访存不合并、Occupancy 过低、小 shape 尾块，以及可融合的碎算子（Norm、激活、RoPE、量化 / 反量化）。
+3. **算法层减少浪费**：大量 padding、不必要的重计算、低效的 Attention / GEMM 实现都会拉低 MFU；在保证精度和 SLO 的前提下，用算子融合、合适的量化精度和更好的分块 / 流水来消除。
 
 ---
 
@@ -1605,19 +1576,22 @@ MFU 偏低，本质是**有效计算时间占总墙上时间的比例不够高**
 
 ###### 1. Bank 组织与 Conflict 触发条件
 
-* **组织方式**：Shared Memory 逻辑上划分为 **32 个 Bank**，每个 Bank 宽度通常为 **32-bit（4 字节）**。按 4 字节字地址对齐看，地址 `addr`（以 4 字节为单位的字索引 `word_idx = byte_addr / 4`）映射到 `bank_id = word_idx % 32`。
-* **触发 Bank Conflict 的条件**：**同一个 Warp（32 个线程）在同一拍访存中**，有多个线程访问**同一个 Bank**，但访问的是**不同的 4 字节字地址（不同 Bank Line）**。
-  * 若多个线程访问**同一个 Bank 的同一个地址**，属于 **Broadcast / Multicast（广播）**，不构成冲突（1 拍完成）。
-  * 若某 Bank 被 $k$ 个不同地址访问，该 Bank 需串行响应 $k$ 次，冲突度取决于最大并发访问数（$k$-way conflict）。
+本节是 Bank Conflict 的主讲位置。
+
+- **组织方式**：Shared Memory 分为 **32 个 Bank**，每个 Bank 宽 **4 字节**。以 4 字节为单位的字索引 `word_idx = byte_addr / 4` 映射到 `bank_id = word_idx % 32`，即连续的 32 个字依次落在 Bank 0～31，每拍总带宽 128 字节。
+- **触发条件**：**同一个 Warp 在同一拍**，有多个线程访问**同一个 Bank 的不同字地址**。
+  - 多个线程访问同一 Bank 的**同一个地址**是广播（Broadcast），不算冲突。
+  - 某个 Bank 被 $k$ 个不同地址访问时要串行 $k$ 次，即 $k$-way conflict；整条指令的耗时由冲突最严重的 Bank 决定。
+  - 64 / 128 位的向量访存会按 phase 分批处理，判定口径见 2.6 详解四。
 
 ###### 2. 常见解决方法
 
-* **Padding**：在二维数组列维多补几个元素（如 `[rows][cols + pad]`），错开跨行同列元素的 Bank 映射，简单直接但占用额外 SMEM。
-* **Swizzle / XOR Swizzle**：不浪费 SMEM 容量，通过地址或坐标的位异或（如 `swizzled_col = col ^ ((row >> shift) & mask)`）把原本撞在同个 Bank 的访存打散到不同 Bank，同时尽量保留向量化读写（`float4` / `ldmatrix`）的连续性。
+- **Padding**：二维数组每行多补几个元素（如 `[rows][cols + pad]`），错开同列不同行的 Bank。简单，但占额外容量，且行首可能不再 16 字节对齐。
+- **Swizzle / XOR Swizzle**：对坐标做位异或（如 `swizzled_col = col ^ ((row >> shift) & mask)`），不占额外容量就能把冲突打散，同时保持 `float4` / `ldmatrix` 的连续性。转置的完整写法和"为什么无冲突"的证明见 2.5 手撕。
 
 ###### 3. 手撕：统计 32 个线程访存的 Bank Conflict 次数
 
-假设输入给出 32 个线程各自访问的**字节地址**（或 4 字节字偏移 `word_addrs[32]`），按 `bank = word_addr % 32` 分组。对每个 Bank 统计它收到的**不同 `word_addr` 数量** `distinct_words`（若 `distinct_words > 1`，该 Bank 产生 `distinct_words - 1` 次额外串行冲突，或按该 Bank 峰值冲突度统计；面试时先写清假设并和面试官对齐口径）：
+输入是 32 个线程各自访问的 4 字节字地址 `word_addrs[32]`，按 `bank = word_addr % 32` 分组，统计每个 Bank 收到多少个**不同**的字地址。下面按"每个 Bank 多出的串行次数之和"计数；也有面试官要的是"最大冲突度"（取各 Bank 不同地址数的最大值），写之前先和面试官对齐口径：
 
 ```cpp
 #include <array>
@@ -1648,36 +1622,41 @@ int count_bank_conflicts(const std::array<uint32_t, 32>& word_addrs) {
 
 ```
 
-*补充细节*：若考的是 64-bit / 128-bit 向量访存（如 16 字节 `float4`），一个线程会跨连续 4 个 4-字节 Bank（例如从 `b` 到 `(b + 3) % 32`），把每个线程拆成它占用的 4 个 `word_addr` 塞入同样的逻辑即可。
+**补充**：若考的是 128-bit 向量访存（`float4`），一个线程占连续 4 个 Bank（从 `b` 到 `(b + 3) % 32`）。硬件会把 warp 分成 4 个 phase、每个 phase 8 个线程处理，所以应按 phase 分组，每组内把每个线程拆成它占用的 4 个 `word_addr`，再套用上面的逻辑。
 
 ---
 
 ##### 三、Ampere → Hopper → Blackwell 与 B300 vs. B200
 
+三代的逐项对比表见 3.5 一，这里按题目给出两份清单。
+
 ###### 1. Hopper 相比 Ampere 的核心变化
 
-* **TMA（Tensor Memory Accelerator）**：硬件张量搬运引擎，支持多维 Tile 异步搬运与 Swizzle，大幅减少线程地址计算与寄存器开销。
-* **WGMMA（Warpgroup MMA）**：以 4 个 Warp（128 线程）组成的 Warpgroup 协同发射矩阵乘，操作数可直接来自 Shared Memory，提升张量计算吞吐。
-* **Warp Specialization**：在 CTA 内将不同 Warp 划分为 Producer（专责数据搬运/准备）与 Consumer（专责张量计算），配合 `mbarrier` 构建更深流水。
-* **Cluster / Multicast**：引入 Thread Block Cluster，支持集群内分布式共享内存访问以及向多个 CTA 做 **Multicast（组播）** 加载，降低重复读 HBM 的带宽压力。
+- **TMA（Tensor Memory Accelerator）**：硬件搬运引擎，异步搬运多维 Tile 并支持 Swizzle，省掉线程的地址计算和寄存器开销。
+- **WGMMA（Warpgroup MMA）**：4 个 Warp（128 线程）组成的 Warpgroup 协同发射矩阵乘，操作数可直接来自 Shared Memory。
+- **Warp Specialization**：CTA 内的 Warp 分成 Producer（搬运）与 Consumer（计算），配合 `mbarrier` 构建更深的流水。
+- **Cluster / Multicast**：Thread Block Cluster 内可以访问彼此的 Shared Memory（DSMEM），TMA 可以一次加载组播给多个 CTA，减少重复读 HBM。
+- **FP8 Tensor Core**：原生支持 E4M3 / E5M2。
 
-###### 2. Blackwell 相比 Hopper 的核心变化
+###### 2. Blackwell 相比 Hopper 的核心变化（数据中心卡 sm_100）
 
-* **Tensor Memory（TMEM）**：新增 SM 级专用矩阵存储/累加空间，缓解通用寄存器文件压力与跨 Warp 搬运瓶颈。
-* **TCGEN05**：第五代 Tensor Core 指令路径，支持单 Warp 发起张量矩阵运算并与 TMEM / 异步流水深度协同。
-* **2-SM MMA**：支持双 SM 协作完成更大矩阵分块计算，进一步摊薄分块边界与调度开销。
-* **MXFP8 / MXFP4**：原生支持微缩放浮点格式（如 `MXFP8`、`MXFP4`），在更细粒度子块上维护共享缩放因子，兼顾低比特吞吐与数值精度。
+- **Tensor Memory（TMEM）**：每个 SM 新增的专用累加存储，MMA 的累加器放在这里，不再占寄存器文件。
+- **tcgen05 指令（常称 UMMA）**：第五代 Tensor Core 指令，由**单个线程**发起，操作数用 SMEM 描述符给出，结果写入 TMEM，用 `tcgen05.commit` + mbarrier 等待完成。为什么不再需要整个 Warp Group 见 3.5 一。
+- **2-SM MMA**：一对 SM（CTA pair）协作计算一个更大的 Tile，操作数分摊在两个 SM 的 Shared Memory 里，降低每个 SM 的容量和带宽压力。
+- **MXFP8 / MXFP6 / MXFP4 / NVFP4**：原生支持块缩放格式，scale 在 Tensor Core 内部应用（格式对比见 3.7）。
+
+注意消费级 Blackwell（sm_120，RTX 50 系）没有 TMEM 和 tcgen05，这些特性只在数据中心卡上有。
 
 ###### 3. B300 相比 B200 的变化
 
 B300（Blackwell Ultra）相比 B200 的主要变化：
 
-* **Attention 相关的 SFU 吞吐翻倍**：`exp` 等超越函数指令（MUFU.EX2）的吞吐约为 B200 的 2 倍，直接缓解 Softmax 的 `exp` 瓶颈，这与下文 FA4 的动机一致。
-* **NVFP4 稠密算力约提升 1.5 倍**。
-* **显存**：HBM3e 容量提升到 288 GB。
-* **取舍**：FP64 等对 AI 推理不重要的算力被大幅削减，把芯片面积让给低精度计算与 SFU。
+- **Attention 相关的 SFU 吞吐翻倍**：`exp` 等超越函数（MUFU.EX2）的吞吐约为 B200 的 2 倍，直接缓解 Softmax 的 `exp` 瓶颈，与下文 FA4 的动机一致。
+- **NVFP4 稠密算力约提升 1.5 倍**。
+- **显存**：HBM3e 容量提升到 288 GB。
+- **取舍**：FP64 等对 AI 推理不重要的算力被大幅削减，面积让给低精度计算和 SFU。
 
-* **为什么 SFU 数量很重要？** Attention 中的 `exp`、LayerNorm/RMSNorm 中的 `rsqrt`、激活函数中的超越运算等都依赖 SFU。当 Tensor Core 算力持续攀升时，Softmax / 激活 / 缩放里的超越函数容易成为新的吞吐瓶颈；增加 SFU 相当于直接抬高了非矩阵超越运算的硬件吞吐上限。
+**为什么 SFU 数量很重要**：Attention 的 `exp`、RMSNorm 的 `rsqrt`、激活函数里的超越运算都走 SFU。Tensor Core 算力一代代翻倍，而 SFU 没有同步增长，Softmax 这类非矩阵运算就成了新的瓶颈；增加 SFU 直接抬高了这部分的上限。
 
 ---
 
@@ -1685,10 +1664,12 @@ B300（Blackwell Ultra）相比 B200 的主要变化：
 
 ###### 1. FlashAttention 1～4 演进脉络
 
-* **FA1**：提出分块（Tiling）与 Online Softmax，避免在 HBM 中物化 $N \times N$ 注意力矩阵，将显存从 $O(N^2)$ 降到 $O(N)$。
-* **FA2**：调整外层/内层循环顺序，减少非矩阵乘（Non-MatMul）FLOPs 与 SMEM 读写同步，优化 Warp 间任务切分，提升并行度。
-* **FA3（Hopper 针对性优化）**：利用 TMA、`WGMMA` 与 Warp Specialization 实现异步加载、GEMM 与 Softmax 流水重叠，并支持 FP8 Attention（块级量化，加上 incoherent processing：用 Hadamard 随机正交变换打散离群值）。
-* **FA4（Blackwell 针对性优化）**：围绕 Blackwell 新硬件特性（如 `TCGEN05` / `TMEM`、更大张量吞吐与 **SFU** 能力）进一步压榨 Softmax / `exp` 路径开销，让非矩阵计算不再拖慢张量核流水。
+原理和手写代码见 1.6 Q6–Q7，推导与反向见 4.4 Q1。这里只讲演进：
+
+- **FA1**：分块（Tiling）+ Online Softmax，不在 HBM 中物化 $N \times N$ 的注意力矩阵，额外显存从 $O(N^2)$ 降到 $O(N)$。
+- **FA2**：外层循环改为遍历 Q 块（各 CTA 独立处理不同的 Q 块，并行度更高）；把除以 $l$ 推迟到最后，减少非矩阵乘 FLOPs；Warp 间按 Q 切分，减少 SMEM 同步。
+- **FA3（Hopper）**：TMA、WGMMA 与 Warp Specialization 实现异步加载，GEMM 与 Softmax 流水重叠（详见 2.5 四）；支持 FP8 Attention（块级量化，加上 incoherent processing：用 Hadamard 随机正交变换打散离群值）。
+- **FA4（Blackwell）**：基于 tcgen05 / TMEM，重点压低 Softmax 中 `exp` 和 rescale 的开销，让非矩阵计算不再拖慢 Tensor Core（见下文 2、3）。
 
 ###### 2. FA4 为什么要优化 Softmax / Exp？
 
@@ -1696,8 +1677,8 @@ B300（Blackwell Ultra）相比 B200 的主要变化：
 
 ###### 3. FA4 延迟更新 Max 与 Exp 近似的大致思路
 
-* **Exp 近似：把一部分 exp 从 SFU 挪到 FMA 单元**。SFU（MUFU.EX2）每个 SM 每周期的吞吐远低于 FMA。FA4 对一部分元素改用软件实现的 $2^x$：拆成整数部分和小数部分，$2^x = 2^{\lfloor x \rfloor} \cdot 2^{x - \lfloor x \rfloor}$，小数部分用低阶（约三次）多项式在 FMA 单元上近似，整数部分直接加到浮点数的指数位上。SFU 与 FMA 两条流水同时算 exp，总吞吐提高；在 BF16 输出精度下，多项式误差可以忽略。
-* **延迟更新 Max（条件 rescale）**：传统 online softmax 每处理一个新块，只要行最大值变大，就要用 $e^{m_{\text{old}} - m_{\text{new}}}$ 重缩放整个输出累加器 $O$。FA4 只在最大值的增长超过阈值（如 $\log_2 256 = 8$）时才真正 rescale，否则继续沿用旧的最大值作为指数基准。分子 $O$ 与分母 $l$ 用的是同一个基准，最后相除时基准会抵消，结果仍然精确；阈值只是保证 $e^{s - m}$ 不会溢出。这样跳过了绝大多数 rescale，而且 rescale 交给专门的 correction warpgroup 执行，不阻塞 MMA 流水。
+- **Exp 近似：把一部分 exp 从 SFU 挪到 FMA 单元**。SFU（MUFU.EX2）每个 SM 每周期的吞吐远低于 FMA。FA4 对一部分元素改用软件实现的 $2^x$：拆成整数部分和小数部分，$2^x = 2^{\lfloor x \rfloor} \cdot 2^{x - \lfloor x \rfloor}$，小数部分用低阶（约三次）多项式在 FMA 单元上近似，整数部分直接加到浮点数的指数位上。SFU 与 FMA 两条流水同时算 exp，总吞吐提高；在 BF16 输出精度下，多项式误差可以忽略。
+- **延迟更新 Max（条件 rescale）**：传统 online softmax 每处理一个新块，只要行最大值变大，就要用 $e^{m_{\text{old}} - m_{\text{new}}}$ 重缩放整个输出累加器 $O$。FA4 只在最大值的增长超过阈值（如 $\log_2 256 = 8$）时才真正 rescale，否则继续沿用旧的最大值作为指数基准。分子 $O$ 与分母 $l$ 用的是同一个基准，最后相除时基准会抵消，结果仍然精确；阈值只是保证 $e^{s - m}$ 不会溢出。这样跳过了绝大多数 rescale，而且 rescale 交给专门的 correction warpgroup 执行，不阻塞 MMA 流水。
 
 ### 2.5 平头哥性能分析一面
 
@@ -1757,13 +1738,14 @@ FlashAttention-3（FA3）针对 Hopper（sm_90）架构的特性，把矩阵乘�
 
 ##### 六、手撕：Shared Memory 矩阵转置（XOR Swizzle 避免 Bank Conflict）
 
-以 rows × cols 的 float 矩阵转置为例，使用 TILE_DIM = 32、每行 32 个 float（正好对应 32 个 Bank，每个 Bank 4 字节）。
+以 rows × cols 的 float 矩阵转置为例，Tile 为 32 × 32，每行 32 个 float 正好对应 32 个 Bank（Bank 的基础知识见 2.4 二面）。
 
-- 若直接按 __shared__ float tile[32][32] 读写：
-- 写入时：同 Warp 内相邻线程写同一行相邻列（tile[r][c]），连续地址落在 Bank 0 ~ 31，无冲突。
-- 读取转置时：同 Warp 内相邻线程读同一列不同行（tile[c_idx][r_idx]），相邻线程访问的都是同一列 c_idx 的不同行；由于行宽是 32 个 float，同一列不同行的元素 bank = (r * 32 + c) % 32 = c % 32 全部撞在同一个 Bank，产生严重的 32-way Bank Conflict。
+如果直接用 `__shared__ float tile[32][32]`：
 
-下面给出使用 XOR Swizzle（col_swizzled = col ^ row）的 CUDA 实现（不增加额外列 Padding）：
+- **写入**：同一 Warp 的线程写同一行的相邻列 `tile[r][c]`，地址连续，落在 Bank 0～31，无冲突。
+- **转置读出**：同一 Warp 的线程读同一列的不同行 `tile[c][r]`。元素 $(r, c)$ 的 bank 为 $(32r + c) \bmod 32 = c$，32 个线程全部落在同一个 Bank，是 32-way 冲突。
+
+下面用 XOR Swizzle（物理列 = 逻辑列 ^ 行号）实现，不需要 Padding：
 
 ```cuda
 #include <cuda_runtime.h>
@@ -1831,6 +1813,9 @@ TMA（Tensor Memory Accelerator） 是 Hopper 及后续架构引入的硬件级�
 - 同步与流水机制：
   - TMA：天然契合 mbarrier + transaction byte count（expect_tx），硬件在整块字节传输完成后自动记录到达字节数，实现轻量、解耦的 Producer-Consumer 异步流水。
   - cp.async：常见按 cp.async.commit_group 与 cp.async.wait_group 等分组/协作同步方式等待搬运完成，在深流水与多角色 Warp Specialization 下不如 TMA + mbarrier 灵活。
+- 怎么选：
+  - 选 TMA：规则的多维 Tile（标准 GEMM、Conv、规则的 Attention 分块），有明确的坐标、步长和 Swizzle 布局。地址计算交给硬件，省线程指令和寄存器，吞吐更高；还能配合 Cluster 做 Multicast。
+  - 选 cp.async：不规则或间接寻址的访存（Gather / Scatter、变长或非对齐的索引、自定义稀疏格式），由线程自己算地址和拷贝粒度，灵活性更高，能表达 TMA 描述符描述不了的模式。
 
 ##### 二、mbarrier 怎样初始化、通知和等待？
 
@@ -1867,19 +1852,16 @@ $$\text{Theoretical Occupancy} = \frac{\text{单个 SM 驻留的 Warp 数}}{\tex
 
 ##### 四、Bank Conflict 怎么分析？
 
-Shared Memory 有 32 个 Bank（每 Bank 宽 4 字节）。分析 Bank Conflict 的实用判据是：对比“理论最少需要的 Wavefront 数”与“实际发生的 Wavefront 数”是否一致。
+Bank 的组织和冲突条件见 2.4 二面。这里的重点是**判据**：比较一条 shared memory 指令"理论最少需要的 wavefront 数"和"实际发生的 wavefront 数"（Nsight Compute 里的 shared wavefronts），两者相等就没有冲突。
 
-- 触发本质：当一个 Warp（32 线程）在同一拍发起访存时，若多个线程落在同一个 Bank 且访问的是不同的地址，单次访存会被拆成多个串行拍（Wavefront）完成。
-- 64-bit / 向量访存的常见误区：线程做 64-bit（8B）或 128-bit（16B）访问时，本身就会跨多个连续 4B Bank（例如 64-bit 跨 2 个 Bank），因此天然会分成多个拍/阶段推进。只要没有多余的同 Bank 跨地址碰撞，且整体能打满 Bank 的 128B/周期带宽，就不算由 Bank Conflict 造成的额外串行损失。
-- 快速分析口诀：看一个 Warp 的访存映射到 32 个 Bank 的分布，理论最少 Wavefront 数（由单线程访存宽度与跨 Bank 跨度决定）和实际 Wavefront 数相等就说明没有 Bank Conflict；实际次数偏高，说明出现了 Bank 碰撞，需用 Padding 或 Swizzle 打散。
+- **理论最少值怎么算**：Bank 每拍总共提供 128 字节。一个 warp 访问 32 × 4 = 128 字节时最少 1 个 wavefront；64 位访问共 256 字节，最少 2 个（按半个 warp 分 phase）；128 位访问共 512 字节，最少 4 个（按 8 个线程一组分 phase）。
+- **常见误区**：64 / 128 位访存本来就要多个 phase，wavefront 数大于 1 不等于有冲突。只有实际值超过理论最少值，多出的部分才是 Bank Conflict 造成的，这时再用 Padding 或 Swizzle 打散。
 
 ##### 五、大融合 Kernel 为什么最后可能拆开？
 
-算子融合能省掉中间结果写回 HBM/DDR 的带宽和多次 Kernel Launch 开销，但过度融合会带来反作用，拆开的常见原因包括：
+融合省掉了中间结果的写回和多次 launch，但过度融合会带来寄存器压力（Occupancy 下降、甚至溢出）、同步与分支变复杂、丢失 stream 并行和通信重叠的机会，这时拆开反而更快。详见 1.1 Q3 第四部分。
 
-1. 寄存器压力与 Occupancy 恶化：把过多算子塞进一个 Kernel，单线程寄存器需求暴涨，导致驻留 Warp 减少、延迟隐藏能力下降，甚至触发寄存器溢出（Register Spill）到 Local Memory。
-2. 同步与控制流复杂度上升：融合后若内部存在跨阶段 Barrier、全局归约或复杂条件分支，会导致部分线程空等，降低流水效率。
-3. 并行与 Overlap 机会受限：把原本可以放在不同 Stream 或独立阶段执行的计算硬绑在一个大 Kernel 里，可能丧失通信与计算、或两段独立工作之间并发重叠的空间。
+回答时最好举一个实际例子：融合后用 Nsight Compute 看到寄存器数和 Occupancy 的变化、出现了 `LDL` / `STL`，拆开后端到端时间反而下降。
 
 ##### 六、Transformer 计算量手推与长序列瓶颈演变
 
@@ -1887,7 +1869,7 @@ Shared Memory 有 32 个 Bank（每 Bank 宽 4 字节）。分析 Bank Conflict 
 
 ###### 1. 计算量手推（FLOPs，按 1 次乘加 = 2 FLOPs 估算）
 
-线性投影层（Q/K/V 投影、输出投影 $O_{\text{proj}}$、MLP 各 Linear）： 单个矩阵乘 $(B \cdot S, C_{\text{in}}) \times (C_{\text{in}}, C_{\text{out}})$ 约为：
+- 线性投影层（Q/K/V 投影、输出投影 $O_{\text{proj}}$、MLP 各 Linear）：单个矩阵乘 $(B \cdot S, C_{\text{in}}) \times (C_{\text{in}}, C_{\text{out}})$ 约为：
 
 $$\text{FLOPs}_{\text{linear}} \approx 2 \times B \times S \times C_{\text{in}} \times C_{\text{out}}$$
 
@@ -1909,13 +1891,11 @@ $$\text{FLOPs}_{\text{attn}} \approx 2 B H S^2 d + 2 B H S^2 d = 4 B H S^2 d$$
 
 ##### 七、现场算法题：连续任务分配与最小化最大完成时间
 
-- 题目：给定 $N$ 个连续任务的耗时数组 tasks[0..N-1]（非负），分给 $M$ 张相同算力的卡，每张卡至少分配 1 个连续任务段，求所有卡中最大完成时间（Makespan）的最小值。
-- 核心思路：二分答案 + 贪心校验
-- 单调性：若最大时间上限 $T$ 可行，则任何大于 $T$ 的上限也一定可行；反之若 $T$ 不可行，更小的上限也不可行。因此可在 [max(tasks), sum(tasks)] 上二分 $T$。
-- 贪心分组判断 can_finish(T)：
-  - 从左到右扫描任务，当前卡累计耗时 cur_sum；
-  - 若 cur_sum + tasks[i] > T，则必须开启下一张卡（cards_used++，cur_sum = tasks[i]）；否则归入当前卡（cur_sum += tasks[i]）。
-  - 因为每个任务本身不超过 max(tasks) <= T，单张卡一定能放下单个任务；扫描结束后若 cards_used <= M，说明在上限 $T$ 内可行（若卡数还有富余，也可把多余的卡拆出单任务段，满足“每张至少一个任务”的前提是 $N \ge M$）。
+- **题目**：给定 $N$ 个连续任务的耗时 `tasks[0..N-1]`（非负），分给 $M$ 张相同的卡，每张卡分到一段连续任务且至少一个，求最大完成时间（makespan）的最小值。
+- **思路：二分答案 + 贪心校验**。
+  - **单调性**：上限 $T$ 可行，则任何更大的上限也可行，所以在 `[max(tasks), sum(tasks)]` 上二分 $T$。
+  - **贪心校验 `can_finish(T)`**：从左到右扫描，累计当前卡的耗时；加上下一个任务会超过 $T$ 时就换下一张卡。扫描结束时用到的卡数不超过 $M$ 即可行。
+  - **为什么"每张至少一个"不影响答案**：只要 $N \ge M$，用到的卡少于 $M$ 时，可以从已有的段里拆出单个任务分给空卡，最大值不会变大。
 
 ```cpp
 #include <algorithm>
@@ -1983,21 +1963,21 @@ long long min_max_completion_time(const std::vector<long long>& tasks, int M) {
 11. 介绍一下装饰器
 12. 介绍一下装饰器内部实现
 13. coding：手撕pytorch逐通道直方图，不能用for循环
-14. 反问：NV面试需要什么能力，我不太会Infra。 回答：不需要精通，主要结合经历和基础和Coding看综合能力
+14. 反问：NV 面试需要什么能力，我不太会 Infra？回答：不需要精通，主要结合经历、基础和 coding 看综合能力
 
 #### 参考答案
 
 ##### 1. 自我介绍（面试通用框架与示例）
 
-重点讲清背景、技术栈、核心项目与量化成果、匹配岗位的动机，控制在 1～2 分钟内，突出可落地的工程指标。
+本节是自我介绍的主讲位置，其他场次的自我介绍都按这个结构准备。重点讲清背景、技术栈、核心项目与量化成果、匹配岗位的动机，控制在 1～2 分钟内，突出可落地的工程指标。
 
 - 结构建议：
-  1. 一句话定位：学历背景 + 核心方向（如 AI 系统/推理加速/GPU 算子或全栈工程）。
-  2. 核心经历与亮点：挑 1～2 个最贴合岗位的项目，讲清遇到的瓶颈、采用的方案、实测收益。
-  3. 收尾衔接：为什么看重当前岗位或团队。
-- 示例模板：
+  1. 一句话定位：学历背景 + 核心方向（如 AI 系统 / 推理加速 / GPU 算子）。
+  2. 核心经历与亮点：挑 1～2 个最贴合岗位的项目，讲清遇到的瓶颈、采用的方案、实测收益（带测试口径）。
+  3. 收尾衔接：为什么看重这个岗位或团队。
+- 示例模板（方括号处换成自己的信息）：
 
-> 面试官您好，我是 [姓名]，[学历与学校]，目前在 [公司 / 城市] 从事 AI 架构与机器学习系统工程相关工作。我主要聚焦 GPU 算子优化、大模型推理加速与底层性能分析，熟悉 CUDA、Triton、PTX/SASS 以及 Nsight Compute 等工具链，也做过推理引擎调度、量化与基准测试相关工作。在推理优化实践中，我围绕算子融合、低比特量化、注意力分块与解码流水做过不少针对性调优与性能归因，能够从端到端延迟和硬件利用率两个维度定位瓶颈。今天很高兴能和您交流，希望能结合我的系统与算子经验为团队带来实际提升。
+> 面试官您好，我是 [姓名]，[学历与学校]，目前在 [公司 / 城市] 从事 AI 架构与机器学习系统工程相关工作。我主要聚焦 GPU 算子优化、大模型推理加速与底层性能分析，熟悉 CUDA、Triton、PTX / SASS 以及 Nsight Compute 等工具链，也做过推理引擎调度、量化与基准测试相关工作。比如在 [项目] 中，我发现 [瓶颈]，通过 [方案] 把 [指标] 从 [A] 优化到 [B]（[硬件、batch、测试口径]）。今天很高兴能和您交流，希望能结合我的系统与算子经验为团队带来实际提升。
 
 ##### 2. 介绍一下 Transformer
 
@@ -2026,11 +2006,11 @@ Transformer 是基于 Self-Attention（自注意力机制） 的序列建模架�
 
 在因果自注意力（Causal Self-Attention）中，位置 $t$ 的 Token 只能关注 $\le t$ 的历史 Token。自回归解码时，第 $t$ 步新生成的 Token 不会改变前面 $1 \dots t-1$ 个 Token 对应的 $K_{1:t-1}, V_{1:t-1}$ 向量。因此将历史 $K, V$ 缓存下来直接复用，与每步重新算一遍历史 $K, V$ 在数学上是等价的（仅在极少数低精度累加顺序变化时可能存在微小的浮点舍入差异）。
 
-**怎么优化 KV Cache？**
+**怎么优化 KV Cache？** 三个方向，完整清单见 4.3：
 
-1. 架构层减量：使用 GQA（Grouped-Query Attention） 或 MLA（Multi-Head Latent Attention） 减少每个 Token 需要缓存的 KV 维度。
-2. 显存管理与复用：采用 PagedAttention 分块管理消除外部碎片；启用 Prefix Caching 复用共享 Prompt 前缀。
-3. 压缩与量化：对 KV 做 FP8 / INT8 / INT4 量化，或结合滑动窗口、长上下文驱逐/压缩策略降低显存占用与访存带宽压力。
+1. 结构上减量：GQA / MQA、MLA，减少每个 token 要缓存的 KV（对比见 4.4 Q3）。
+2. 管理与复用：PagedAttention 分页消除碎片；Prefix Caching 复用共享前缀。
+3. 压缩：KV 量化（FP8 / INT8 / INT4）、滑动窗口与 token 驱逐。
 
 ##### 5. Transformer 的因果掩码，具体数学怎么做的，有没有变 $QK$？
 
@@ -2205,10 +2185,11 @@ if __name__ == "__main__":
 
 ###### 2. Router 做了什么工作？
 
-- Router 是 PD 分离与多副本调度的核心控制面，主要负责：
-- 前缀缓存感知（Cache-aware Routing）：结合前缀树/Radix 缓存视图，把请求导向命中前缀最多的 P 实例（或已持有对应 KV 的节点），减少重复 Prefill 计算。
-- 负载均衡与拥塞规避：综合考虑 P 实例与 D 实例的队列长度、活跃请求数、KV Cache 显存占用率及预估 TTFT/TPOT，避免单点热点打爆。
-- P-D 配对与传输协调：在 PD 分离中为请求选定目标 P 实例和目标 D 实例，协调两端的 KV 传输建立、超时/重试与失败兜底。
+Router 是 PD 分离与多副本调度的控制面，主要负责：
+
+- **前缀缓存感知（Cache-aware Routing）**：结合前缀树 / Radix 缓存视图，把请求导向命中前缀最多的 P 实例（或已持有对应 KV 的节点），减少重复 Prefill。
+- **负载均衡与拥塞规避**：综合 P、D 实例的队列长度、活跃请求数、KV Cache 占用率和预估 TTFT / TPOT，避免热点实例被打爆。缓存命中与负载怎么一起打分，详见 3.5 二。
+- **P-D 配对与传输协调**：为请求选定 P 实例和 D 实例，协调两端 KV 传输的建立、超时重试与失败兜底。
 
 ###### 3. PD 分离的 KV 是怎么传输的？
 
@@ -2221,10 +2202,12 @@ KV 传输的核心是在保证低延迟、高吞吐且不阻塞计算流的前�
 
 ###### 4. 常用的并行策略有哪些？
 
-- TP（Tensor Parallelism，张量并行）：把单层权重矩阵（如 Attention 投影、MLP）切分到多卡并行计算，层内涉及 AllReduce / ReduceScatter / AllGather，适合高带宽卡间互联（通常单机内）。
-- PP（Pipeline Parallelism，流水线并行）：按网络层切分模型到不同 Stage，靠微批次（Micro-batch）流水掩盖阶段间点对点通信，适合跨节点扩展，但需控制流水气泡。
-- EP（Expert Parallelism，专家并行）：针对 MoE 模型将不同 Expert 放到不同设备上，Token 按路由分发（Dispatch）与聚合（Combine）。
-- DP / CP（Data / Context Parallelism）：DP 复制模型权重处理不同数据/请求分片；CP（如 Ring Attention / Ulysses / DCP）在长上下文下切分序列维度，降低单卡序列显存与计算压力。
+- **TP（张量并行）**：层内切权重矩阵，每层有 AllReduce（或 ReduceScatter + AllGather），适合节点内高带宽互联。Column / Row 切法详见 1.2。
+- **PP（流水线并行）**：按层切成多个 stage，靠 micro-batch 流水掩盖点对点通信，可以跨节点，但有气泡（见 4.4 Q5）。
+- **EP（专家并行）**：MoE 的不同专家放在不同卡上，token 按路由 dispatch / combine（见 2.2 详解 1）。
+- **DP / CP**：DP 复制模型处理不同请求；CP 沿序列维切分长上下文，具体有 Ring Attention、Ulysses、DCP（见 2.2 详解 2）。
+
+各种并行的通信量对比见 4.4 Q5。
 
 ###### 5. 工作中优化的模型，P 和 D 通常用哪些并行策略？
 
@@ -2247,14 +2230,17 @@ PD 配比（P 实例数与 D 实例数的比例）没有放之四海而皆准的
 2. Verify 阶段：将这 $K$ 个候选 Token 拼成短序列，送入目标大模型做一次前向计算，同时得到这 $K$ 个位置对应的目标概率分布。
 3. Accept / Reject 与回退：按顺序逐个校验候选 Token（通过接受概率判定）；若第 $1 \dots m$ 个被接受，则直接采纳这 $m$ 个 Token，并在第 $m+1$ 步按目标分布采样修正（若全部接受还可额外采样 1 个新 Token）；丢弃 $m+1$ 之后的多余草稿状态，推进 KV Cache 与序列位置进入下一轮。
 
+接受率、加速比公式、草稿模型的选择和 tree attention 的正确性见 4.4 Q9。
+
 ##### 三、问题排查、国产卡视角、算子优化与 FlashAttention
 
 ###### 8. 优化中的一些问题怎么分析解决的？
 
-- 通用排障闭环是：复现与隔离 → 指标归因 → 提出假设与验证 → 回归与固化：
-- 端到端抖动/慢请求：先拆解网关、排队、Prefill、KV 传输、Decode 各阶段耗时，定位是负载不均、KV 驱逐/重算、通信阻塞还是长尾请求。
-- 算子性能不达标：用 Profiler / 硬件性能计数器区分 Compute-bound 还是 Memory-bound，检查访存合并、Bank Conflict、寄存器/片上存储占用、流水气泡与算子融合机会。
-- 精度异常（如量化/投机解码/算子融合后）：先做逐层/逐算子误差对比（余弦相似度、MSE、Logits 差异），排查 Scale 粒度、离群值、累加精度或非确定性/边界索引 Bug，再针对性修复并做全量回归。
+通用排障闭环是：复现与隔离 → 指标归因 → 提出假设与验证 → 回归与固化。按问题类型：
+
+- **端到端抖动 / 慢请求**：拆解网关、排队、Prefill、KV 传输、Decode 各阶段耗时，判断是负载不均、KV 驱逐 / 重算、通信阻塞还是长尾请求。
+- **算子性能不达标**：见下面第 10 题。
+- **精度异常**（量化、投机解码、算子融合之后）：逐层 / 逐算子对比误差（余弦相似度、MSE、logits 差异），排查 scale 粒度、离群值、累加精度、非确定性或边界索引 bug，修复后做全量回归。难复现问题的讲法见 3.6 Q3。
 
 ###### 9. 讲述某国产卡的架构
 
@@ -2266,20 +2252,19 @@ PD 配比（P 实例数与 D 实例数的比例）没有放之四海而皆准的
 
 ###### 10. 做算子的优化怎么分析？
 
-1. 计算访存比与 Roofline 定位：算出算子的 FLOPs 与访存字节数（Arithmetic Intensity），对照硬件算力与带宽峰值，判断是 Compute-bound 还是 Memory-bound。
-2. 针对瓶颈拆解抓手：
-   - Memory-bound：减少全局内存读写（算子融合、低比特量化/压缩）、保证向量化与合并访存、提升 Cache/片上复用、隐藏访存延迟。
-   - Compute-bound：提高张量/矩阵指令利用率、合理 Tiling 大小、优化片上布局与寄存器占用、减少指令发射与同步等待。
-3. 验证与收益量化：每次只改一个变量做对照实验，记录单算子耗时、硬件指标变化与端到端收益。
+1. **Roofline 定位**：算出算子的 FLOPs 与访存字节数（算术强度），与硬件的 ridge point（峰值算力 / 峰值带宽）比较，判断是 compute-bound 还是 memory-bound。
+2. **按瓶颈找抓手**：
+   - memory-bound：减少全局内存读写（融合、低比特）、向量化与合并访存、提高片上复用、保持足够多的在途请求隐藏延迟。离带宽上限多远才值得继续优化，见 2.3 详解 2。
+   - compute-bound：提高 Tensor Core 利用率、合理的 Tiling、优化片上布局与寄存器占用、减少发射和同步等待。
+3. **验证收益**：每次只改一个变量做对照，记录单算子耗时、硬件指标变化和端到端收益。
 
 ###### 11～12. 讲讲 FlashAttention 及其优势
 
-FlashAttention 通过 Tiling（分块） 与 Online Softmax（在线软最大化），在计算 Self-Attention 时避免将完整的 $N \times N$ 注意力分数矩阵与概率矩阵写入片外 HBM，而是在片上 SRAM 中分块完成 $QK^T$、局部 Softmax 与乘 $V$ 累加。
+原理（Tiling + Online Softmax）见 1.6 Q6，推导见 4.4 Q1。回答"优势"时讲三点：
 
-- 核心优势：
-  1. 显存占用从 $O(N^2)$ 降为 $O(N)$：大幅扩展可支持的最大上下文长度与并发 Batch 规模。
-  2. 显著减少 HBM 读写、提升实际运行速度：Attention 往往受制于 HBM 带宽，减少 $N \times N$ 矩阵的片外往返能带来可观的实际墙上时间加速。
-  3. 精确等价：Online Softmax 通过维护滚动最大值和归一化分母做重缩放，在数学上与标准 Attention 保持一致。
+1. **额外显存从 $O(N^2)$ 降到 $O(N)$**：不物化 $N \times N$ 的分数矩阵和概率矩阵，支持更长的上下文和更大的 batch。
+2. **HBM 读写大幅减少，实际更快**：Attention 受带宽限制，省掉 $N \times N$ 矩阵的往返就是省时间；反向用重计算代替存储，多算一点但更快。
+3. **结果精确**：只改变计算顺序，没有近似，与标准 Attention 的差别只来自浮点舍入顺序。
 
 ##### 四、MLA 的 Prefill / Decode 与矩阵吸收原理
 
@@ -2411,7 +2396,7 @@ SGLang 的 RadixAttention 用基数树（Radix Tree）管理 KV Cache 块，按 
 
 ###### 3. 多级缓存何时有正收益？
 
-- 核心判据是“加载代价小于重算代价”（并计入传输/排队对关键路径的影响）：
+核心判据是"加载代价小于重算代价"（并计入传输 / 排队对关键路径的影响）：
 
 $$\text{Time}_{\text{load}}(G_2 \to G_1) < \text{Time}_{\text{recompute}}(\text{hit prefix})$$
 
@@ -2444,23 +2429,21 @@ $$\text{MAPE} = \frac{1}{n} \sum_{i=1}^{n} \left\vert{} \frac{y_i - \hat{y}_i}{y
 
 ###### 3. PD 分离仿真核心设计
 
-- 单进程事件驱动仿真常用虚拟时钟 + 状态机快速评估配比、路由与调度策略：
-- 状态机流转：请求典型状态为 waiting_prefill → prefill → kv_transit → decode（必要时含排队/重算/抢占状态），每个事件推进虚拟时间戳并触发下一状态转换。
-- P / D Worker 绑定与 Pool：P 实例与 D 实例按 KV Cache 容量与算力能力建模；按 worker_pool / replicas 组织实例组，内部映射 TP、PP、DP 并行配置。
+单进程、事件驱动的仿真，用虚拟时钟 + 状态机快速评估配比、路由与调度策略：
 
-Chunked Prefill + Decode 优先（Mix Chunk 优先 Decode）：在混合或受限调度场景下，优先保障活跃请求的 Decode 步进以守住 TPOT，剩余算力与 Token 预算再分给 Chunked Prefill，避免长 Prefill 长时间阻塞 Decode。
+- **状态机**：请求依次经过 waiting_prefill → prefill → kv_transit → decode（必要时加上排队、重算、抢占状态），每个事件推进虚拟时间并触发下一次状态转换。
+- **P / D worker 与 pool**：P、D 实例按 KV Cache 容量和算力建模；用 worker_pool / replicas 组织实例组，内部映射 TP、PP、DP 配置。
+- **Mix chunk 优先 decode**：混合调度时先保证活跃请求的 decode 步进以守住 TPOT，剩余的算力和 token 预算再分给 chunked prefill，避免长 prefill 阻塞 decode。
 
 ##### 三、路由打分、并行策略、公式与手写代码
 
 ###### 1. Cache-aware + Load Score 路由打分与 Dynamo 对比
 
-路由打分通常把前缀缓存命中收益与实例当前负载惩罚结合（例如结合前缀匹配长度/KV 命中率，扣减队列长度、活跃请求数或 KV 占用率带来的预计等待/执行代价），选出综合得分最优的实例。
-
-- 与 Dynamo 的对比视角：像 NVIDIA Dynamo 这类分布式推理调度框架，强调将 Prefill 与 Decode 解耦调度、全局 KV 路由与负载/队列状态感知结合，并在多实例/多节点间协调 KV 传输与扩缩容；自研路由或仿真器则往往更聚焦特定业务打分权重、自定义前缀树同步精度以及对特定并行/卸载拓扑的定制适配。
+打分 = 前缀命中收益 − λ × 负载惩罚（队列长度、活跃请求数、KV 占用率换算成的预计等待），选综合得分最优的实例。打分公式、λ 怎么定、对命中率的影响以及与 Dynamo 的差异，在腾讯混元二面被追问得更细，详见 3.5 二。
 
 ###### 2. TP / DP / EP 背景、优劣势与 MoE 通信
 
-- TP（Tensor Parallelism）：层内切分权重矩阵，降低单卡权重与激活显存，但每层引入 AllReduce / ReduceScatter / AllGather，依赖高带宽互联（通常局限于单机内）。
+- TP（Tensor Parallelism）：层内切分权重矩阵，降低单卡权重显存与计算量，但每层引入 AllReduce / ReduceScatter / AllGather，依赖高带宽互联（通常局限于单机内）。切法与优劣详见 1.2。
 - DP（Data Parallelism）：多副本独立处理不同请求或 Token 分片。MoE 中常使用 DP Attention（各 DP rank 各自算本 rank token 的 Attention 与局部 KV，减少跨卡 Attention 通信），随后进入 MoE 层。
 - EP（Expert Parallelism）：将不同 Expert 分布到不同设备，常见关系为 DP × TP = EP（或结合数据并行域划分专家并行组）。Token 路由到远端 Expert 时需要 All-to-All 通信做 Dispatch（送 Token 去目标 Expert）与 Combine（把 Expert 输出送回原 Token 所在 rank）。All-to-All 对带宽与路由均衡度敏感，Token 分布倾斜会产生负载不均与通信尾效。
 
@@ -2532,7 +2515,7 @@ private:
 
 ##### 四、团队上下文与高价值反问方向
 
-在单机/人均至少 8 卡 H200且MiMo 采用 SWA（Sliding Window Attention，滑动窗口注意力）以压缩 KV 存储与各类传输的背景下，反问可以紧扣“大显存/高 NVLink 带宽 + 滑动窗口局部性”对系统设计的改变：
+团队人均至少 8 卡 H200，MiMo 用 SWA（滑动窗口注意力）压缩 KV 存储和各类传输。反问可以紧扣"大显存、高 NVLink 带宽 + 滑动窗口局部性"对系统设计的改变：
 
 1. SWA 与分层缓存/路由的协同：既然 MiMo 用 SWA 把单 Token 有效 KV 窗口收窄，KV Cache 显存压力与跨节点/跨层级传输量都会下降，这在多大程度上改变了 HiCache 卸载阈值、PD 分离的 KV 传输耗时占比，以及前缀路由的命中收益模型？
 2. 8 卡 H200 下的并行与通信瓶颈迁移：在 8 卡 H200 高带宽互联下，SWA 减少了 KV 访存与传输后，当前线上或仿真中最先触及的瓶颈是在 MoE 的 All-to-All / 专家负载不均、Prefill/Decode 配比与调度抖动，还是 Configurator 预测与实测对齐？
@@ -2542,7 +2525,7 @@ private:
 | 问题 | 要点 |
 |---|---|
 | MoE EP、去重、overlap | **EP**：专家分布在不同 rank，每层 MoE 前 dispatch（All-to-All，把 token 发到专家所在的 rank），后 combine（收回专家输出，按路由权重加权求和）。**去重**：一个 token 的 top-k 专家中若有多个位于同一 rank / 同一节点，只发送一份 token，到达后在本地复制给多个专家；DeepEP normal 模式在跨节点 RDMA 上按节点去重，再经 NVLink 分发，可大幅减少跨节点流量。**overlap**：shared expert 与 dispatch 重叠；two-batch overlap（把 batch 拆成两个 micro-batch，一个算 attention / MLP 时另一个在通信）；combine 按块流水；DeepEP low-latency 模式的 hook 接口通信期间不占 SM。详见 2.2、2.5 |
-| DiT / AR 与 Ulysses / Ring | DiT 反复扩散、序列长；AR 分 Prefill / Decode，涉及 KV Cache 与调度。Ulysses 用 All-to-All 重排 sequence / head；Ring 沿设备环传 KV |
+| DiT / AR 与 Ulysses / Ring | DiT 反复扩散、序列长；AR 分 Prefill / Decode，涉及 KV Cache 与调度。Ulysses 用 All-to-All 重排 sequence / head；Ring 沿设备环传 KV（详见 2.2 详解 2） |
 | Linear Attention 在 Prefill 和 Decode 中怎样执行 | Hybrid 模型通常混合 full attention 与 linear attention，并非所有层都没有 KV Cache。Prefill 在 chunk 内并行、chunk 间传播 state；Decode 每个 token 做一次 streaming state update。瓶颈转向 state 的 HBM 读写、归约、gating 的 SFU 开销和小 batch 下的 launch 开销 |
 | LLM batching 与调度分别优化什么 | continuous batching 让请求动态进出；chunked prefill 切分长 Prefill；token budget 控制每轮计算量。TTFT 看首 token，TPOT / ITL 看 token 间隔；要区分 token/s、request/s 和 goodput |
 
@@ -2610,36 +2593,31 @@ __global__ void partial_stats(const float* x, int n, float* bm, float* bl) {
 
 ##### 一、Ampere → Hopper → Blackwell 指令集与硬件演进
 
-三代演进的核心主线是：把“软件线程手动算地址、搬数据、卡同步”逐步下沉到硬件状态机与专用片上存储，同时把低比特张量计算扩展到亚字节（FP6 / FP4）与原生缩放因子。
+本节是三代架构对比的主讲位置。核心主线：把"线程手动算地址、搬数据、做同步"逐步下沉到硬件状态机与专用片上存储，同时把低比特张量计算扩展到 FP6 / FP4 与硬件内的块缩放。
 
-| 维度 | Ampere (sm_80 / sm_86) | Hopper (sm_90) | Blackwell (sm_100 / sm_120 等) |
+| 维度 | Ampere（sm_80） | Hopper（sm_90） | Blackwell 数据中心卡（sm_100） |
 |---|---|---|---|
-| 矩阵指令与线程粒度 | mma.sync / wmma，单 Warp（32 线程）协同发射，操作数主要在寄存器（Fragment） | wgmma.mma_async，需 Warp Group（4 Warps = 128 线程）协同发射，A/B 可直接读 Shared Memory | UMMA（5th-gen Tensor Core 矩阵指令），单 Warp 即可发起，操作数与累加器广泛对接 Tensor Memory（TMEM） |
-| 数据搬运引擎 | cp.async 异步拷贝（SMEM 级），地址计算与循环步进仍依赖线程或编译展开 | 引入 TMA（Tensor Memory Accelerator），硬件异步搬运 Global ↔ SMEM，支持多维张量布局与 Im2Col/Swizzle | 增强 TMA 吞吐与数据格式支持，并与 TMEM 搬运协同，进一步解放 SM 计算线程与寄存器 |
-| 片上累加/操作数存储 | 寄存器文件（RF）为主，SMEM 做 Staging | SMEM 充当 WGMMA 操作数缓冲，累加器仍主要驻留在寄存器 | 引入 Tensor Memory（TMEM） 作为 SM 级专用矩阵存储/累加区，缓解寄存器压力与跨 Warp 搬运开销 |
-| 异步同步机制 | cp.async.commit_group / wait_group + bar.sync | 引入异步屏障（mbarrier）与 Transaction Count 跟踪 TMA 字节完成量，配合 Producer-Consumer 流水 | 延续并强化基于屏障/事务计数的异步流水，支持 UMMA 与内存搬运解耦及更深流水重叠 |
-| 数值与低比特支持 | FP32 / TF32 / FP16 / BF16 / INT8 / INT4（依赖软件反量化或稀疏 sp::mma） | 新增 FP8（E4M3 / E5M2）原生 Tensor Core 支持，强化 Transformer 吞吐 | 新增 FP6 与 FP4（如 NVFP4 / MXFP4）原生计算与硬件级微缩放因子（Scale Factor）支持 |
+| 矩阵指令与发射粒度 | mma.sync / wmma，单个 Warp 协同发射，操作数和累加器都在寄存器（fragment） | wgmma.mma_async，Warp Group（4 个 Warp，128 线程）协同发射，B 必须在 SMEM、A 可在 SMEM 或寄存器，累加器在寄存器 | tcgen05.mma（常称 UMMA），**单个线程**发起，A / B 用 SMEM 描述符给出（A 也可在 TMEM），累加器在 TMEM |
+| 数据搬运 | cp.async 异步拷贝到 SMEM，地址由线程计算 | TMA：硬件异步搬运 Global ↔ SMEM，支持多维布局、im2col、Swizzle、Multicast | 沿用 TMA；另有 tcgen05.cp / ld / st 在 SMEM、TMEM、寄存器之间搬运 |
+| 累加器存储 | 寄存器文件 | 寄存器文件（WGMMA 的大 Tile 占用大量寄存器） | Tensor Memory（TMEM），每个 SM 256 KB，需要显式分配（tcgen05.alloc，按 Warp 执行） |
+| 异步同步 | cp.async.commit_group / wait_group + `__syncthreads` | mbarrier + transaction count 跟踪 TMA 完成的字节数，Producer-Consumer 流水 | 同样基于 mbarrier；MMA 完成要用 tcgen05.commit 把完成事件挂到 mbarrier 上再等待 |
+| 低比特支持 | FP16 / BF16 / TF32 / INT8 / INT4（INT4 由 mma.sync 原生支持；另有 2:4 稀疏 mma.sp） | 新增 FP8（E4M3 / E5M2） | 新增 FP6、FP4，以及 MXFP8 / MXFP6 / MXFP4 / NVFP4 的块缩放 MMA |
 
-###### 1. Hopper WGMMA 为何需 Warp Group 发射，Blackwell UMMA 为何只需单 Warp？
+注意：消费级 Blackwell（sm_120，RTX 50 系）没有 TMEM 和 tcgen05，矩阵乘仍是扩展了低比特格式的 mma.sync。
 
-- Hopper WGMMA 的原因：
-  1. Tile 规模与数据分片对齐：WGMMA 面向更大的矩阵分块与更高的计算密度，单个 Warp 的寄存器数量和线程 lane 映射不足以独立承载完整分块的操作数布局与累加器分布，需要 128 线程（4 个 Warp）按固定规则分担 operand 描述符与累加结果。
-  2. 发射与流水约束：WGMMA 将矩阵乘与 SMEM 读路径绑定在 Warp Group 级执行模型下，4 个 Warp 必须在同一逻辑组内对齐执行与同步，否则会导致操作数视图不完整或破坏流水节奏。代价是分组粒度粗，当部分 Warp 遇到分支或负载不均时，组内协调与寄存器分配灵活性受限。
-- Blackwell UMMA 为何只需单 Warp：
-  1. 操作数与累加器外置到 TMEM：矩阵乘的中间结果与操作数不再强依赖各线程私有寄存器的复杂拼装，而是由硬件寻址/管理 TMEM 中的矩阵区域，单 Warp 发出指令即可驱动专用 Tensor Core 执行单元完成整块运算。
-  2. 控制面与数据面解耦：UMMA 更像“向专用张量引擎提交异步任务”，线程侧只需单 Warp 维护控制状态与同步令牌，降低了 4 Warp 强绑定带来的调度僵化，也更利于细粒度重叠与多 Warp 角色分工。
+###### 1. Hopper WGMMA 为何需 Warp Group 发射，Blackwell UMMA 为何只需单个线程？
+
+- **WGMMA 为什么要 Warp Group**：累加器在寄存器里。一个 64×N 的累加 Tile 要分布到 128 个线程的寄存器上才放得下（每个 Warp 负责 16 行），所以 4 个 Warp 必须一起发射、一起等待（`wgmma.fence` / `commit_group` / `wait_group`）。代价是粒度粗，而且累加器长期占用大量寄存器，限制了其他工作。
+- **tcgen05.mma 为什么单个线程就够**（题目说"单 Warp"，更准确的说法是单个线程发起；TMEM 的分配 tcgen05.alloc 才是按 Warp 执行的）：累加器搬到了 TMEM，操作数用 SMEM 描述符给出，计算不再需要任何线程的寄存器参与。发起 MMA 只是向 Tensor Core 提交一个异步任务，所以由一个线程（通常是专门的 MMA warp 中选出的线程）发起即可；完成通过 tcgen05.commit + mbarrier 通知，其他 warp 再用 tcgen05.ld 把结果从 TMEM 读回寄存器做 epilogue。这样 MMA、搬运、epilogue 可以由不同 warp 分工流水，寄存器压力也小得多。
 
 ###### 2. Tensor Memory（TMEM）上如何应用 Scale Factor？
 
-**关键事实**：Blackwell 的 block-scaled MMA（`tcgen05.mma ... .block_scale`，kind 为 `mxf8f6f4` / `mxf4` / `mxf4nvf4`）要求 A、B 的 scale factor 事先放进 TMEM（通常用 `tcgen05.cp` 从 shared memory 拷入）。MMA 指令同时传入数据的描述符和 scale 在 TMEM 中的地址，由 Tensor Core 在内部按块应用 scale，累加结果写回 TMEM。软件要做的是按硬件要求的布局排好 scale（与数据块一一对应），并把 scale 的搬运纳入流水、与 MMA 重叠。下面是更一般的说明：
-
-在 FP4 / FP6 等低比特量化中，若对整张量共用一个 scale，精度损失大；若按细粒度块（如每 16 或 32 个元素一组）配置 scale factor，则必须解决缩放因子随数据块高效对齐并参与反量化/累加的问题：
-
-- 存储与对齐布局：量化权重与激活按微块（micro-block）切分，每个子块对应一个缩放因子（常见为 E8M0 或低位浮点/定点格式）。在搬入片上存储或 TMEM 相关路径时，scale factor 与主数据块保持一一对应的坐标/块索引映射，避免跨块错位。
-- 应用时机与位置：
-  - 输入侧微缩放：低比特元素在进入张量计算或与累加器合并前，按所属子块乘上对应的 scale factor（或由硬件在张量核/缩放单元内直接应用微缩放，将块内值还原到统一缩放域）。
-  - 累加域对齐：当多个子块累加到同一 TMEM 累加器时，要么先在子块粒度完成缩放再累加到高精度累加器，要么在 TMEM 累加器读取/写回阶段结合块级/通道级 scale 做统一缩放修正，防止子块 scale 差异直接污染累加精度。
-  - 减少寄存器与 SMEM 往返：将 scale factor 紧邻数据块组织并尽量在硬件/片上路径内完成应用，避免把 scale 单独拉回通用寄存器做逐元素标量乘法，从而保住低比特算力优势。
+- **硬件怎么做**：Blackwell 的 block-scaled MMA（`tcgen05.mma ... .block_scale`，kind 为 `mxf8f6f4` / `mxf4` / `mxf4nvf4`）要求 A、B 的 scale factor 事先放进 TMEM（通常用 `tcgen05.cp` 从 Shared Memory 拷入）。MMA 指令同时给出数据的描述符和 scale 在 TMEM 中的地址，Tensor Core 在内部按块（每 16 或 32 个 K 方向元素一个 scale）把 scale 乘进部分积，再累加到 FP32 累加器里。
+- **软件要做什么**：
+  1. 按硬件规定的布局排好 scale，与数据块一一对应（离线量化时就按这个布局存，避免运行时重排）；
+  2. 把 scale 的搬运（Global → SMEM → TMEM）纳入流水，和数据一起预取，与上一轮 MMA 重叠；
+  3. 每个张量一个的全局 scale（如 NVFP4 的 FP32 global scale）不在 MMA 里乘，留到 epilogue 从 TMEM 读出累加结果后统一乘一次。
+- **对比 Hopper**：Hopper 的 FP8 MMA 不支持块缩放，块级 scale 只能在 CUDA Core 上乘部分和（见 2.2 详解 8）；Blackwell 把这一步收进了 Tensor Core。各格式的 block 大小和 scale 格式见 3.7。
 
 ##### 二、Cache-aware 路由中的热点实例问题
 
@@ -2696,7 +2674,7 @@ $\lambda$ 本质上是“省下的计算/首字延迟收益”与“排队/显�
 
 ##### 三、Intel TILE Cache 仿真与系统层级
 
-在面向客户的架构评估与容量规划中，TILE Cache 仿真主要用于在没有完整实机集群或尚未最终锁定硬件/部署拓扑前，评估并行切分配置与 Prefill / Decode（PD）配比对吞吐、延迟和缓存行为的影响。
+在面向客户的架构评估与容量规划中，TILE Cache 仿真主要用于在没有完整实机集群或尚未最终锁定硬件/部署拓扑前，评估并行切分配置与 Prefill / Decode（PD）配比对吞吐、延迟和缓存行为的影响。它与 3.3 的 AI Configurator、PD 分离仿真是同一类项目，算子耗时来源、MAPE 验证和状态机设计见 3.3 二。
 
 ###### 1. 为什么做 TILE Cache 仿真？
 
@@ -2744,11 +2722,11 @@ W4A4 稀疏 Kernel 面向权重 4-bit、激活 4-bit 且具备结构化/半结�
 
 ###### 4. split key / double buffer / LSBD Pipeline
 
-这三者是把高延迟访存与计算流水线重叠的关键工程手段：
+三者都是为了让访存、解码和计算重叠。具体含义以项目为准，下面按上方注意事项里的理解作答：
 
-- Split Key：将检索/匹配/寻址或稀疏索引中的 Key 拆分（例如高低位拆分、索引与载荷拆分，或将键信息分段），使查找、掩码解析与实际数据加载可以错峰或并行推进，缩短关键路径依赖。
-- Double Buffer（双缓冲）：在 Shared Memory 或寄存器中开辟两套缓冲区（Ping-Pong），当一组 Buffer 正在参与计算时，另一组 Buffer 异步预取下一块的数据与 Bitmap/Scale，掩盖访存延迟。
-- LSBD Pipeline（Load-Store / Compute-Decode-Barrier 流水）：将访存加载（Load）、解压/解码或位图解析（Decode/Unpack）、矩阵计算（Compute）与同步屏障（Barrier/Store）拆分为多级流水阶段，通过多级 stage 错位执行，让计算单元尽量保持满载。
+- **Split-K**：沿归约维 K 切给多个 CTA 并行，最后归约部分和。decode 时 M 很小，只靠 M、N 方向的 Tile 填不满所有 SM，Split-K 能把并行度补上。
+- **Double Buffer**：Shared Memory（或寄存器）里开两套缓冲区交替使用：一套参与计算时，另一套异步预取下一块的数据、Bitmap 和 Scale，掩盖访存延迟。
+- **LSBD Pipeline**：猜测是把加载（Load）、位图解析与解包（Decode）、矩阵计算和写回拆成多级流水，各 stage 错位执行，让 Tensor Core 尽量保持满载。面试前要换成项目里真实的阶段划分。
 
 ###### 5. M16N8K64 分块含义
 
@@ -2821,7 +2799,7 @@ M16N8K64 表示该矩阵乘分块在三个维度上的大小：
 | 问题 | 要点 |
 |---|---|
 | DiT / 视频生成和 LLM 推理的优化重点有什么区别 | DiT 更像超长 Prefill：长序列 + 多步迭代，重点在计算和 Attention 优化；LLM 还有 Decode，涉及 KV Cache、调度等更多系统问题 |
-| TP / SP / CP / EP 分别怎么切，通信开销是什么 | TP：切权重（单独 TP，或 TP 配合 SP）；Ulysses SP：核心是 All-to-All，通信量小；Ring CP：KV 分片并沿 Ring 通信；EP：核心是 dispatch / combine |
+| TP / SP / CP / EP 分别怎么切，通信开销是什么 | TP：切权重（单独 TP，或 TP 配合 SP），每层 all-reduce（见 1.2）；Ulysses SP：核心是 All-to-All，通信量小；Ring CP：KV 分片并沿 Ring 通信（两者见 2.2 详解 2）；EP：核心是 dispatch / combine（见 2.2 详解 1） |
 | Prefill CP 和 Decode CP 有什么区别 | Prefill 可以沿 Ring 传 KV，边通信边计算；Decode 的历史 KV 很大，更适合保持 KV 分片不动，只通信小得多的 Q（见 2.2 的 DCP） |
 | Prefill / Decode 的特点和优化方向 | Prefill 偏 compute-bound；Decode 偏 memory-bound，重点包括 KV Cache、调度等 |
 | PagedAttention 解决什么问题 | KV Cache 分页管理，减少内存碎片 |
@@ -2831,7 +2809,7 @@ M16N8K64 表示该矩阵乘分块在三个维度上的大小：
 | Roofline Model 怎么分析 kernel | 用算术强度（FLOPs / Bytes）对比硬件 ridge point（峰值算力 / 峰值带宽），低于 ridge point 为 memory-bound，高于为 compute-bound |
 | HBM / Shared Memory 访存分别要注意什么 | 见下文「HBM / Shared Memory 访存要点」 |
 
-**低比特格式对比**：
+**低比特格式对比**（本表是全书低比特格式的主讲位置）：
 
 | 格式 | 元素格式 | Block 大小 | Scale 格式 | 说明 |
 |---|---|---|---|---|
@@ -2843,7 +2821,7 @@ M16N8K64 表示该矩阵乘分块在三个维度上的大小：
 **HBM / Shared Memory 访存要点**：
 
 - **HBM（Global Memory）**：合并访存（一个 warp 的访问落在尽量少的 32B sector 内）；128-bit 向量化读写与地址对齐；保持足够多的在途请求（occupancy、ILP、TMA 多级流水）才能打满带宽；通过 tile 调度顺序和 swizzle 提高 L2 复用；通过融合和低比特减少总访存字节数。
-- **Shared Memory**：避免 bank conflict（padding / swizzle）；布局要与向量化读写和 `ldmatrix` 匹配；控制用量，以免压低 occupancy；读写之间正确同步（`__syncthreads` / mbarrier），多级缓冲避免读写同一个 stage。
+- **Shared Memory**：避免 bank conflict（padding / swizzle，见 2.4 二面）；布局要与向量化读写和 `ldmatrix` 匹配；控制用量，以免压低 occupancy；读写之间正确同步（`__syncthreads` / mbarrier），多级缓冲避免读写同一个 stage。
 
 ### 3.8 通用推理服务与后端问题
 
@@ -2882,10 +2860,10 @@ M16N8K64 表示该矩阵乘分块在三个维度上的大小：
 | 1–2 | 自我介绍结构见 3.1 Q1。项目讲法：背景与目标 → 自己负责的部分 → 难点与方案（为什么这样选）→ 量化结果与测试口径 → 反思 |
 | 3 | AI Infra 的目标是让模型训练和推理更快、更省、更稳，覆盖算子与编译、推理引擎、分布式训练、集群调度与存储、服务化。与业务后端的区别：核心资源是昂贵且显存受限的 GPU，关注 GPU 利用率以及吞吐 / 延迟 / 成本；负载以计算和带宽为主，请求耗时差异极大（几百毫秒到几分钟）且有状态（KV Cache）；需要懂硬件和模型结构，性能问题经常要下沉到 kernel 和通信层解决 |
 | 4 | 网关（鉴权、限流）→ 路由 / 负载均衡（可做 cache-aware）→ 推理服务入口 → tokenizer / chat template → 调度器排队 → Prefill（可能 chunked，可能命中 prefix cache）→ 采样出首 token → detokenize → 流式返回（SSE）。TTFT = 排队 + Prefill + 网络与前后处理 |
-| 5 | 缓存历史 token 的 K、V，避免每步重算；显存占用随 batch × 序列长度线性增长，直接决定并发上限，所以要做分配、回收、复用、驱逐和卸载 |
+| 5 | 缓存历史 token 的 K、V，避免每步重算；显存占用随 batch × 序列长度线性增长，直接决定并发上限，所以要做分配、回收、复用、驱逐和卸载（显存公式见 3.3，优化清单见 4.3） |
 | 6 | 静态批处理要等整批里最长的请求结束才能换批，短请求占着槽位空转；连续批处理以每个 decode 迭代为调度粒度，完成即退出、新请求随时加入，GPU 一直满载 |
-| 7 | 解决 KV Cache 连续预分配造成的内部 / 外部碎片。类比：KV block 对应物理页，block table 对应页表，按需分配；还可以共享（前缀共享，beam search / 并行采样中的 copy-on-write） |
-| 8 | GPTQ 基于二阶信息逐列量化并补偿误差；AWQ 按激活幅值保护重要通道。W4A16 在 decode（memory-bound）收益大，在 prefill（compute-bound）收益有限甚至变慢；W8A8 / FP8 在两个阶段都能受益。上线前在业务评测集上验证精度，并在目标 batch 区间压测延迟 |
+| 7 | 解决 KV Cache 连续预分配造成的内部 / 外部碎片。类比：KV block 对应物理页，block table 对应页表，按需分配；还可以共享（前缀共享，beam search / 并行采样中的 copy-on-write）。vLLM 如何组 batch 见 3.1 Q7 |
+| 8 | GPTQ 基于二阶信息逐列量化并补偿误差；AWQ 按激活幅值保护重要通道（原理见 4.4 Q8）。W4A16 在 decode（memory-bound）收益大，在 prefill（compute-bound）收益有限甚至变慢；W8A8 / FP8 在两个阶段都能受益。上线前在业务评测集上验证精度，并在目标 batch 区间压测延迟 |
 | 9 | RAG 链路：文档解析 → 切块（按语义或文档结构，设置块大小与重叠）→ embedding 入向量库 → 查询改写（多路查询、HyDE）→ 混合检索（BM25 + 向量）→ 重排（cross-encoder）→ 拼接上下文生成 → 引用溯源。评估看召回率、MRR、答案忠实度；优化手段有元数据过滤、父子块（小块检索、大块送入上下文）、缓存。Agent 部分讲工具定义、规划与反思、记忆管理 |
 | 10 | LangGraph 把 Agent 建模成有状态的图：显式的共享 state（有类型，可按字段定义合并方式）、节点与条件边，原生支持循环（"思考 → 调工具 → 观察"反复进行）、分支和并行；支持 checkpoint 持久化，因此可以中断恢复、人工介入（human-in-the-loop）和回溯调试。普通链式 Agent 是线性流程，状态靠隐式传参，循环和条件跳转需要自己手写 |
 | 11 | SFT 让模型学会任务格式与能力；LoRA 用低秩增量降低微调成本。Multi-LoRA 推理：基座权重共享，适配器按需加载到显存池（LRU 换入换出），同一 batch 中的请求可以使用不同 LoRA，用 SGMV 类 kernel（Punica、S-LoRA）分段计算 |
@@ -2927,7 +2905,7 @@ M16N8K64 表示该矩阵乘分块在三个维度上的大小：
 | 线性度 | 通常指多卡扩展效率：线性度 = N 卡吞吐 /（单卡吞吐 × N）。融合算子减少 kernel launch 和访存，单卡计算更高效、更稳定；把计算与通信融合（如 GEMM 与 reduce-scatter 重叠）还能减少暴露的通信时间，因此能提升扩展线性度 |
 | 精度对比与定位 | 与基线（FP32 或原实现）在相同输入、相同种子下逐层比对输出和梯度：最大绝对误差、相对误差、cosine 相似度；训练层面对比 loss 曲线和 grad norm。定位时逐层 dump、二分查找第一个出现偏差的算子，再检查数据类型、累加精度、非连续输入和边界索引 |
 | all-gather 原理与优化 | Ring：p−1 步，每步把收到的分片转发给下一个 rank，每卡发送 (p−1)/p 的数据，带宽最优；树形或 recursive doubling 适合小消息（延迟低）。优化：分块流水；与计算重叠（如 FSDP 预取下一层参数）；按拓扑分层（节点内 NVLink、节点间 RDMA）；拆成 P2P 与计算交织 |
-| FSDP 流程 | 参数、梯度和优化器状态都按 rank 分片（相当于 ZeRO-3）。前向：每层 all-gather 完整参数 → 计算 → 释放非本地分片；反向：再次 all-gather 参数 → 计算梯度 → reduce-scatter 梯度，各 rank 只保留自己的分片 → 用本地优化器状态更新本地参数分片。可预取下一层参数，与计算重叠 |
+| FSDP 流程 | 参数、梯度和优化器状态都按 rank 分片（相当于 ZeRO-3）。前向：每层 all-gather 完整参数 → 计算 → 释放非本地分片；反向：再次 all-gather 参数 → 计算梯度 → reduce-scatter 梯度，各 rank 只保留自己的分片 → 用本地优化器状态更新本地参数分片。可预取下一层参数，与计算重叠。通信量比 DDP 多约 50%（见 4.3、4.4 Q5） |
 | 显存优化手段 | ZeRO / FSDP 分片；TP / PP / CP / EP 切分模型与激活；激活重计算；混合精度；CPU offload；减小 micro-batch 并配合梯度累积；推理侧还有 GQA / MLA、KV Cache 量化与分页 |
 | 连续子数组和 | 若为"和为 k 的子数组个数"（LeetCode 560）：前缀和 + 哈希表计数，O(n)；若为最大子数组和：Kadane，见 1.3 |
 
@@ -2943,9 +2921,9 @@ M16N8K64 表示该矩阵乘分块在三个维度上的大小：
 
 | 题号 | 要点 |
 |---|---|
-| 1 | ① 确定方案：精度格式（W8A8 / W4A16 / FP8）、粒度、对称与否、哪些层跳过；② 准备校准集：覆盖真实分布，几百条量级；③ 运行统计：插入 observer 跑前向，收集激活范围或直方图；④ 确定参数：按校准算法计算 scale / zero-point，需要时使用 GPTQ / AWQ / SmoothQuant；⑤ 精度验证：逐层误差 + 任务指标，不达标就回退敏感层或调整方案；⑥ 部署：导出量化权重和 scale，选择 kernel，压测性能 |
-| 2 | CP 沿序列维把 token 切给多张卡，所有层的激活都按序列切分。Attention 中每个 query 要看到所有（因果下为之前的）key / value，所以要交换 KV（Ring 传 KV 或 All-Gather KV），或者交换 Q（DCP）。主要解决长序列下激活显存和 attention 计算随序列长度增长的问题 |
-| 3 | Megatron SP 是 TP 的补充：TP 区域之外的 LayerNorm、Dropout、残差等激活原本在每张 TP 卡上完整保存，SP 把这些区域沿序列维切分，激活显存再降为 1/p；同时把 TP 的 all-reduce 拆成 reduce-scatter + all-gather，通信总量不变。因此它依附于 TP 组使用。CP 则对包括 attention 在内的所有层切序列，可以与 TP 独立组合 |
+| 1 | 各步的原理见 1.6 Q4、1.1 Q4。① 确定方案：精度格式（W8A8 / W4A16 / FP8）、粒度、对称与否、哪些层跳过；② 准备校准集：覆盖真实分布，几百条量级；③ 运行统计：插入 observer 跑前向，收集激活范围或直方图；④ 确定参数：按校准算法计算 scale / zero-point，需要时使用 GPTQ / AWQ / SmoothQuant；⑤ 精度验证：逐层误差 + 任务指标，不达标就回退敏感层或调整方案；⑥ 部署：导出量化权重和 scale，选择 kernel，压测性能 |
+| 2 | CP 沿序列维把 token 切给多张卡，所有层的激活都按序列切分。Attention 中每个 query 要看到所有（因果下为之前的）key / value，所以要交换 KV（Ring 传 KV 或 All-Gather KV），或者交换 Q（DCP，三种做法详见 2.2 详解 2）。主要解决长序列下激活显存和 attention 计算随序列长度增长的问题 |
+| 3 | Megatron SP 是 TP 的补充（见 1.2 第 7 节）：TP 区域之外的 LayerNorm、Dropout、残差等激活原本在每张 TP 卡上完整保存，SP 把这些区域沿序列维切分，激活显存再降为 1/p；同时把 TP 的 all-reduce 拆成 reduce-scatter + all-gather，通信总量不变。因此它依附于 TP 组使用。CP 则对包括 attention 在内的所有层切序列，可以与 TP 独立组合 |
 | 4 | 2112 = 16.5 × 128，本身就不是 128 的整数倍；TP=2 切分后每卡 1056 = 8.25 × 128，量化块会跨越分片边界，权重分片与 scale 分片对不上。分析方法：检查切分维度上每卡的分片大小是否为 block size 的整数倍。解决：① 调整并行策略（换 TP 度，或该层改用 EP / 复制而不切分）；② kernel 支持按元素偏移索引 scale，或沿切分维 padding 到 128 的倍数；③ 按切分后的布局重新量化（让 block 边界与分片边界对齐，或换用更小的 block） |
 | 5 | 维护"未匹配左括号数"的可能区间 [low, high]：遇 `(` 两者加 1；遇 `)` 两者减 1；遇 `*` 则 low 减 1、high 加 1。若 high < 0 立即返回失败；low 与 0 取 max。结束时 low == 0 即可行。所有可达的未匹配数构成一个连续区间（每个 `*` 只让取值加 1、减 1 或不变），所以只需维护上下界 |
 
@@ -2961,7 +2939,7 @@ M16N8K64 表示该矩阵乘分块在三个维度上的大小：
 
 #### 参考要点
 
-- **KV Cache 优化有哪些**：
+- **KV Cache 优化有哪些**（全书的完整清单，其他场次只列要点）：
   1. 结构上减少每个 token 的 KV：GQA / MQA、MLA、跨层共享、滑窗注意力（SWA）、与线性注意力混合；
   2. 管理：PagedAttention 分页、prefix / radix cache 复用、chunked prefill；
   3. 压缩：KV 量化（FP8 / INT8 / INT4），token 驱逐（H2O、SnapKV，StreamingLLM 的 attention sink + 滑窗）；
@@ -3161,6 +3139,8 @@ $$\text{speedup} \approx \frac{1 - \alpha^{\gamma + 1}}{(1 - \alpha)(\gamma c + 
 | attention sink | 开头几个 token 无论语义如何都会吸收大量注意力（softmax 需要一个地方放多余的概率）；StreamingLLM 保留前约 4 个 token 的 KV 加最近窗口，即可稳定地流式生成任意长度 | 窗口外的内容被遗忘，不是真正的长上下文，无法检索中间内容 | 推理显存有界的流式生成；训练时也可以加可学习的 sink（gpt-oss 每个 head 有可学习的 sink 项） |
 | 位置插值 | 见 Q2（PI、NTK-aware、YaRN） | 需要少量微调；倍数过大时局部分辨率下降 | 让模型本身能理解更长的位置 |
 
+Ring、Ulysses 与推理侧的 DCP 的通信方式对比见 2.2 详解 2。
+
 **组合方式**：位置插值 / YaRN 让模型"能看懂"长上下文；Ring / Ulysses 分摊长序列训练和 prefill 的显存与计算；每张卡内部用 FlashAttention；推理时如果不需要完整上下文，可以用 sink + 滑窗把 KV 限制在固定大小。
 
 #### Q11 bf16 训练中 attention logits 溢出如何发生？softmax、LayerNorm / RMSNorm、初始化与残差缩放如何影响稳定性？
@@ -3326,7 +3306,7 @@ lightning indexer 用低精度的轻量打分，为每个 query 选出 top-k 个
 
 #### 5.1.5 V4.1-Flash（2026-09）：KV 压缩做到极致
 
-**规格**：40 层，hidden 5120，CED 结构为 20 层 encoder 加 20 层 decoder。前两层是纯 SWA；其余 18 层 encoder 用压缩率 m=2 的 CSA2，分为 3 组、每组 6 层（1 层 Full 加 5 层 Reuse）；20 层 decoder 用 m=1 的 CSA2，分为 5 组、每组 4 层。 attention 有 64 个 query head，head dim 512，attention top-k 为 512，SWA 窗口 128。MoE 为 1 个共享专家加 384 个路由专家，每 token 激活 6 个，专家中间维度 2304。mHC 扩展因子为 4。
+**规格**：40 层，hidden 5120，CED 结构为 20 层 encoder 加 20 层 decoder。前两层是纯 SWA；其余 18 层 encoder 用压缩率 m=2 的 CSA2，分为 3 组、每组 6 层（1 层 Full 加 5 层 Reuse）；20 层 decoder 用 m=1 的 CSA2，分为 5 组、每组 4 层。Attention 有 64 个 query head，head dim 512，attention top-k 为 512，SWA 窗口 128。MoE 为 1 个共享专家加 384 个路由专家，每 token 激活 6 个，专家中间维度 2304。mHC 扩展因子为 4。
 
 **四项核心机制：**
 
@@ -3337,7 +3317,7 @@ lightning indexer 用低精度的轻量打分，为每个 query 选出 top-k 个
 | **Hierarchical Sparse Indexer** | 降 indexer 开销 | decoder 第一个 Full 层建立候选池，例如选 2048 个 block、每个 8 个位置，共 16384 个候选；后续 indexer 只在池内打分，代价从 O(L) 变为常数 |
 | **FP4 主 KV** | 降存储 | 采用 E2M1 格式，每 16 个通道配一个 E4M3 scale，沿用 NVFP4 但去掉第二级 global scale；SWA KV 对量化敏感，保留 FP8 |
 
-**结果**：常驻 HBM 的全局 KV 降到每 token 890 字节，约为 V4-Flash 的 1/4；通过 SWA Bounded Replay，持久化 KV（SSD 或 host 内存）降到约 V4-Flash 的 1/8。 相对 DeepSeek-V1，单 token 全局 KV 缩小约 437 倍。
+**结果**：常驻 HBM 的全局 KV 降到每 token 890 字节，约为 V4-Flash 的 1/4；通过 SWA Bounded Replay，持久化 KV（SSD 或 host 内存）降到约 V4-Flash 的 1/8。报告称相对 DeepSeek-V1，单 token 全局 KV 缩小约 437 倍；相对 V3（BF16 存储的 MLA）约为 77 倍：
 
 $$\frac{68.6\ \text{KB (V3, BF16)}}{0.89\ \text{KB (V4.1-Flash)}} \approx 77\times$$
 
@@ -3364,11 +3344,11 @@ $$\frac{68.6\ \text{KB (V3, BF16)}}{0.89\ \text{KB (V4.1-Flash)}} \approx 77\tim
 **Qwen3.5**：60 层，排布为 15 组 ×（3 层 Gated DeltaNet + 1 层 Gated Attention），每层后接 MoE，hidden 4096。Gated DeltaNet 有 64 个 value head、16 个 QK head，head dim 128；Gated Attention 有 32 个 Q head、2 个 KV head，head dim 256。
 **Qwen3.6-35B-A3B**：40 层，排布为 10 组 ×（3 层 Gated DeltaNet + 1 层 Gated Attention）。
 
-**GLM-5**：扩展到 256 个专家，层数减到 80 以降低专家并行的通信开销，总参 744B、激活 40B，约为 GLM-4.5（355B / 32B）的两倍。 采用 MLA 式低秩投影：q_lora_rank 2048，kv_lora_rank 512，64 个 attention head，qk_head_dim 256（其中 192 为非 RoPE、64 为 RoPE）。 技术报告指出 MLA 在 decode 时要做 576 维点积，而 GQA 是 128 维，计算开销更高。
+**GLM-5**：扩展到 256 个专家，层数减到 80 以降低专家并行的通信开销，总参 744B、激活 40B，约为 GLM-4.5（355B / 32B）的两倍。采用 MLA 式低秩投影：q_lora_rank 2048，kv_lora_rank 512，64 个 attention head，qk_head_dim 256（其中 192 为非 RoPE、64 为 RoPE）。技术报告指出 MLA 在 decode 时要做 576 维点积，而 GQA 是 128 维，计算开销更高。
 
 **MiMo-V2-Flash**：309B 总参、15B 激活，SWA 与全局 attention 交错，滑窗 128，混合比 5:1。
 
-**Kimi K3**：93 层，每 token 激活 2.8T 中的 104B；896 个专家每 token 选 16 个，另有 2 个共享专家。attention 分为 69 层 KDA 和 24 层 Gated MLA，即线性 attention 与周期性全局 attention 按 3:1 交错，官方称百万 token 上下文时 decode 最多快 6.3 倍。 hidden 7168，96 个 attention head；发布精度为 MXFP4 专家权重加 MXFP8 激活。 还用 Attention Residuals 取代标准残差：在深度方向上做 attention，让每一层选择性地读取前面各层的输出。 KDA 先在 2025 年 10 月发布的 Kimi Linear（48B-A3B）上做过小规模验证。
+**Kimi K3**：93 层，每 token 激活 2.8T 中的 104B；896 个专家每 token 选 16 个，另有 2 个共享专家。attention 分为 69 层 KDA 和 24 层 Gated MLA，即线性 attention 与周期性全局 attention 按 3:1 交错，官方称百万 token 上下文时 decode 最多快 6.3 倍。hidden 7168，96 个 attention head；发布精度为 MXFP4 专家权重加 MXFP8 激活。还用 Attention Residuals 取代标准残差：在深度方向上做 attention，让每一层选择性地读取前面各层的输出。KDA 先在 2025 年 10 月发布的 Kimi Linear（48B-A3B）上做过小规模验证。
 
 ### 5.3 趋势归纳
 
