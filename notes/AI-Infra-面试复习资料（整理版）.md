@@ -2,7 +2,7 @@
 
 > 本资料汇编 AI 编译器、端侧部署、GPU 算子、大模型推理系统、训练与分布式并行方向的面经，并补充前沿开源模型的架构演进。
 >
-> - 第 1–4 章按技术方向收录各公司面经，每场面试保留原稿可识别的公司、轮次和问题；第 5 章是模型架构综述；第 6、7 章是模拟面试复盘和分布式训练专题答案；第 8 章是 GPU 与推理的基础知识速查，基础薄弱时建议先读第 8 章。
+> - 第 1–4 章按技术方向收录各公司面经，每场面试保留原稿可识别的公司、轮次和问题；第 5 章是模型架构综述；第 6、7 章是模拟面试复盘和分布式训练专题答案；第 8 章是 GPU 与推理的基础知识速查，基础薄弱时建议先读第 8 章；第 9 章是 CUDA 手写题模板（代码在 RTX 5090 上测试过），第 10 章是 Python 与 C++ 基础，第 11 章对比主流推理引擎。
 > - 题目下的「原文要点 / 原文示例」来自面经原作者；「详解 / 参考要点」为整理补充。
 > - 同一考点只在一处详细展开（下表「主讲」一列），其他场次只给要点并注明"详见 x.x"，避免重复。
 > - 性能数字均为原作者的示例，需结合硬件、框架版本和测试条件理解。面试中只讲自己真正做过、经得起追问的内容。
@@ -50,6 +50,17 @@
   - 8.1–8.5 GPU 执行模型、存储层次、合并访存、同步与原子操作、Stream 与 CUDA Graph
   - 8.6–8.8 浮点格式、峰值算力与性能估算、集合通信原语
   - 8.9–8.10 一次前向与采样、怎样正确地测性能
+- **第 9 章 CUDA 手写题模板**
+  - 9.1–9.3 通用骨架、归约、按行 Softmax
+  - 9.4–9.6 前缀和、矩阵转置、分块 GEMM
+  - 9.7 手写题的答题顺序
+- **第 10 章 Python 与 C++ 基础**
+  - 10.1 Python：对象模型、拷贝、生成器、内存管理、并发、类、复杂度、与 C++ / CUDA 衔接
+  - 10.2 C++：对象生命周期、多态、链接、内存、STL、模板、并发、未定义行为、lambda、两道手写题
+- **第 11 章 推理引擎对比：vLLM、SGLang、TensorRT-LLM、llama.cpp**
+  - 11.1 总览对比
+  - 11.2–11.5 各引擎的架构与取舍
+  - 11.6–11.7 选型与公平对比、常见面试问答
 - **附录 A 来源链接**
 - **附录 B 原稿截图说明**
 
@@ -67,17 +78,17 @@
 | 低比特格式：FP8、MXFP、NVFP4 | 3.7 格式表 | 2.1、2.2、3.5 |
 | GPTQ / AWQ / SmoothQuant | 4.4 Q8 | 3.8 |
 | Prefill vs Decode、算术强度 | 6.1 | 1.6 补充、3.7 |
-| GEMM 分块、边界处理 | 1.6 Q1–Q2 | 2.1 |
+| GEMM 分块、边界处理 | 1.6 Q1–Q2 | 2.1、9.6（代码与实测） |
 | GEMV、memory-bound 算子 | 2.3 | 3.2、6.7 |
 | NCU 指标、Profile 热点 kernel | 6.12、6.13 | 2.3、2.5 五 |
 | RMSNorm、SwiGLU | 6.10、6.14 | 2.6 |
-| Shared Memory Bank Conflict（Padding / Swizzle / 统计） | 2.4 二面 | 1.6 Q3、2.5 手撕、2.6、3.7 |
+| Shared Memory Bank Conflict（Padding / Swizzle / 统计） | 2.4 二面 | 1.6 Q3、2.5 手撕、2.6、3.7、9.5、9.6 |
 | Ampere → Hopper → Blackwell（TMA、WGMMA、TMEM、tcgen05） | 3.5 一 | 2.2、2.4、2.6 |
 | TMA 与 cp.async、mbarrier | 2.6 一–二 | 2.2 |
 | Occupancy、Persistent Kernel | 2.6 三 | 2.2 |
-| FlashAttention、Online Softmax | 1.6 Q6–Q7（入门）、4.4 Q1（推导与反向） | 2.4（FA1–FA4）、2.5（FA3）、3.2、3.4、6.5 |
+| FlashAttention、Online Softmax | 1.6 Q6–Q7（入门）、4.4 Q1（推导与反向） | 2.4（FA1–FA4）、2.5（FA3）、3.2、3.4、6.5、9.3 |
 | LSE 合并（Ring / DCP / Split-KV） | 2.2 详解 3 | 3.4 |
-| KV Cache 优化、PagedAttention、Prefix / Radix Cache、多级缓存 | 4.3（优化清单）、3.3（多级缓存） | 1.1 Q8、2.1、3.1、3.7、3.8、6.2、6.3 |
+| KV Cache 优化、PagedAttention、Prefix / Radix Cache、多级缓存 | 4.3（优化清单）、3.3（多级缓存） | 1.1 Q8、2.1、3.1、3.7、3.8、6.2、6.3、11.2–11.3 |
 | Continuous batching、TTFT / TPOT | 6.8、6.11 | 3.1、3.4、3.8 |
 | PD 分离、路由、调度 | 3.2、3.5 二（路由打分） | 3.3 |
 | 投机解码 | 4.4 Q9 | 3.2、6.6 |
@@ -99,7 +110,11 @@
 | 峰值算力、ridge point、参数量与显存估算 | 8.7 | 1.6 补充、2.6 六、5.3.3、6.1、6.2 |
 | 集合通信原语 | 8.8 | 7.1、7.3 |
 | 一次前向流程、采样方法 | 8.9 | 3.8 第 4 题 |
-| 性能测量方法学（热身、计时、L2、锁频） | 8.10 | 1.1 Q10、2.1 第 21 题 |
+| 性能测量方法学（热身、计时、L2、锁频） | 8.10 | 1.1 Q10、2.1 第 21 题、11.6 |
+| 手写 kernel 模板：归约、Softmax、前缀和、转置、分块 GEMM | 9.1–9.6 | 1.6 Q1、2.3 详解 4、2.5 六、3.4 代码题、6.10 |
+| Python 基础：对象模型、拷贝、生成器、GC、多进程与 CUDA | 10.1 | 3.1 Q8–Q12 |
+| C++ 基础：生命周期、多态、STL、并发、手写 shared_ptr 与阻塞队列 | 10.2 | 1.6 Q8–Q12、3.3（LRU） |
+| 推理引擎对比与选型（vLLM / SGLang / TensorRT-LLM / llama.cpp） | 第 11 章 | 3.1 Q7、3.3、3.6 Q2 / Q5、4.3 |
 | ML 基础：正则、Dropout、BERT、双塔检索、手写 backprop | 1.2 | — |
 | 长上下文：RoPE 外推、attention sink | 4.4 Q2 / Q10 | — |
 | 训练算法：RLHF（PPO / DPO）、MoE 路由稳定性、Scaling Law | 4.4 | — |
@@ -959,6 +974,8 @@ $$2\cdot\frac{p-1}{p}\cdot BSH\cdot \text{bytes}$$
 3. **Thread / Register Tiling（线程/寄存器级）**：每个线程在寄存器中维护 $T_M \times T_N$ 的累加器小块，沿 $B_K$ 方向做外积累加（Outer Product）。单次从 SMEM 读入 $T_M + T_N$ 个元素即可完成 $T_M \times T_N$ 次乘加，大幅压低 SMEM 带宽压力。
 4. **软件流水线（Software Pipelining / Double Buffering）**：在 SMEM 中开辟多级 Buffer，利用 `cp.async` 或 TMA 在计算当前 $K$ 块的同时异步预取下一块，掩盖 Global Memory 访问延迟。
 
+可运行的分块 GEMM 代码（shared memory 加寄存器分块）和 RTX 5090 实测见 9.6。
+
 ###### 2. 不能整除的矩阵怎么处理？
 
 工程上主要有四种处理方式，核心是在**正确性**与**向量化/Tensor Core 对齐性能**之间做平衡：
@@ -1085,6 +1102,8 @@ void flash_attention_row(
 ---
 
 ##### 三、现代 C++ 与底层编译分析（8–12）
+
+更多 C++ 基础（对象生命周期、多态、STL、并发、手写 shared_ptr 与阻塞队列）见 10.2。
 
 ###### 8. 内联（`inline`）和宏定义（`#define`）的区别
 
@@ -1554,6 +1573,8 @@ __global__ void gemv_warp_per_row(const float* __restrict__ A,
 // 启动：block = 256 线程（一个 block 处理 8 行），grid = ceil(M / 8)
 ```
 
+通用的 warp / block 归约写法和整个数组的归约见 9.1–9.2。
+
 ##### 5. 什么数据适合放 Shared Memory？
 
 判断数据是否值得放进 Shared Memory（SMEM），核心标准是 数据复用率（Data Reuse）与访存模式改善是否能覆盖额外的搬运与同步成本：
@@ -1817,6 +1838,8 @@ void launch_transpose(const float* dA, float* dB, int rows, int cols, cudaStream
 **为什么无冲突**：同一个 warp 的 32 个线程 `ty` 相同、`tx = 0..31`。写入访问 `tile[r][tx ^ r]`，读出访问 `tile[tx][c ^ tx]`，每行恰好 32 个 float，所以 bank 号分别是 `tx ^ r` 和 `c ^ tx`。对固定的 `r` 或 `c`，`f(tx) = tx ^ const` 是 {0..31} 上的双射，32 个线程正好落在 32 个不同的 bank。
 
 **Padding 写法**：声明为 `tile[32][33]`，元素 `(r, c)` 的 bank 为 `(33r + c) % 32 = (r + c) % 32`，同一列不同行自然错开。代价是每行浪费 1 个 float，且行首地址不再 16 字节对齐，不便做向量化读写。
+
+朴素写法、padding 写法的代码，以及三种写法在 RTX 5090 上的实测带宽对比见 9.5。
 
 ### 2.6 字节跳动 AI Infra 二面
 
@@ -2085,6 +2108,8 @@ GIL（Global Interpreter Lock，全局解释器锁） 是 CPython 解释器中�
 
 - 早期设计是为了简化 CPython 内存管理（如引用计数的线程安全）与 C 扩展集成。
 - 影响：在多线程跑纯 Python CPU 密集型任务时，多个线程无法真正并行利用多核 CPU；但对于 I/O 密集型任务，线程在等待 I/O 时会释放 GIL，其他线程仍可运行；对于 CPU 密集型任务，通常改用多进程（multiprocessing）或把重计算下沉到 C/C++/CUDA 扩展（释放 GIL 后执行）。
+
+Python 的其他常考点（对象模型、深浅拷贝、垃圾回收、多进程与 CUDA）见 10.1。
 
 ##### 10. 既然 GIL 已经上了锁，为什么 asyncio 还要 Lock？
 
@@ -2603,6 +2628,8 @@ __global__ void partial_stats(const float* x, int n, float* bm, float* bl) {
 
 **优化点**：向量化读取（`float4`）；阶段 1 只读一遍输入；warp shuffle 归约代替 shared memory 多轮同步；数据量不大时可把一段数据暂存在寄存器中，阶段 3 不必重读 HBM。
 
+按行做 softmax（每行一个 warp 或一个 block）的写法见 9.3。
+
 > 流程记录：技术面后三个工作日左右约 HR 面，随后因横向比较未通过。
 
 ### 3.5 腾讯混元推理团队二面
@@ -2823,7 +2850,7 @@ M16N8K64 表示该矩阵乘分块在三个维度上的大小：
 - **工程代码**：适合脚手架、测试、重构、胶水代码和查文档，效率提升明显；但接口设计、边界条件和并发正确性要人来把关，并用测试兜底。
 - **Kernel**：能快速生成能跑的初版和常见模式（elementwise、reduction、简单 GEMM）；但高性能 kernel 依赖对硬件的精确理解（布局、流水、同步、bank conflict），AI 生成的代码常有隐蔽的正确性问题（边界、竞态）和性能问题。必须配合严格的数值对拍和 profiling，把 AI 当助手而不是作者。
 
-**Q5 对 SGLang / vLLM 的熟悉程度**：说出具体看过、用过的 feature 和源码模块。vLLM：PagedAttention、continuous batching 调度器、prefix caching、chunked prefill、投机解码、CUDA Graph、V1 引擎架构（独立的 EngineCore 进程）。SGLang：RadixAttention、CPU 调度与 GPU 计算重叠的 overlap scheduler、PD 分离、DP Attention 与 EP、结构化输出（压缩有限状态机）。最好能讲一个自己读源码或改代码的具体例子。
+**Q5 对 SGLang / vLLM 的熟悉程度**：说出具体看过、用过的 feature 和源码模块。vLLM：PagedAttention、continuous batching 调度器、prefix caching、chunked prefill、投机解码、CUDA Graph、V1 引擎架构（独立的 EngineCore 进程）。SGLang：RadixAttention、CPU 调度与 GPU 计算重叠的 overlap scheduler、PD 分离、DP Attention 与 EP、结构化输出（压缩有限状态机）。最好能讲一个自己读源码或改代码的具体例子。各引擎的架构和对比见第 11 章。
 
 ### 3.7 百度 AI Infra 一面
 
@@ -4315,6 +4342,878 @@ def bench(fn, iters=100, warmup=10):
 ```
 
 `triton.testing.do_bench` 的做法与此类似。端到端的服务压测还要固定请求分布（输入、输出长度）和并发数，在满足 SLO 的前提下比较吞吐（goodput），而不是只比峰值吞吐。
+
+## 第 9 章 CUDA 手写题模板
+
+> 面试手撕最常考的几个 kernel：归约、Softmax、前缀和、转置、分块 GEMM。每节给出思路、可以默写的代码和常见追问。本章的代码块按顺序拼起来就是一个完整的 `.cu` 文件，已在 RTX 5090（sm_120，CUDA 13.2）上编译，并与 CPU 参考结果对拍通过，测试覆盖了不整除、长度小于 32、含 `-inf` 等边界情况。文中的带宽和吞吐也是在这张卡上测的：数据都大于 L2，未锁频，取 21 次的中位数，p10 到 p90 的波动在 4% 以内。前文已有的写法不再重复：GEMV 见 2.3 详解 4，RMSNorm 见 6.10，超长一维向量的 Softmax 见 3.4 代码题，swizzle 转置见 2.5 六，FlashAttention 见 1.6 Q7。
+
+### 9.1 通用骨架
+
+后面各节都会用到下面这几样，手写时先把它们写出来：
+
+- **错误检查**：kernel 启动后立刻 `cudaGetLastError()`，能查出启动参数错误；kernel 内部越界之类的执行错误是异步报告的，要到下一次同步才暴露，调试时在启动后加 `cudaDeviceSynchronize()`。
+- **warp / block 归约**：用 `__shfl_xor_sync` 做蝶形交换，结束后 32 个 lane 都拿到结果；用 `__shfl_down_sync` 则只有 lane 0 的结果有效。block 归约先在 warp 内归约，再由各 warp 的 lane 0 写进 shared memory 做第二轮。
+
+```cuda
+#include <cuda_runtime.h>
+#include <cstdio>
+#include <cstdlib>
+
+#define CUDA_CHECK(call)                                                   \
+    do {                                                                   \
+        cudaError_t err_ = (call);                                         \
+        if (err_ != cudaSuccess) {                                         \
+            fprintf(stderr, "CUDA error %s at %s:%d\n",                    \
+                    cudaGetErrorString(err_), __FILE__, __LINE__);         \
+            exit(1);                                                       \
+        }                                                                  \
+    } while (0)
+// 用法：kernel<<<grid, block>>>(...); CUDA_CHECK(cudaGetLastError());
+
+struct Sum { __device__ float operator()(float a, float b) const { return a + b; } };
+struct Max { __device__ float operator()(float a, float b) const { return fmaxf(a, b); } };
+
+// warp 内归约：xor 蝶形交换，结束后 32 个 lane 都拿到结果
+template <class Op>
+__device__ __forceinline__ float warp_reduce(float v, Op op) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        v = op(v, __shfl_xor_sync(0xffffffff, v, off));
+    return v;
+}
+
+// block 内归约：要求 blockDim.x 是 32 的倍数，且 block 内所有线程都调用；结果广播给所有线程
+template <class Op>
+__device__ float block_reduce(float v, Op op, float init) {
+    __shared__ float smem[32];                     // 一个 block 最多 32 个 warp
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    v = warp_reduce(v, op);
+    if (lane == 0) smem[wid] = v;
+    __syncthreads();
+    v = lane < (blockDim.x >> 5) ? smem[lane] : init;
+    v = warp_reduce(v, op);                        // 每个 warp 都归约一遍，省掉一次广播
+    __syncthreads();                               // 下一次调用会覆盖 smem，先等所有线程读完
+    return v;
+}
+```
+
+- **grid-stride 循环**：`for (i = 全局线程号; i < n; i += 总线程数)`。grid 大小与数据量解耦，可以只启动"一波"（SM 数 × 每个 SM 能驻留的 block 数），让每个线程多处理几个元素，摊薄归约之类的收尾开销。
+- **block 大小**：一般取 128～256，必须是 32 的倍数。太小时每个 SM 先撞上驻留 block 数的上限，占用率上不去；太大时 `__syncthreads()` 要等的线程多。
+- **索引**：大张量的地址用 `size_t` 计算，`int` 相乘会溢出（2.1 检查清单第 2 条）。
+- **对拍**：CPU 上用 double 算参考值。浮点求和的顺序不同，结果本来就不会逐位相同，按相对误差比较，容差按数据类型和累加长度定（FP32 一般 1e-5～1e-4）；整数结果必须逐位一致。测试尺寸要包含 1、小于 32、不整除 block 大小的情况。
+
+### 9.2 归约（Reduce）
+
+**题目**：求长度为 n 的 float 数组之和（或最大值）。
+
+**思路**：分层归约。每个线程先串行累加自己负责的元素，再 warp 内 shuffle，再 block 内经 shared memory 汇总，最后跨 block 合并。跨 block 有两种做法：每个 block 做一次 `atomicAdd`，或者写出部分和再归约一次。
+
+```cuda
+// 每个线程先串行累加自己负责的元素：grid-stride + float4 向量化
+__device__ float thread_sum(const float* __restrict__ x, int n) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const float4* x4 = reinterpret_cast<const float4*>(x);    // 要求 x 按 16 字节对齐
+    float s = 0.f;
+    for (int i = tid; i < n / 4; i += stride) {
+        float4 v = x4[i];
+        s += (v.x + v.y) + (v.z + v.w);
+    }
+    for (int i = n / 4 * 4 + tid; i < n; i += stride)          // 尾部不足 4 个的元素
+        s += x[i];
+    return s;
+}
+
+// 写法一：每个 block 归约后做一次 atomicAdd。*out 需先清零；累加顺序不固定，结果不能逐位复现
+__global__ void reduce_sum_atomic(const float* __restrict__ x, float* out, int n) {
+    float s = block_reduce(thread_sum(x, n), Sum{}, 0.f);
+    if (threadIdx.x == 0) atomicAdd(out, s);
+}
+
+// 写法二：每个 block 写出部分和，再用同一个 kernel、一个 block 归约部分和。grid 固定时结果确定
+__global__ void reduce_sum_partial(const float* __restrict__ x, float* partial, int n) {
+    float s = block_reduce(thread_sum(x, n), Sum{}, 0.f);
+    if (threadIdx.x == 0) partial[blockIdx.x] = s;
+}
+// 启动：nblk 取一波，如 SM 数 × 4
+// reduce_sum_partial<<<nblk, 256>>>(x, partial, n);
+// reduce_sum_partial<<<1, 1024>>>(partial, out, nblk);
+```
+
+**经典的七步优化**（NVIDIA 的 *Optimizing Parallel Reduction in CUDA*，面试常让你讲演进过程）：
+
+| 版本 | 改动 | 解决了什么 |
+|---|---|---|
+| 1 交错寻址 | `if (tid % (2*s) == 0) sdata[tid] += sdata[tid + s]` | 基线。warp 内分支发散严重，`%` 也慢 |
+| 2 交错寻址、连续线程 | 改成 `index = 2*s*tid` | 消除了发散，但引入 bank conflict |
+| 3 顺序寻址 | `for (s = blockDim.x/2; s > 0; s >>= 1) if (tid < s) sdata[tid] += sdata[tid + s]` | 没有 bank conflict；但第一轮就有一半线程空闲 |
+| 4 加载时先加一次 | 每个线程读两个元素，相加后再写 shared memory | block 数减半，空闲线程少一半 |
+| 5 展开最后一个 warp | `s <= 32` 后不再 `__syncthreads()` | 省掉同步和循环开销 |
+| 6 完全展开 | block 大小作模板参数，循环全部展开 | 省掉循环控制 |
+| 7 每个线程处理多个元素 | grid-stride 累加，再做树形归约 | 线程内串行累加没有同步开销，收益最大 |
+
+上面的模板就是"第 7 步 + 用 shuffle 代替 shared memory 树形归约"。
+
+**常见追问**：
+
+- **第 5 步的老写法在新卡上为什么有问题**：它用 `volatile` shared memory、不加同步，依赖"warp 内 32 个线程步调一致"。Volta 起 warp 内线程可以独立调度（8.1），这个假设不成立，要加 `__syncwarp()`，或者直接用 shuffle。
+- **求最大值 / argmax**：求最大值把 `Sum` 换成 `Max`、初值换成 `-INFINITY`。argmax 要同时交换值和下标两个量，值相等时取较小的下标，结果才确定。
+- **上限在哪**：归约读 4n 字节，几乎不算，是纯访存瓶颈，能跑到 HBM 带宽的九成左右就到头了。RTX 5090 上 6400 万个 float（256 MB）实测 1.64 TB/s，是峰值 1.79 TB/s 的 91%；同一张卡上 `cudaMemcpy` 设备内拷贝（一读一写）只有 1.52 TB/s，纯读比读写混合更容易跑满。两种写法速度相同，多一次 kernel 启动可以忽略。
+- **结果为什么每次不一样**：浮点加法不满足结合律，`atomicAdd` 的到达顺序每次不同（8.4）。要逐位复现就用写法二，并固定 grid 大小。
+- **实际工程**：直接用 `cub::DeviceReduce::Sum` 或 `torch.sum`；手写归约通常是为了融合进别的 kernel（如 RMSNorm、Softmax）。
+
+### 9.3 Softmax（按行）
+
+**题目**：对 [M, N] 矩阵逐行做 softmax（attention score、词表 logits）。
+
+**思路**：
+
+- **数值稳定**：先减去行最大值。朴素写法读三遍（求最大值、求指数和、写出）；online softmax 一遍同时得到最大值和指数和，第二遍写出，总共读两遍、写一遍。合并公式的推导见 1.6 Q6、4.4 Q1。
+- **按 N 选线程映射**：N 在一两千以内，一个 warp 处理一行，归约只用 shuffle；N 更大（十几万的词表 logits）时一个 block 处理一行；M 很小而 N 极大时一行要多个 block 协作，见 3.4 代码题。
+
+```cuda
+// 合并两组 online softmax 统计量：(m, l) 表示最大值 m，以及以 m 为基准的指数和 l
+__device__ __forceinline__ void online_merge(float& m, float& l, float m2, float l2) {
+    float mn = fmaxf(m, m2);
+    if (mn == -INFINITY) return;                   // 两边都为空：避免 -inf - (-inf) = NaN
+    l = l * __expf(m - mn) + l2 * __expf(m2 - mn);
+    m = mn;
+}
+
+// 写法一：一个 warp 处理一行，适合 N 在一两千以内。block = 256，即每个 block 处理 8 行
+__global__ void softmax_warp_row(const float* __restrict__ x, float* __restrict__ y, int M, int N) {
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (row >= M) return;                          // 整个 warp 一起退出，不影响 shuffle
+    const float* xr = x + (size_t)row * N;
+    float* yr = y + (size_t)row * N;
+    float m = -INFINITY, l = 0.f;
+    for (int i = lane; i < N; i += 32)             // 第一遍：每个元素看作 (x_i, 1) 合并进来
+        online_merge(m, l, xr[i], 1.f);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)         // warp 内合并 32 组 (m, l)
+        online_merge(m, l, __shfl_xor_sync(0xffffffff, m, off),
+                           __shfl_xor_sync(0xffffffff, l, off));
+    const float inv = 1.f / l;
+    for (int i = lane; i < N; i += 32)             // 第二遍：写出
+        yr[i] = __expf(xr[i] - m) * inv;
+}
+
+// 写法二：一个 block 处理一行，适合 N 很大（如十几万的词表 logits）。block = 512 或 1024
+__global__ void softmax_block_row(const float* __restrict__ x, float* __restrict__ y, int N) {
+    const float* xr = x + (size_t)blockIdx.x * N;
+    float* yr = y + (size_t)blockIdx.x * N;
+    float m = -INFINITY, l = 0.f;
+    for (int i = threadIdx.x; i < N; i += blockDim.x)
+        online_merge(m, l, xr[i], 1.f);
+    const float gm = block_reduce(m, Max{}, -INFINITY);                          // 整行最大值
+    const float gl = block_reduce(m == -INFINITY ? 0.f : l * __expf(m - gm), Sum{}, 0.f);
+    const float inv = 1.f / gl;
+    for (int i = threadIdx.x; i < N; i += blockDim.x)
+        yr[i] = __expf(xr[i] - gm) * inv;
+}
+```
+
+**常见追问**：
+
+- **为什么要减最大值**：FP32 的 `exp(x)` 在 x > 88.7 时就溢出成 inf。减去最大值后每一项都不超过 1，且至少有一项等于 1，分母不小于 1，不会除以 0。
+- **`__expf` 和 `expf`**：`__expf` 是硬件近似指令（一次乘法加 SFU 的 `ex2`），快，误差随 |x| 增大；softmax 的输入减过最大值后都不大于 0，误差可以接受。编译选项 `--use_fast_math` 会把所有 `expf` 都换成 `__expf`。
+- **每个元素算两次 exp 是否浪费**：可以改成只在最大值更新时才重缩放（`v > m` 时 `l = l * exp(m - v) + 1`，否则 `l += exp(v - m)`），每个元素一次 exp。但要单独处理开头就是 `-inf` 的情况，否则会算出 `exp(NaN)`。这里是访存瓶颈，两次 exp 并不拖慢。
+- **整行都是 `-inf`**（被 mask 掉的整行）：上面的写法会输出 NaN，实际实现要特判，输出全 0。
+- **融合**：scale、mask、temperature 都可以在读入时一起做；attention 里进一步把 softmax 融进 FlashAttention，分数矩阵 S 不落 HBM。
+- **第二遍读的代价**：RTX 5090 上 65536×1024 的 warp 版，按"两读一写"折算是 2.0 TB/s，超过了 HBM 峰值 1.79 TB/s。原因是一个 block 的 8 行只有 32 KB，第二遍读基本命中缓存，实际 HBM 流量接近一读一写。折算结果超过峰值，说明计数的假设错了（8.10），不是硬件更快。想保证只读一次 HBM，就把整行留在寄存器里（6.10 RMSNorm 的做法）。
+- **LayerNorm**：骨架相同，做两次归约（均值、方差）。方差若用 E[x²] − E[x]²，均值远大于标准差时会因大数相减丢失精度；数据在寄存器里时，先求均值，再求 Σ(x − μ)² 即可。只能扫一遍时用 Welford 算法，两组统计量 (n_a, μ_a, M2_a) 与 (n_b, μ_b, M2_b) 的合并公式为：n = n_a + n_b，δ = μ_b − μ_a，μ = μ_a + δ·n_b / n，M2 = M2_a + M2_b + δ²·n_a·n_b / n，方差 = M2 / n。
+
+### 9.4 前缀和（Scan）
+
+**题目**：求数组的前缀和。inclusive：y_i = x_0 + … + x_i；exclusive：y_i = x_0 + … + x_{i−1}，y_0 = 0，等于 inclusive 结果减去 x_i。
+
+**用途**（面试常问"scan 在推理里用在哪"）：
+
+- **按条件过滤**（stream compaction）：对"是否保留"的 0/1 标志做 exclusive scan，结果就是每个保留元素在输出中的位置。
+- **MoE 按 expert 重排 token**：先统计每个 expert 分到的 token 数，做 exclusive scan 得到每个 expert 在输出缓冲区里的起始偏移，再把 token 写到对应位置。
+- **变长 batch 的 `cu_seqlens`**：各序列长度的 exclusive scan。
+- **top-p 采样**：排序后概率的累加和。
+- **基数排序**：每一轮的桶计数做 scan 得到写出位置。
+
+**两种并行算法**：
+
+| 算法 | 步数 | 总工作量 | 特点 |
+|---|---|---|---|
+| Hillis-Steele | log n | O(n log n) | 第 k 步每个元素加上左边距离 2^k 的值。写法简单，warp 内用 shuffle 正合适 |
+| Blelloch（up-sweep + down-sweep） | 2 log n | O(n) | 工作量最优，适合在 shared memory 里处理大块数据；down-sweep 直接得到 exclusive 结果 |
+
+GPU 上常用分层组合：warp 内用 Hillis-Steele（shuffle）→ block 内对各 warp 的总和再 scan 一次 → 跨 block 用三阶段。
+
+```cuda
+// warp 内 inclusive scan（Hillis-Steele）：第 k 步加上左边距离 2^k 的值
+__device__ __forceinline__ int warp_inclusive_scan(int v) {
+    const int lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        int t = __shfl_up_sync(0xffffffff, v, off);
+        if (lane >= off) v += t;
+    }
+    return v;
+}
+
+// block 内 inclusive scan：要求 blockDim.x 是 32 的倍数；*total 返回整个 block 的总和
+__device__ int block_inclusive_scan(int v, int* total) {
+    __shared__ int warp_sum[32];
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nwarp = blockDim.x >> 5;
+    v = warp_inclusive_scan(v);                    // 1. 各 warp 内部 scan
+    if (lane == 31) warp_sum[wid] = v;             //    lane 31 拿到的是本 warp 的总和
+    __syncthreads();
+    if (wid == 0) {                                // 2. 第一个 warp 对各 warp 的总和再 scan
+        int s = lane < nwarp ? warp_sum[lane] : 0;
+        warp_sum[lane] = warp_inclusive_scan(s);
+    }
+    __syncthreads();
+    if (wid > 0) v += warp_sum[wid - 1];           // 3. 加上前面所有 warp 的总和
+    *total = warp_sum[nwarp - 1];
+    __syncthreads();                               // 再次调用前保证 warp_sum 已读完
+    return v;
+}
+
+constexpr int SCAN_BLOCK = 1024;                   // 每个 block 处理 1024 个元素，每线程 1 个
+
+// 阶段 1：块内 scan，并写出每块的总和
+__global__ void scan_block(const int* in, int* out, int* block_sums, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int total;
+    int v = block_inclusive_scan(i < n ? in[i] : 0, &total);
+    if (i < n) out[i] = v;
+    if (threadIdx.x == 0) block_sums[blockIdx.x] = total;
+}
+
+// 阶段 3：每块加上前面所有块的总和
+__global__ void add_block_offset(int* out, const int* block_scan, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (blockIdx.x > 0 && i < n) out[i] += block_scan[blockIdx.x - 1];
+}
+
+// 任意长度的 inclusive scan，允许 in == out。tmp 至少 n / 1023 + 4 个 int
+void inclusive_scan(const int* in, int* out, int n, int* tmp) {
+    const int nb = (n + SCAN_BLOCK - 1) / SCAN_BLOCK;
+    scan_block<<<nb, SCAN_BLOCK>>>(in, out, tmp, n);
+    if (nb > 1) {
+        inclusive_scan(tmp, tmp, nb, tmp + nb);    // 阶段 2：对各块总和递归做 scan（原地）
+        add_block_offset<<<nb, SCAN_BLOCK>>>(out, tmp, n);
+    }
+}
+```
+
+**常见追问**：
+
+- **为什么 `in == out` 也安全**：每个元素只被同一个线程读写，而且读在 `block_inclusive_scan` 的同步之前、写在之后。
+- **还能怎么快**：这个三阶段写法读写全局内存各两遍（阶段 1、阶段 3），而下限是各一遍。改进有两步：一是每个线程处理多个连续元素（先在寄存器里串行 scan，再做 block scan）；二是单遍的 decoupled look-back（Merrill & Garland 2016，CUB 的 `DeviceScan` 用的就是它）：每个 block 算完自己的总和就发布出来，后面的 block 向前查看已发布的值来得到偏移，不必等全局阶段 2。RTX 5090 上 6400 万个 int，按"读一遍、写一遍"的最少字节数折算，本节写法 668 GB/s，CUB 1512 GB/s，快 2.3 倍，已经和 `cudaMemcpy` 设备内拷贝一样快。
+- **浮点前缀和**：不同算法的加法顺序不同，结果会有舍入差异；累计概率这类场景最后一项不一定恰好等于 1，采样时要用最后一项作为总和，不要假设它是 1。
+
+### 9.5 矩阵转置
+
+**题目**：把行主序的 [rows, cols] 矩阵转置成 [cols, rows]。
+
+**思路**：
+
+- **朴素写法**：读合并则写跨步（反之亦然）。跨步的一侧，每个线程写 4 字节，却要占用一个 32 字节的 sector。
+- **标准写法**：用 32×32 的 tile 经 shared memory 中转，从全局内存读和写回全局内存都按行合并。按列读 shared memory 会有 32 路 bank conflict，用 padding（`[32][33]`）或 swizzle 消除（swizzle 写法和 bank 的推导见 2.5 六）。
+- **block 用 32×8 而不是 32×32**：每个线程搬 4 个元素，索引计算摊薄，每个线程也有更多独立的访存同时在途。
+
+```cuda
+// 朴素：读 A 合并，写 B 跨步
+__global__ void transpose_naive(const float* __restrict__ A, float* __restrict__ B,
+                                int rows, int cols) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y * blockDim.y + threadIdx.y;
+    if (r < rows && c < cols) B[(size_t)c * rows + r] = A[(size_t)r * cols + c];
+}
+
+// shared memory 分块 + padding。block = (32, 8)，grid = (ceil(cols/32), ceil(rows/32))
+constexpr int TP_TILE = 32, TP_ROWS = 8;
+__global__ void transpose_padded(const float* __restrict__ A, float* __restrict__ B,
+                                 int rows, int cols) {
+    __shared__ float tile[TP_TILE][TP_TILE + 1];   // 每行多 1 个，按列读时错开 bank
+    const int bx = blockIdx.x * TP_TILE, by = blockIdx.y * TP_TILE;
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    for (int k = 0; k < TP_TILE; k += TP_ROWS) {   // 按行合并读 A
+        int r = by + ty + k, c = bx + tx;
+        if (r < rows && c < cols) tile[ty + k][tx] = A[(size_t)r * cols + c];
+    }
+    __syncthreads();
+    for (int k = 0; k < TP_TILE; k += TP_ROWS) {   // 按行合并写 B：B[r][c] = A[c][r]
+        int r = bx + ty + k, c = by + tx;
+        if (r < cols && c < rows) B[(size_t)r * rows + c] = tile[tx][ty + k];
+    }
+}
+```
+
+**RTX 5090 实测**（8192×8192 FP32，256 MB，有效带宽按读一遍加写一遍计算）：
+
+| 写法 | 有效带宽 | 相对拷贝 |
+|---|---|---|
+| 拷贝（线程映射相同，但不转置，作为上限） | 1516 GB/s | 100% |
+| 朴素 | 843 GB/s | 56% |
+| shared memory + padding | 1443 GB/s | 95% |
+| shared memory + swizzle（2.5 六） | 1442 GB/s | 95% |
+
+padding 和 swizzle 在这里没有差别：转置每次只读写 4 字节，用不到 shared memory 的向量化访问，padding 破坏 16 字节对齐的缺点体现不出来。
+
+**常见追问**：
+
+- **能不能不搬数据**：PyTorch 的 `.t()`、`transpose` 只改 stride，不拷贝。真正要搬，是因为下游 kernel 要求连续布局；能融合时就让下游直接按转置方式读，例如 GEMM 本身支持转置输入（cuBLAS 的 `transa` / `transb`）。
+- **padding 和 swizzle 选哪个**：padding 简单，但每行浪费一个元素，且行首不再 16 字节对齐，不便向量化；swizzle 不浪费空间，能保持向量化读写，CUTLASS 和 FlashAttention 都用 swizzle。
+
+### 9.6 分块 GEMM（Shared Memory + 寄存器分块）
+
+**题目**：手写 FP32 GEMM，C[M, N] = A[M, K] · B[K, N]，全部行主序。多级分块的原理见 1.6 Q1，不整除时的处理见 1.6 Q2。
+
+**写法演进**（面试时先写朴素版保证正确，再逐步优化，每一步说清解决了什么瓶颈）：
+
+| 版本 | 做法 | 每次乘加需要的访存 |
+|---|---|---|
+| 朴素 | 每个线程算 C 的一个元素 | 2 次全局内存读（靠 L1 / L2 缓存兜底） |
+| shared memory 分块 | 32×32 的 tile 先搬进 shared memory | 2 次 shared memory 读 |
+| 寄存器分块 | 每个线程算 8×8 个结果，沿 K 做外积 | (8 + 8) / 64 = 0.25 次 shared memory 读 |
+| 向量化 + 多级缓冲 | `float4` 搬运，`cp.async` 预取下一块 | 掩盖全局内存延迟 |
+| Tensor Core | `mma` / `wgmma` / `tcgen05` | 架构差异见 3.5 一 |
+
+```cuda
+// 朴素版：每个线程算 C 的一个元素。block = (16, 16)
+__global__ void sgemm_naive(int M, int N, int K, const float* __restrict__ A,
+                            const float* __restrict__ B, float* __restrict__ C) {
+    const int r = blockIdx.y * blockDim.y + threadIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= M || c >= N) return;
+    float acc = 0.f;
+    for (int k = 0; k < K; ++k) acc += A[(size_t)r * K + k] * B[(size_t)k * N + c];
+    C[(size_t)r * N + c] = acc;
+}
+
+// 分块版：一个 block（256 线程）算 128×128 的 C 块，每个线程算 8×8 个元素
+// 启动：grid = (ceil(N/128), ceil(M/128))，block = 256
+constexpr int BM = 128, BN = 128, BK = 8, TM = 8, TN = 8;
+__global__ void __launch_bounds__(256)
+sgemm_tiled(int M, int N, int K, const float* __restrict__ A,
+            const float* __restrict__ B, float* __restrict__ C) {
+    __shared__ float As[BK][BM + 4];               // A 块转置存放；+4 让转置写入没有 bank conflict
+    __shared__ float Bs[BK][BN];
+    const int tid = threadIdx.x;
+    const int ty = tid / (BN / TN), tx = tid % (BN / TN);   // 16 × 16 个线程
+    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    float acc[TM][TN] = {};
+    float a[TM], b[TN];
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        // 1. 搬运 A[m0:m0+128, k0:k0+8] 和 B[k0:k0+8, n0:n0+128]，越界补 0
+        for (int i = tid; i < BM * BK; i += blockDim.x) {
+            int r = i / BK, c = i % BK, gr = m0 + r, gc = k0 + c;
+            As[c][r] = (gr < M && gc < K) ? A[(size_t)gr * K + gc] : 0.f;
+        }
+        for (int i = tid; i < BK * BN; i += blockDim.x) {
+            int r = i / BN, c = i % BN, gr = k0 + r, gc = n0 + c;
+            Bs[r][c] = (gr < K && gc < N) ? B[(size_t)gr * N + gc] : 0.f;
+        }
+        __syncthreads();
+        // 2. 沿 BK 做外积：每读 8 + 8 个数，做 64 次乘加
+        #pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            #pragma unroll
+            for (int i = 0; i < TM; ++i) a[i] = As[k][ty * TM + i];
+            #pragma unroll
+            for (int j = 0; j < TN; ++j) b[j] = Bs[k][tx + j * (BN / TN)];  // 列跨步分配，见下文
+            #pragma unroll
+            for (int i = 0; i < TM; ++i)
+                #pragma unroll
+                for (int j = 0; j < TN; ++j) acc[i][j] += a[i] * b[j];
+        }
+        __syncthreads();                           // 下一轮搬运会覆盖 As / Bs
+    }
+    // 3. 写回，带边界判断
+    #pragma unroll
+    for (int i = 0; i < TM; ++i)
+        #pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            int r = m0 + ty * TM + i, c = n0 + tx + j * (BN / TN);
+            if (r < M && c < N) C[(size_t)r * N + c] = acc[i][j];
+        }
+}
+```
+
+**RTX 5090 实测**（M = N = K = 4096，FP32，cuBLAS 设为不用 TF32）：
+
+| 写法 | 吞吐 | 相对 cuBLAS |
+|---|---|---|
+| 朴素 | 6.8 TFLOPS | 10% |
+| 分块（本节） | 39.1 TFLOPS | 59% |
+| `cublasSgemm` | 66.3 TFLOPS | 100% |
+
+**常见追问**：
+
+- **为什么 A 块要转置存放**：计算时每个线程沿 m 方向取 8 个连续元素，转置后它们在 shared memory 里连续。
+- **为什么 As 每行加 4 个元素**：搬运时一个 warp 的 32 个线程写 `As[c][r]`，c 取 8 个值、r 取 4 个值。不加 padding 时地址是 128c + r，bank 号只由 r 决定，32 个写入挤在 4 个 bank 上，是 8 路冲突；加 4 个元素后地址是 132c + r，bank 号变成 (4c + r) mod 32，正好错开。
+- **为什么每个线程负责的列是跨步的**（`tx + j * 16`，而不是连续的 8 列）：连续分配时，同一个 warp 的 16 个 `tx` 访问 `tx * 8 + j`，每 4 个 `tx` 落在同一个 bank 上，是 4 路冲突；跨步分配后相邻 `tx` 访问相邻地址，没有冲突，写回 C 时也是合并的。
+- **寄存器**：累加器 64 个，加上 a、b 各 8 个和索引，`-Xptxas -v` 报告每个线程 126 个寄存器，每个 SM 只能驻留 2 个 block。这类 kernel 靠每个线程内部的指令级并行掩盖延迟，占用率低一些没关系。`__launch_bounds__(256)` 告诉编译器 block 大小，编译器可以放心给每个线程分配更多寄存器。
+- **离 cuBLAS 还差什么**：`float4` 向量化搬运；双缓冲或 `cp.async` 多级流水，让搬运与计算重叠；warp 级分块；按形状选 tile 大小和 split-K；FP16 / BF16 要用 Tensor Core。
+
+### 9.7 手写题的答题顺序
+
+1. 先说清数据布局（行主序还是列主序）和线程映射（一个线程、一个 warp、一个 block 各负责什么）；
+2. 写出能跑对的朴素版，再逐步优化，每一步说清解决的是哪个瓶颈；
+3. 检查边界、对齐和同步，代码缺陷的检查清单见 2.1；
+4. 说明怎么验证（与 CPU 或 PyTorch 对拍，测试尺寸包含不整除的情况）和怎么测速（8.10），并用 roofline 估算上限，说明测出的结果离上限还有多远。
+
+## 第 10 章 Python 与 C++ 基础
+
+> 推理框架和算子岗的面试几乎都会问几道语言题：Python 考对象模型、内存管理和并发，C++ 考对象生命周期、多态、STL 和并发。前文已展开的不再重复：GIL、asyncio、装饰器见 3.1 Q8–Q12；inline 与宏、左值与右值、移动语义、智能指针、可变参数模板、怎么看编译产物见 1.6 Q8–Q12；LRU Cache 见 3.3；PyTorch 张量的 view 与拷贝见 1.2。本章代码和注释里写的输出都实际运行过（Python 3.13；g++ 9.4 与 g++ 11，`-std=c++17`），两道 C++ 手写题用 AddressSanitizer、UBSan 和 ThreadSanitizer 跑过多线程测试。
+
+### 10.1 Python
+
+#### 对象模型与参数传递
+
+- **变量是名字，不是盒子**：赋值只是把名字绑定到对象上，不拷贝对象。函数传参传的是对象引用：在函数里修改可变对象，调用方看得到；给形参重新赋值，调用方看不到。
+- **可变与不可变**：list、dict、set、bytearray 和大多数自定义对象可变；int、float、str、tuple、frozenset、bytes 不可变。tuple 本身不可变，但它里面的 list 仍然可以改。
+- **`is` 与 `==`**：`is` 比较是不是同一个对象，`==` 比较值（调用 `__eq__`）。和 None 比较用 `is`。CPython 缓存了 −5 到 256 的小整数，部分字符串也会被驻留，所以 `a is b` 有时恰好为 True，这是实现细节，不能依赖。
+
+**易错题**（面试常让你说输出）：
+
+```python
+# 1. 默认参数只在 def 执行时求值一次，之后每次调用共用同一个 list
+def append(x, buf=[]):
+    buf.append(x)
+    return buf
+print(append(1), append(2))        # [1, 2] [1, 2]
+# 正确写法：def append(x, buf=None): 然后 buf = [] if buf is None else buf
+
+# 2. 列表乘法复制的是引用，三行是同一个 list
+grid = [[0] * 3] * 3
+grid[0][0] = 1
+print(grid)                        # [[1, 0, 0], [1, 0, 0], [1, 0, 0]]
+# 正确写法：grid = [[0] * 3 for _ in range(3)]
+
+# 3. 闭包延迟绑定：lambda 被调用时才去查 i，此时循环已结束
+fs = [lambda: i for i in range(3)]
+print([f() for f in fs])           # [2, 2, 2]
+# 正确写法：[lambda i=i: i for i in range(3)]
+
+# 4. list 的 += 是原地修改：tuple 里的 list 先被改成功，随后给 tuple 元素赋值时报错
+t = ([1],)
+try:
+    t[0] += [2]
+except TypeError:
+    print(t)                       # ([1, 2],)
+
+# 5. 函数里只要给 x 赋过值，x 在整个函数里都是局部变量
+x = 10
+def f():
+    print(x)
+    x = 20
+try:
+    f()
+except UnboundLocalError:
+    print("UnboundLocalError")     # 要改外层变量需声明 global x（嵌套函数里用 nonlocal）
+```
+
+#### 深拷贝与浅拷贝
+
+- `b = a` 不拷贝，只是多一个名字。
+- 浅拷贝（`copy.copy(a)`、`a[:]`、`list(a)`、`d.copy()`）只复制最外层容器，里面的元素仍然共享。
+- 深拷贝（`copy.deepcopy`）递归复制所有层，用一个 memo 字典记录已复制的对象，所以能处理循环引用。复制整个模型（如 EMA 权重、投机解码的草稿模型初始化）用 `copy.deepcopy(model)`。
+- PyTorch 里 `clone()` 拷贝数据，`detach()` 共享存储只断开计算图，`view` 和切片共享存储（见 1.2）。
+
+#### 迭代器、生成器与上下文管理器
+
+- **迭代协议**：可迭代对象实现 `__iter__` 返回迭代器，迭代器实现 `__next__`，取完时抛 `StopIteration`。for 循环就是在调这两个方法。
+- **生成器**：含 `yield` 的函数，调用时不执行函数体，而是返回一个生成器；每次 `next` 运行到下一个 `yield`，局部变量和执行位置都保存在帧里。好处是惰性、省内存：`sum(x * x for x in range(10**8))` 不会先构造一个一亿个元素的列表。生成器只能遍历一遍；`yield from` 把迭代委托给子生成器。流式输出 token 的接口通常就是生成器。
+- **上下文管理器**：`with` 进入时调用 `__enter__`，退出时（包括抛异常）调用 `__exit__(exc_type, exc, tb)`；`__exit__` 返回 True 会吞掉异常。用 `contextlib.contextmanager` 可以把只 `yield` 一次的生成器写成上下文管理器：
+
+```python
+import time
+from contextlib import contextmanager
+
+@contextmanager
+def timer(name):
+    t0 = time.perf_counter()
+    try:
+        yield
+    finally:                       # with 块里抛异常也会执行
+        print(f"{name}: {time.perf_counter() - t0:.3f}s")
+
+with timer("load"):
+    time.sleep(0.1)                # 打印 load: 0.100s（量 GPU 耗时还要先同步，见 8.10）
+```
+
+#### 内存管理与垃圾回收
+
+- **引用计数为主**：每个对象记录有多少引用，归零立即释放。`sys.getrefcount(x)` 的结果比实际多 1，因为传参本身也是一次引用。
+- **循环引用靠周期检测器**：a 引用 b、b 引用 a 时计数永远不归零，由分代的循环垃圾回收器定期扫描容器对象来回收。`gc.collect()` 手动触发；`gc.disable()` 只关掉这个检测器，引用计数照常工作。
+- **`weakref`**：不增加引用计数，用来做缓存或观察者，避免把对象"拽住"。
+- **`__del__`** 的调用时机不确定，不要用它释放关键资源，用 `with`。
+- **PyTorch 显存为什么不降**：张量被释放后，显存还给 PyTorch 的缓存分配器（caching allocator），不还给驱动，所以 `nvidia-smi` 看到的占用不变；`torch.cuda.empty_cache()` 才把空闲块还回去。看真实占用用 `torch.cuda.memory_allocated()`（张量实际占用）和 `memory_reserved()`（分配器持有的总量）。
+- **常见的显存泄漏**：把带计算图的张量存进列表，比如 `losses.append(loss)` 而不是 `loss.item()`，整张计算图连同所有中间激活都被留住。
+
+#### 并发：线程、进程、协程
+
+| 方式 | 适合 | 说明 |
+|---|---|---|
+| `threading` | I/O 密集；调用会释放 GIL 的 C 扩展（NumPy、PyTorch 的大多数算子） | 纯 Python 计算受 GIL 限制，不能并行 |
+| `multiprocessing` | 纯 Python 的 CPU 密集任务 | 进程间不共享内存，参数和结果要 pickle 序列化，开销大 |
+| `asyncio` | 大量并发的网络 I/O，如推理服务的 API 层 | 单线程协作式切换，一个阻塞调用就会卡住整个事件循环（见 3.1 Q8） |
+
+- **无 GIL 的 Python**：3.13 起提供实验性的自由线程构建（PEP 703，可执行文件名为 `python3.13t`），3.14 转为正式支持，但仍不是默认构建，C 扩展需要适配。
+- **multiprocessing 与 CUDA**：父进程初始化过 CUDA 后，fork 出来的子进程不能再用 CUDA，会报 `Cannot re-initialize CUDA in forked subprocess`，要改用 `spawn` 启动方式。Linux 上 3.13 及以前默认是 fork，3.14 起默认改为 forkserver。spawn 和 forkserver 都会在子进程里重新 import 主模块，所以入口代码必须放在 `if __name__ == "__main__":` 下面，否则子进程会再执行一遍顶层代码并报错。vLLM 的多进程引擎也受这条约束（见 11.6）。
+- **DataLoader**：`num_workers > 0` 用多进程绕开 GIL 做数据预处理；`pin_memory=True` 把数据放进锁页内存，H2D 拷贝才能异步（8.5）。
+
+#### 类与对象
+
+- `__new__` 创建对象，`__init__` 初始化它。
+- **MRO**：多继承时按 C3 线性化确定方法的查找顺序，用 `Cls.__mro__` 查看。`super()` 找的是 MRO 中的下一个类，不一定是直接父类。
+- `@staticmethod` 不接收 self 或 cls；`@classmethod` 接收类本身，常用作备选构造函数（如 `from_pretrained`）；`@property` 把方法变成属性访问。
+- **`__slots__`**：不再为每个实例创建 `__dict__`，省内存，属性访问也稍快；代价是不能再动态添加属性。
+- **`__call__`**：`model(x)` 调用的是 `nn.Module.__call__`，它先跑注册的 hook 再调 `forward`，所以不要直接调 `forward`。
+- **`__eq__` 与 `__hash__`**：只重写 `__eq__` 而不定义 `__hash__`，对象就变得不可哈希，不能放进 set 或当 dict 的键。
+
+#### 常用数据结构的复杂度
+
+| 操作 | 复杂度 | 说明 |
+|---|---|---|
+| list 下标访问、`append`、`pop()` | O(1)，`append` 为均摊 | 动态数组，容量不够时按比例多分配 |
+| list 的 `insert(0, x)`、`pop(0)`、`x in lst` | O(n) | 当队列用要换成 `collections.deque`，两端操作 O(1) |
+| dict、set 的查找、插入、删除 | 平均 O(1) | 哈希表；3.7 起 dict 保证按插入顺序遍历 |
+| `heapq.heappush` / `heappop` | O(log n) | 小顶堆；取 top-k 用 `heapq.nlargest` |
+| `sorted`、`list.sort` | O(n log n) | Timsort，稳定排序 |
+
+#### Python 与 C++ / CUDA 的衔接
+
+- **几种扩展方式**：ctypes / cffi 调用导出 C 接口的动态库；pybind11 / nanobind 写绑定；PyTorch 用 `torch.utils.cpp_extension`（`load_inline` 或 setup.py）编译自定义算子；Triton 直接用 Python 写 kernel。
+- **释放 GIL**：C++ 扩展里做长时间计算时要释放 GIL（pybind11 的 `py::gil_scoped_release`），否则其他 Python 线程全被卡住。
+- **与 torch.compile 配合**：自定义算子要注册成 custom op（`torch.library.custom_op` 或 C++ 的 `TORCH_LIBRARY`），并提供 fake 实现来推导输出形状，`torch.compile` 才会把它当成一个整体算子，而不是在这里断图。
+- **ABI 不一致**：扩展和 PyTorch 本体编译时的 `_GLIBCXX_USE_CXX11_ABI` 不同，加载时会报 undefined symbol（`std::string` 等类型的符号名不同）。用 `torch.compiled_with_cxx11_abi()` 查看 PyTorch 用的是哪种。
+
+### 10.2 C++
+
+#### 对象的生命周期
+
+- **构造顺序**：基类 → 成员（按声明顺序，而不是初始化列表的书写顺序）→ 构造函数体。析构顺序完全相反。
+
+```cpp
+struct A {
+    int b_, a_;                           // b_ 先声明
+    A(int x) : a_(x), b_(a_ + 1) {}       // 实际先初始化 b_，此时 a_ 还未初始化：b_ 是垃圾值
+};                                        // g++ -Wall 会给出 -Wreorder 警告
+```
+
+- **三 / 五 / 零法则**：自定义了析构、拷贝构造、拷贝赋值中的一个（通常因为类直接管理资源），三个都要定义；C++11 再加上移动构造和移动赋值，共五个。最好的做法是零法则：资源交给 RAII 成员（`unique_ptr`、`vector`），类本身一个都不写。
+- **自动生成规则**：声明了拷贝操作或析构函数，编译器就不再自动生成移动操作，传右值时会退回拷贝；声明了移动操作，拷贝操作被定义为删除。
+- **拷贝省略**：C++17 起，用纯右值初始化（如 `return T(...)`）保证既不拷贝也不移动；返回具名局部变量时编译器通常也会省略（NRVO），省略不了就自动按右值移动。所以不要写 `return std::move(local);`，它反而会阻止 NRVO。
+- **RAII**：构造时获取资源、析构时释放，异常和提前 return 都能保证释放。`lock_guard`、`unique_ptr`，以及封装 CUDA stream、event、显存的类都是这个思路。
+
+#### 多态与虚函数
+
+- **实现**：含虚函数的类有一张虚函数表（vtable），每个对象多一个指向它的指针（vptr，64 位平台 8 字节）。虚调用就是取 vptr、查表、间接跳转，本身只多几条指令，主要代价是不能内联。
+- **基类析构函数要声明为 virtual**：否则通过基类指针 `delete` 派生类对象是未定义行为，通常表现为只调了基类析构，派生类的资源泄漏。
+- **构造和析构函数里调用虚函数不会分派到派生类**：基类构造时派生类部分还不存在，vptr 指向的是基类的表。
+- **`override` 与 `final`**：`override` 让编译器检查确实覆盖了基类的虚函数，签名写错会报错；`final` 禁止再被覆盖或继承。
+- **纯虚函数**（`= 0`）让类成为抽象类，不能实例化。
+- **对象切片**：派生类对象按值赋给基类对象时，派生部分被切掉，多态失效；多态要通过指针或引用。
+- **静态多态**：用模板在编译期分派（如 CRTP：基类模板以派生类为模板参数），可以内联，没有 vtable。高性能库倾向于这种写法。
+
+```cpp
+struct E {};                              // sizeof(E) = 1：空类也要有唯一的地址
+struct V { virtual ~V() {} int x; };      // sizeof(V) = 16：vptr 8 + int 4 + 对齐填充 4
+```
+
+#### const、static 与链接
+
+- **const 与指针**：`const int* p` 不能通过 p 修改所指的值；`int* const p` 是 p 本身不能改指向。看 const 在 `*` 的哪一边。
+- **const 成员函数**承诺不修改对象；被声明为 `mutable` 的成员（如缓存、互斥锁）例外。
+- **`constexpr` 与 `const`**：`constexpr` 变量必须在编译期求值，`constexpr` 函数可以在编译期求值；`const` 只表示只读，值可以到运行时才确定。
+- **static 的三种含义**：函数内的静态局部变量，第一次执行到时初始化，C++11 起保证线程安全，可以用来写单例；类的静态成员，所有对象共享一份；命名空间作用域的 static 变量或函数，只在本文件内可见（内部链接）。
+- **`extern "C"`**：按 C 的规则生成符号名，不做 C++ 的名字修饰，供 C 代码、ctypes、`dlsym` 调用。
+- **ODR（单一定义规则）**：非 inline 的函数和变量在整个程序中只能定义一次。头文件里定义函数要加 inline（模板除外），C++17 起变量也可以声明为 inline。
+- **静态库与动态库**：静态库在链接时拷进可执行文件；动态库在运行时加载，多个进程共享一份，可以单独更新。用 `ldd` 查依赖（见 1.6 Q12）。
+
+#### 内存与对齐
+
+- **栈与堆**：栈上分配和释放都很快，但大小有限（Linux 默认 8 MB），大数组放在栈上会栈溢出；堆用 new 或 malloc 分配，手动或用 RAII 管理。
+- **new 与 malloc**：new 分配内存并调用构造函数，失败时抛 `std::bad_alloc`；malloc 只分配原始内存，失败返回空指针。`new[]` 必须配 `delete[]`，不能混用。
+- **placement new**：在已经分配好的内存上构造对象，内存池里常用，析构函数要显式调用。
+- **对齐与填充**：成员按自身大小对齐，结构体总大小是最大对齐的整数倍。
+
+```cpp
+struct S1 { char a; int b; char c; };   // sizeof = 12：a 后填 3 字节，c 后填 3 字节
+struct S2 { int b; char a; char c; };   // sizeof = 8：成员从大到小排列，填充最少
+```
+
+- `alignas(16)` 指定对齐。CUDA 的 `float4` 等向量类型要求 16 字节对齐，`reinterpret_cast` 成 `float4*` 做向量化访存是 CUDA 的常见写法，但地址不对齐时运行时会报 misaligned address。
+- **排查内存问题**：AddressSanitizer（`-fsanitize=address`）查越界、释放后使用和泄漏；CUDA 代码用 `compute-sanitizer`。
+
+#### STL
+
+- **vector**：连续存储，容量不够时按比例扩容（libstdc++ 是 2 倍，MSVC 是 1.5 倍），把旧元素移动或拷贝到新空间，所以 `push_back` 均摊 O(1)。已知大小时先 `reserve`。元素类型的移动构造声明为 `noexcept`，扩容时才会用移动而不是拷贝。
+- **迭代器失效**：vector 扩容后所有迭代器、指针、引用都失效；在中间插入或删除后，该位置之后的失效。边遍历边删除要写 `it = v.erase(it)`。`unordered_map` 重新哈希后迭代器失效，但指向元素的指针和引用仍然有效；`map`、`list` 删除元素只影响被删的那一个。
+- **`emplace_back` 与 `push_back`**：`emplace_back` 用参数直接在容器里构造；`push_back` 接收一个已构造好的对象再拷贝或移动进去。传入的本来就是现成对象时，两者没有区别。
+- **map 与 unordered_map**：`map` 是红黑树，有序，操作 O(log n)；`unordered_map` 是哈希表，无序，平均 O(1)、最坏 O(n)。需要有序遍历或范围查询时用 `map`。
+- **`std::sort`**：libstdc++ 用 introsort（快速排序，递归过深时换堆排序，小区间用插入排序），最坏 O(n log n)，不稳定；需要稳定排序用 `std::stable_sort`。
+- **`string_view` 与 `span`**：只引用、不拥有数据，要保证被引用的对象活得比它长。
+
+#### 模板
+
+- 模板在使用处实例化，编译器要看到完整定义，所以一般写在头文件里；或者在 .cpp 里对需要的类型显式实例化。
+- **特化**：类模板可以全特化和偏特化；函数模板只能全特化，想要偏特化的效果就用重载。
+- **SFINAE**（替换失败不是错误）配合 `std::enable_if`，按类型条件启用某个重载；C++17 的 `if constexpr`、C++20 的 concepts 写起来清楚得多。
+- **非类型模板参数**：`template <int BM, int BN>` 把 tile 大小变成编译期常量，CUDA kernel 常用它让循环完全展开、局部数组留在寄存器里（6.10、9.6）。
+
+#### 并发
+
+- **`std::thread`**：析构前必须 `join` 或 `detach`，否则程序直接 terminate；C++20 的 `std::jthread` 析构时自动 join。
+- **互斥锁**：`std::mutex` 配 `lock_guard`（作用域内一直持有）或 `unique_lock`（可以中途解锁，条件变量需要它）。同时锁多个互斥量用 `std::scoped_lock`，它内部按避免死锁的方式加锁。
+- **条件变量**：`wait` 一定要带谓词，如 `cv.wait(lk, [&] { return !q.empty(); })`。存在虚假唤醒，而且被唤醒时条件也可能已经被别的线程改掉。
+- **原子操作与内存序**：`std::atomic` 保证单个变量的读改写是原子的。`relaxed` 只保证原子性，不保证与其他内存操作的顺序，适合计数器；`release` 写与 `acquire` 读配对使用，读到该值的线程一定能看到写之前的所有写入，用于发布数据和实现锁；默认的 `seq_cst` 最强也最慢。CUDA 的 `__threadfence` 与 acquire / release 是同一套思想（8.4）。
+- **`volatile` 不能用来做线程同步**：它既不保证原子性，也不保证线程间的顺序。
+- **伪共享**：两个线程频繁写的变量落在同一条 64 字节的 cache line 上，会互相让对方的缓存失效，用 `alignas(64)` 把它们隔开。
+- **死锁**的四个必要条件：互斥、持有并等待、不可抢占、循环等待。工程上通常靠统一加锁顺序打破循环等待。
+
+#### 未定义行为与类型转换
+
+- **常见的未定义行为**：有符号整数溢出、数组越界、解引用空指针或悬空指针、读未初始化的变量、数据竞争、违反严格别名规则（把 `float*` 用 `reinterpret_cast` 转成 `int*` 再读写；要按位转换就用 `memcpy` 或 C++20 的 `std::bit_cast`）。
+- **后果不只是"结果不对"**：编译器可以假设未定义行为不会发生并据此优化，比如认为 `i + 1 > i` 对有符号 int 恒为真，直接删掉判断。
+- **四种转换**：`static_cast` 是编译期检查的常规转换；`dynamic_cast` 在运行时检查向下转换，需要 RTTI，指针转换失败返回空指针；`const_cast` 去掉 const，但修改一个本身就是 const 的对象仍是未定义行为；`reinterpret_cast` 按位重新解释，最危险。
+
+#### lambda 与 std::function
+
+- **捕获**：`[=]` 按值、`[&]` 按引用、`[x, &y]` 逐个指定。按引用捕获局部变量后把 lambda 存起来异步执行，局部变量销毁后就是悬空引用。成员函数里的 `[=]` 捕获的是 `this` 指针，而不是成员的拷贝（C++20 起不建议这样隐式捕获 `this`）。
+- 按值捕获的变量默认不能修改，要修改得把 lambda 声明为 `mutable`。
+- 每个 lambda 都是一个独立的匿名类型，调用可以内联；`std::function` 做类型擦除，调用是间接的，较大的可调用对象还会在堆上分配。热路径上用模板参数接收可调用对象。
+
+#### 手写题一：简化版 shared_ptr
+
+```cpp
+#include <atomic>
+#include <utility>
+
+template <class T>
+class SharedPtr {
+public:
+    SharedPtr() = default;
+    explicit SharedPtr(T* p) : ptr_(p), cnt_(p ? new std::atomic<long>(1) : nullptr) {}
+    SharedPtr(const SharedPtr& o) : ptr_(o.ptr_), cnt_(o.cnt_) {
+        if (cnt_) cnt_->fetch_add(1, std::memory_order_relaxed);   // 增加计数不需要同步其他数据
+    }
+    SharedPtr(SharedPtr&& o) noexcept
+        : ptr_(std::exchange(o.ptr_, nullptr)), cnt_(std::exchange(o.cnt_, nullptr)) {}
+    // 按值传参 + 交换：一个函数同时实现拷贝赋值和移动赋值，自赋值也安全
+    SharedPtr& operator=(SharedPtr o) noexcept {
+        std::swap(ptr_, o.ptr_);
+        std::swap(cnt_, o.cnt_);
+        return *this;                                               // 旧资源随 o 析构而释放
+    }
+    ~SharedPtr() {
+        // acq_rel：最后一个持有者 delete 之前，要能看到其他线程对对象的所有写入
+        if (cnt_ && cnt_->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            delete ptr_;
+            delete cnt_;
+        }
+    }
+    T* get() const { return ptr_; }
+    T& operator*() const { return *ptr_; }
+    T* operator->() const { return ptr_; }
+    long use_count() const { return cnt_ ? cnt_->load(std::memory_order_relaxed) : 0; }
+    explicit operator bool() const { return ptr_ != nullptr; }
+
+private:
+    T* ptr_ = nullptr;
+    std::atomic<long>* cnt_ = nullptr;
+};
+```
+
+**追问**：
+
+- **和 `std::shared_ptr` 的差别**：标准库的控制块里还有弱引用计数（支持 `weak_ptr`）、自定义删除器和分配器；`make_shared` 把对象和控制块放在一次分配里。
+- **线程安全到什么程度**：只有引用计数是原子的。多个线程读写同一个 `shared_ptr` 变量本身（让它指向别的对象）仍然要加锁，或者用 `std::atomic<std::shared_ptr<T>>`（C++20）。
+- **构造函数的异常安全**：`new std::atomic<long>` 抛异常时 p 会泄漏，标准库的实现会在这种情况下先释放 p 再把异常抛出去。
+
+#### 手写题二：线程安全的有界阻塞队列
+
+```cpp
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+#include <queue>
+
+template <class T>
+class BlockingQueue {
+public:
+    explicit BlockingQueue(size_t cap) : cap_(cap) {}
+
+    // 队列满时阻塞；队列已关闭则返回 false
+    bool push(T v) {
+        std::unique_lock<std::mutex> lk(mu_);
+        not_full_.wait(lk, [&] { return q_.size() < cap_ || closed_; });
+        if (closed_) return false;
+        q_.push(std::move(v));
+        lk.unlock();                      // 先解锁再通知，被唤醒的线程不必再等这把锁
+        not_empty_.notify_one();
+        return true;
+    }
+
+    // 队列空时阻塞；关闭且已取空时返回 nullopt
+    std::optional<T> pop() {
+        std::unique_lock<std::mutex> lk(mu_);
+        not_empty_.wait(lk, [&] { return !q_.empty() || closed_; });
+        if (q_.empty()) return std::nullopt;
+        T v = std::move(q_.front());
+        q_.pop();
+        lk.unlock();
+        not_full_.notify_one();
+        return v;
+    }
+
+    // 关闭队列并唤醒所有等待者，让生产者和消费者都能退出
+    void close() {
+        { std::lock_guard<std::mutex> lk(mu_); closed_ = true; }
+        not_full_.notify_all();
+        not_empty_.notify_all();
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable not_full_, not_empty_;
+    std::queue<T> q_;
+    size_t cap_;
+    bool closed_ = false;
+};
+```
+
+**追问**：
+
+- **为什么用两个条件变量**：生产者只需要唤醒消费者，消费者只需要唤醒生产者，分开以后不会唤醒一个等不到条件的线程。
+- **关闭的语义**：关闭后 `push` 立即失败，`pop` 仍然能把剩余元素取完，取空后才返回 nullopt，这样消费者不会丢数据。
+- **无锁队列**：单生产者单消费者可以用环形缓冲区加两个原子下标（写下标用 release 发布、读下标用 acquire 读取）实现；多生产者多消费者的无锁队列复杂得多，一般直接用现成的库。
+- **用在哪**：推理服务里 API 层把请求交给调度器、tokenizer 线程与引擎之间传数据，都是这种生产者-消费者结构。
+
+## 第 11 章 推理引擎对比：vLLM、SGLang、TensorRT-LLM、llama.cpp
+
+> 面试常问"用过哪些推理框架、有什么区别、怎么选"。本章是这类问题的主讲位置；前文已展开的机制只给结论：PagedAttention 与组 batch 见 3.1 Q7、6.3，vLLM 调度器见 4.3，SGLang 的 radix cache 与多级缓存见 3.3，PD 分离见 3.2，路由打分见 3.5 二，熟悉程度怎么答见 3.6 Q5。文中 vLLM 和 SGLang 的默认值，对照 5090 服务器上安装的 vLLM 0.15.1 与 SGLang 0.5.23 源码核对过。这几个项目迭代很快，面试前以官方文档为准。
+
+### 11.1 一张表看懂
+
+| | vLLM | SGLang | TensorRT-LLM | llama.cpp |
+|---|---|---|---|---|
+| 出身 | UC Berkeley，现为社区项目 | LMSYS / UC Berkeley，现为社区项目 | NVIDIA | 社区（ggml） |
+| 主要语言 | Python，kernel 用 CUDA / Triton | Python，kernel 用 CUDA / Triton | 早期是 TensorRT engine 加 C++ runtime，现在默认 PyTorch 后端 | C / C++，无 Python 依赖 |
+| 定位 | 通用的高吞吐推理服务 | 高吞吐推理服务，擅长前缀复用和大规模 MoE 部署 | NVIDIA GPU 上追求极致性能 | 本地、单用户、边缘设备、CPU 与 Apple Silicon |
+| KV Cache 管理 | 分页（默认 16 token 一块），按块哈希做前缀缓存 | 分页加 radix tree，可以按 token 粒度匹配前缀 | 分页，支持块复用 | 一块统一的 KV 缓冲区，每个位置标记属于哪条序列 |
+| 硬件 | NVIDIA、AMD、TPU、CPU 等，加上各家插件 | NVIDIA、AMD、昇腾等 | 只支持 NVIDIA | CPU、CUDA、Metal、Vulkan、ROCm 等几乎所有平台 |
+| 典型场景 | 线上服务，模型和硬件覆盖最广 | 多轮对话、Agent、共享长系统提示词；DeepSeek 类 MoE 的大规模部署 | NVIDIA 卡上要最低延迟、最高吞吐，愿意投入工程 | 笔记本、个人电脑、低比特量化、显存不够时部分放 CPU |
+
+其他常被提到的：LMDeploy（上海 AI Lab，C++ 的 TurboMind 引擎，4 bit 权重量化做得早）、MLC-LLM（基于 TVM 编译，面向手机和浏览器）、Ollama 与 LM Studio（桌面端封装，底层是 llama.cpp 的 ggml）。
+
+### 11.2 vLLM
+
+**架构**（V1 引擎，2025 年起成为默认）：
+
+- **进程划分**：API server 进程负责 HTTP、tokenize 和 detokenize；EngineCore 是独立进程，里面跑调度器和 KV Cache 管理器的主循环；每张 GPU 一个 worker 进程执行模型。进程之间用 ZMQ 和共享内存传消息，这样 Python 侧的输入输出处理不会挡住 GPU。
+- **统一调度**：不再区分 prefill 和 decode 两个阶段。每个请求记录已经算了多少 token，每一步在 token 预算（`max_num_batched_tokens`）内给每个请求分配本轮要算的 token 数。chunked prefill 默认开启，长 prompt 被切块，与 decode 混在一个 batch 里。显存不够时抢占请求，被抢占的请求释放 KV，之后重算。
+- **前缀缓存**（默认开启）：只缓存填满的块。每个块的哈希由"父块哈希 + 本块的 token id + 额外信息（如 LoRA、多模态输入）"算出（默认 sha256），所以哈希相同就意味着从开头到这一块的内容完全相同。引用计数为 0 的块不立即清空，而是进入按 LRU 排序的空闲队列，被复用前仍可命中。
+- **CPU 开销**：持久化的 batch 状态，每一步只把变化的部分发给 worker；异步调度（默认开启）让 CPU 准备第 n+1 步的同时 GPU 在算第 n 步。
+- **CUDA Graph**：配合 `torch.compile`，默认模式是纯 decode 的 batch 整图录制，prefill 和混合 batch 用分段图（attention 不进图，其余部分进图）。按 batch 大小分档录制（8.5）。
+- **其他**：TP / PP / DP / EP 并行；投机解码（n-gram、EAGLE / EAGLE-3、MTP 等）；结构化输出（xgrammar、guidance、outlines 等后端）；KV connector 接口，接 NIXL、LMCache、Mooncake 等做 PD 分离和 KV 卸载；platform plugin 机制让新硬件以插件形式接入（如 vllm-ascend）。
+
+**优点**：模型覆盖最广，新模型通常首日支持；硬件和量化格式支持多；社区和生态最大。
+**缺点**：代码量大、抽象层多，改核心逻辑的门槛较高；前缀缓存按整块匹配，没填满的最后一块要重算。
+
+### 11.3 SGLang
+
+**架构**：
+
+- **进程划分**：TokenizerManager（HTTP 与 tokenize）→ Scheduler（每个 TP rank 一个进程，调度和模型执行在同一进程）→ DetokenizerManager，进程之间用 ZMQ 通信。
+- **RadixAttention**：所有请求的 KV 组织成一棵 radix tree，边上是 token 序列。新请求沿树做最长前缀匹配，命中部分直接复用 KV，没命中的部分算完后挂到树上（细节见 3.3）。page 大小可配，取 1 时按 token 粒度匹配。驱逐策略默认 LRU，还可选 LFU 等。
+- **调度策略**：默认先来先服务（fcfs）；可选按最长前缀匹配排序（`lpm`），让共享前缀的请求排在一起，提高缓存命中率。
+- **Overlap 调度**（默认开启）：CPU 调度下一个 batch 与 GPU 执行当前 batch 重叠，把调度开销藏起来。
+- **大规模部署**：DP attention（MLA 模型的 attention 按数据并行切，避免 TP 下 KV 头被重复存储）、配合 DeepEP 的大规模 EP、PD 分离（KV 传输默认用 Mooncake，也支持 NIXL）、分层 KV 缓存（HiCache，见 3.3）、按缓存命中率路由的 router。
+- **其他**：结构化输出默认用 xgrammar；投机解码（EAGLE 系列、MTP）；kernel 主要来自 FlashInfer、FlashAttention 和自己的 sgl-kernel。早期论文里的前端 DSL（`gen`、`select`、`fork`）现在用得不多，主要用法是 OpenAI 兼容的服务接口。
+
+**优点**：前缀复用场景（多轮对话、Agent、few-shot、共享长系统提示词）收益明显；调度开销小；DeepSeek 类 MoE 的大规模部署方案成熟。
+**缺点**：模型和硬件覆盖面比 vLLM 窄一些；版本迭代快，参数和默认值变化频繁。
+
+### 11.4 TensorRT-LLM
+
+- **两代流程**：早期先用 TensorRT-LLM 的 Python API 定义模型，构建出针对特定 GPU、最大 batch 和最大长度的 TensorRT engine，再由 C++ runtime 执行；换卡或改最大尺寸都要重新构建。现在默认走 PyTorch 后端：模型用 PyTorch 定义，kernel 仍是 TensorRT-LLM 自己的，用法接近 vLLM（`LLM` API 和 `trtllm-serve`）。
+- **性能来源**：NVIDIA 针对自家每代架构调优的 kernel（decode 阶段的 MQA / GQA 专用 kernel、融合的 MoE kernel、FP8 和 Blackwell 的 NVFP4 GEMM）、in-flight batching（即 continuous batching）、分页 KV Cache、多种投机解码（Medusa、EAGLE、MTP 等）。
+- **生态**：作为 Triton Inference Server 的后端，与 NVIDIA Dynamo（分布式推理与 PD 分离框架）配合使用。
+
+**优点**：在 NVIDIA 新卡上，尤其是低精度和低延迟场景，通常能拿到最好的性能，新硬件特性最先支持。
+**缺点**：只支持 NVIDIA；新模型支持比 vLLM 和 SGLang 慢；engine 流程调试成本高。
+
+### 11.5 llama.cpp
+
+- **ggml 与 GGUF**：ggml 是它自带的张量库；GGUF 是单文件格式，把权重、超参数、tokenizer 和 chat template 打包在一起，用 mmap 加载，启动快。
+- **量化格式**：早期的 Q4_0 / Q8_0 每 32 个权重一个 scale；K-quant（Q2_K～Q6_K）以 256 个权重为超块，块内再分小块各带 scale，`Q4_K_M` 这类后缀表示对敏感张量用更高精度的混合方案；I-quant（IQ1～IQ4）用码本做极低比特，配合校准数据算出的重要性矩阵（imatrix）效果更好。kernel 在计算时现场反量化，本质就是 W4A16 这类 weight-only 思路（6.4）。
+- **CPU 与 GPU 混合**：`-ngl` 指定放到 GPU 上的层数，其余层在 CPU 上算；MoE 模型可以把专家权重留在 CPU 内存（`--n-cpu-moe` 或 `-ot`），只把 attention 和共享部分放进显存，这样显存不够也能跑大 MoE。
+- **服务**：`llama-server` 提供 OpenAI 兼容接口，`-np` 指定并发槽位数，支持连续批处理和投机解码（草稿模型或 n-gram）。
+
+**优点**：部署最简单，一个二进制文件即可运行，不依赖 Python；跑在几乎所有硬件上，Apple Silicon 和纯 CPU 支持最好；量化格式丰富。
+**缺点**：为单用户、小 batch 优化，高并发吞吐远低于 vLLM 和 SGLang；PD 分离、大规模 EP 这类服务端特性基本没有。
+
+### 11.6 怎么选，怎么公平地比
+
+**选型**：
+
+| 场景 | 首选 |
+|---|---|
+| 通用线上服务，模型多、换得勤 | vLLM |
+| 多轮对话、Agent，前缀复用多 | SGLang（vLLM 开前缀缓存也能吃到大部分收益，最好拿自己的流量实测） |
+| DeepSeek 类大 MoE 的多机部署（PD 分离、大规模 EP） | SGLang 或 vLLM，配合各自的 PD 分离方案；NVIDIA 全栈可考虑 TensorRT-LLM 加 Dynamo |
+| NVIDIA 新卡上追求极致延迟或 FP4 | TensorRT-LLM |
+| 本地、单用户、CPU 或 Mac、显存不够 | llama.cpp（或封装它的 Ollama） |
+| 国产卡 | 厂商维护的 vLLM / SGLang 插件或分支（3.6 Q2） |
+
+**公平对比**（通用方法见 8.10）：
+
+- **配置对齐**：同一份权重、同样的 dtype 和量化格式、同样的最大并发和最大长度；前缀缓存要么都开、要么都关。
+- **负载对齐**：固定输入和输出长度（随机 prompt 加 `ignore_eos`），或者用同一份真实流量回放。工具用 `vllm bench serve`、`python -m sglang.bench_serving`。
+- **按并发扫描**：在多个并发或请求速率下分别报告吞吐、TTFT 与 TPOT 的 p50 / p99，比较的是"满足 SLO 时的吞吐"（goodput），而不是单点峰值。
+- **热身要充分**：首次出现的每种 batch 形状都要编译和录制 CUDA Graph，这部分时间不能落进计时；但热身和计时也不能用同一个 prompt，否则前缀缓存命中，prefill 快得不真实。
+- **自检**：用 roofline 估算上限（8.7），测出来超过上限一定是测错了。
+
+**部署时常踩的坑**：
+
+- **容器里 TP > 2 时 NCCL 报 "unhandled system error"**：Docker 默认 `/dev/shm` 只有 64 MB，放不下 NCCL 的进程间缓冲区。启动容器时加 `--shm-size=16g` 或 `--ipc=host`。
+- **离线脚本报 "start a new process before the current process has finished its bootstrapping phase"**：vLLM 默认用 fork 启动 worker，但父进程已经初始化过 CUDA（比如创建引擎前先调用了 `torch.cuda`）时会强制改用 spawn，这时脚本缺少 `if __name__ == "__main__":` 就会报这个错（10.1）。
+- **报错信息不指向真正原因**：多进程引擎的日志里，最后一条往往是 `BrokenPipeError` 之类的连带错误，要往前找第一个报错。
+- **量化 MoE 的 TP 不是想切几份就切几份**：专家的中间维度切分后要满足 kernel 的分块对齐，切不开时换量化格式或降低 TP。
+
+### 11.7 常见面试问答
+
+**vLLM 和 SGLang 的核心区别是什么？**
+
+最初的区别是 PagedAttention 与 RadixAttention，现在两边的特性已经高度趋同：都有分页 KV、前缀缓存、chunked prefill、CUDA Graph、CPU 与 GPU 重叠的调度、投机解码和 PD 分离。真正的差别在于：
+
+1. **前缀缓存的数据结构**：vLLM 用块哈希表，只匹配整块；SGLang 用 radix tree，page 为 1 时按 token 匹配，可选按前缀命中排序的调度策略。
+2. **工程侧重**：vLLM 覆盖的模型、硬件和插件生态最广；SGLang 调度器更精简，在大规模 MoE 部署上投入较早。
+3. **最终以实测为准**：在自己的模型、硬件和流量分布上测，用上一节的方法。
+
+**为什么调度器的 CPU 开销这么重要？**
+
+小模型或小 batch 的 decode，一步只要几毫秒甚至更短；而调度、准备输入、采样后处理都在 CPU 上，可能要零点几到一两毫秒，这段时间 GPU 是空闲的。解决办法是让 CPU 准备第 n+1 步的同时 GPU 在算第 n 步（vLLM 的异步调度、SGLang 的 overlap 调度）。难点在于第 n+1 步的 batch 组成依赖第 n 步的结果，比如哪些请求已经结束，要等结果出来才知道。通常的处理是先按"都没结束"来准备，结果出来后再修正，已结束的请求可能多算一个 token 然后丢弃。
+
+**新模型怎么接入推理框架？**（以 vLLM 为例）
+
+1. 用框架提供的并行层（如 `QKVParallelLinear`、`RowParallelLinear`）和 attention 层写模型类；
+2. 写权重加载的名字映射，处理 QKV、gate / up 合并后的切分；
+3. 注册模型架构名，确认 tokenizer 和 chat template；
+4. 与 Hugging Face transformers 的参考实现对拍：同 dtype、greedy 解码，先比第一层输出，再比最终 logits。对不上时逐层二分定位。常见的坑是 RoPE 变体、归一化的写法（如 `(1 + w)` 形式的 RMSNorm）、attention 的 head 排布。
+
+**TensorRT-LLM 为什么快，为什么很多团队还是选 vLLM 或 SGLang？**
+
+快在 NVIDIA 针对每代架构手工调优的 kernel 和低精度支持。不选它的原因是新模型支持慢、只支持 NVIDIA、定制和调试的成本高；而 vLLM 和 SGLang 也在大量引入 FlashInfer、CUTLASS、DeepGEMM 等高性能 kernel，差距在缩小。
+
+**llama.cpp 为什么能在 CPU 上跑大模型，为什么不适合线上高并发？**
+
+batch 1 的 decode 是访存瓶颈，速度上限约等于内存带宽除以权重字节数（8.7）。4 bit 量化把权重压到 BF16 的约四分之一，CPU 的内存带宽就能跑出可用的速度；MoE 每个 token 只激活一小部分专家，读的权重更少。但它的 kernel 主要为小 batch 优化，调度和 KV 管理也比较简单，高并发下吞吐远不如为服务端设计的引擎。
+
+**自研芯片怎么接入 vLLM？**
+
+走 platform plugin：实现平台接口（设备、通信、内存）、attention 后端和关键算子，尽量不改 vLLM 主干代码。社区里昇腾的 vllm-ascend 就是这个模式。权衡见 3.6 Q2，更多接入方式见附录 A 第 9 篇。
 
 ## 附录 A 来源链接
 
