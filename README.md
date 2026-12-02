@@ -458,6 +458,7 @@ SXM:lane 置换(`tsp.perm`)+ 320×320 转置器(`tsp.tload` 写行、`tsp.temit`
 
 ### Engram:V4.1 的 n-gram 条件记忆
 `python examples/engram_v41.py <V4.1-Flash 的 config.json> [--sim] [--tokenizer tokenizer.json]`;实现在 `tspc/frontend_engram.py`。
+设计规格(写给新手)见 [`docs/engram_spec.md`](docs/engram_spec.md)。
 
 **它是什么**:V4.1-Flash 在第 1、14 层的注意力之前各有一个 Engram。用最近 2/3/4 个 token 组成的 n-gram 去一张大表里查向量,经门控加回残差流。
 - host 端:先把词表多对一压缩(129280 → 99092),再给每种 n-gram 算 8 个哈希(各项乘一个奇数后异或,对各自的素数取模),每层取 24 行 × 256 维。
@@ -822,7 +823,7 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 387 tok/s;8 → 65
 - [x] 注意力其余部分:B·H > 320 按 query 分块;稀疏注意力 B > 1;indexer 扫描任意多位置(按 tile 流式 top-k);V4 HCA 的整层 decode 循环(普通步 / 压缩步两段程序)
 - [x] 注意力按 head 切(QKV 谁要谁算、o_proj 按 head 组行切分;短上下文时比序列并行快);与序列并行的组合(G 组 × S 段)
 - [x] norm 与残差加融进矩阵乘(残差加自动融进前面矩阵乘的输出;RMSNorm 的权重折进后面的矩阵乘、r 在输出重量化时乘上)
-- [x] DeepSeek V4.1 的 Engram:host 端词表压缩 + n-gram 哈希 + 查表(表行数与压缩词表大小都与 V4.1 config 逐位吻合);门控算子 `tsp.engram_gate`、膨胀短卷积;整块在模拟芯片上逐字节对拍;性能模型计入片上代价与 host 预取窗口
+- [x] DeepSeek V4.1 的 Engram:host 端词表压缩 + n-gram 哈希 + 查表(表行数与压缩词表大小都与 V4.1 config 逐位吻合);门控算子 `tsp.engram_gate`、膨胀短卷积;整块在模拟芯片上逐字节对拍;性能模型计入片上代价与 host 预取窗口(见上文与 `docs/engram_spec.md`)
 
 **数值格式**
 - [x] int8、FP8(E4M3 / E5M2)数据通路,格式写在张量类型上
