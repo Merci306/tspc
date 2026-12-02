@@ -2,7 +2,7 @@
 
 > 本资料汇编 AI 编译器、端侧部署、GPU 算子、大模型推理系统、训练与分布式并行方向的面经，并补充前沿开源模型的架构演进。
 >
-> - 第 1–4 章按技术方向收录各公司面经，每场面试保留原稿可识别的公司、轮次和问题；第 5 章是模型架构综述；第 6、7 章是模拟面试复盘和分布式训练专题答案。
+> - 第 1–4 章按技术方向收录各公司面经，每场面试保留原稿可识别的公司、轮次和问题；第 5 章是模型架构综述；第 6、7 章是模拟面试复盘和分布式训练专题答案；第 8 章是 GPU 与推理的基础知识速查，基础薄弱时建议先读第 8 章。
 > - 题目下的「原文要点 / 原文示例」来自面经原作者；「详解 / 参考要点」为整理补充。
 > - 同一考点只在一处详细展开（下表「主讲」一列），其他场次只给要点并注明"详见 x.x"，避免重复。
 > - 性能数字均为原作者的示例，需结合硬件、框架版本和测试条件理解。面试中只讲自己真正做过、经得起追问的内容。
@@ -46,6 +46,10 @@
 - **第 7 章 分布式训练参考答案**
   - 7.1–7.4 DP / TP / PP 组合、ZeRO 与 FSDP、Ring AllReduce、显存怎么压
   - 7.5–7.9 梯度检查点、GPU 利用率震荡、NVLink / IB / RoCE、Checkpoint 与续训、LoRA / QLoRA
+- **第 8 章 基础知识速查（GPU 与推理）**
+  - 8.1–8.5 GPU 执行模型、存储层次、合并访存、同步与原子操作、Stream 与 CUDA Graph
+  - 8.6–8.8 浮点格式、峰值算力与性能估算、集合通信原语
+  - 8.9–8.10 一次前向与采样、怎样正确地测性能
 - **附录 A 来源链接**
 - **附录 B 原稿截图说明**
 
@@ -88,6 +92,14 @@
 | 微调：LoRA / QLoRA / 全量 | 7.9 | 3.8 |
 | MLA、稀疏注意力、线性注意力 | 3.2 Q13–Q14、第 5 章 | 3.4、4.3 |
 | 性能分析方法：Roofline、nsys / ncu、MFU | 2.3 详解 2、2.4 一面 | 1.1 Q10、3.2、3.7、6.7、7.6 |
+| GPU 执行模型、存储层次、合并访存 | 8.1–8.3 | 2.1、2.3 |
+| 同步、原子操作、内存可见性 | 8.4 | 2.1 代码题检查清单 |
+| Stream、Event、CUDA Graph | 8.5 | 2.6 三、6.13 |
+| 浮点格式（FP32 → FP4）、次正规数、舍入 | 8.6 | 3.7、4.4 Q11 |
+| 峰值算力、ridge point、参数量与显存估算 | 8.7 | 1.6 补充、2.6 六、5.3.3、6.1、6.2 |
+| 集合通信原语 | 8.8 | 7.1、7.3 |
+| 一次前向流程、采样方法 | 8.9 | 3.8 第 4 题 |
+| 性能测量方法学（热身、计时、L2、锁频） | 8.10 | 1.1 Q10、2.1 第 21 题 |
 | ML 基础：正则、Dropout、BERT、双塔检索、手写 backprop | 1.2 | — |
 | 长上下文：RoPE 外推、attention sink | 4.4 Q2 / Q10 | — |
 | 训练算法：RLHF（PPO / DPO）、MoE 路由稳定性、Scaling Law | 4.4 | — |
@@ -1857,7 +1869,7 @@ mbarrier 是位于 Shared Memory 中的硬件异步屏障，核心通过 Arrival
 提交到不同 CUDA Stream 的 Kernel 不一定真正并行执行，主要受两类因素限制：
 
 - 硬件资源与调度限制：SM 数量、寄存器/SMEM 容量、显存带宽、通信引擎通道有限；若前一个 Kernel 已经占满 SM 或吃满带宽，后一个 Stream 的 Kernel 只能排队或分时复用，无法同时跑满。
-- 依赖与优先级语义：隐式/显式事件依赖、默认流（Legacy Default Stream）的同步语义会阻塞执行；Stream Priority 只是调度提示（Hint），并不保证对正在运行的 Kernel 做立即硬件抢占。
+- 依赖与优先级语义：隐式/显式事件依赖、默认流（Legacy Default Stream）的同步语义会阻塞执行；Stream Priority 只是调度提示（Hint），并不保证对正在运行的 Kernel 做立即硬件抢占。Stream、Event 和 CUDA Graph 的基础见 8.5。
 
 ###### 2. Occupancy 与性能关系
 
@@ -3164,7 +3176,7 @@ Ring、Ulysses 与推理侧的 DCP 的通信方式对比见 2.2 详解 2。
 
 #### Q11 bf16 训练中 attention logits 溢出如何发生？softmax、LayerNorm / RMSNorm、初始化与残差缩放如何影响稳定性？
 
-- **问题出在哪里**：bf16 的指数位与 FP32 相同（最大约 3.4×10³⁸），真正溢出很少见；FP16 最大只有 65504，未缩放的 $QK^\top$ 或未减最大值的 exp 很容易溢出。bf16 的主要问题是**精度**：只有 8 位有效位（约 2–3 位十进制有效数字）。训练中 query / key 的范数会持续增长（ViT-22B 报告过 attention logit growth），logits 变得很大，softmax 接近 one-hot，注意力熵坍缩，进而梯度消失或出现 loss spike；logits 很大时 bf16 的舍入误差也被放大。
+- **问题出在哪里**（各浮点格式的范围与精度见 8.6）：bf16 的指数位与 FP32 相同（最大约 3.4×10³⁸），真正溢出很少见；FP16 最大只有 65504，未缩放的 $QK^\top$ 或未减最大值的 exp 很容易溢出。bf16 的主要问题是**精度**：只有 8 位有效位（约 2–3 位十进制有效数字）。训练中 query / key 的范数会持续增长（ViT-22B 报告过 attention logit growth），logits 变得很大，softmax 接近 one-hot，注意力熵坍缩，进而梯度消失或出现 loss spike；logits 很大时 bf16 的舍入误差也被放大。
 - **softmax**：始终减去行最大值（safe softmax），exp 与求和在 FP32 中计算；乘以 $1/\sqrt{d}$ 让初始化时 logits 的方差约为 1。
 - **LayerNorm / RMSNorm**：均值与平方和在 FP32 中计算，否则 FP16 会溢出、bf16 会损失精度。Pre-Norm 训练更稳，但残差流本身不做归一化，幅值随深度增长；Post-Norm 的深层梯度不稳定。**QK-Norm**（对 q、k 先归一化再做点积）直接给 logits 设了上界，ViT-22B、OLMo 2、Qwen3 等都在用；Gemma 2 用 logit soft-capping（$c \cdot \tanh(x / c)$）。
 - **初始化与残差缩放**：初始化标准差取小值（如 0.02），输出投影再按 $1/\sqrt{2L}$ 缩放（GPT-2 的做法），避免残差流随层数累积变大；DeepNorm 对残差分支做缩放；μP 让不同宽度的模型保持一致的激活尺度。输出层加 z-loss（PaLM 的做法），让 $\log Z$ 保持在 0 附近。
@@ -3408,7 +3420,7 @@ V4.1-Flash 报告本身也是这样拆分的：条目维对应 GQA 和 MLA，序
 
 $$\text{tok/s} \le \frac{BW}{\text{active\_bytes} + \text{KV\_bytes}}$$
 
-以 Thor（LPDDR5X 约 273 GB/s）跑 Qwen3.6-35B-A3B、权重 4bit 为例：3B × 0.5 B ≈ 1.5 GB，上界约 180 tok/s。这一档是边缘部署最现实的选择，同时也说明 Gated DeltaNet 的 kernel 在 Thor 和 Orin 上值得做。
+（数据中心卡上的完整估算例子见 8.7。）以 Thor（LPDDR5X 约 273 GB/s）跑 Qwen3.6-35B-A3B、权重 4bit 为例：3B × 0.5 B ≈ 1.5 GB，上界约 180 tok/s。这一档是边缘部署最现实的选择，同时也说明 Gated DeltaNet 的 kernel 在 Thor 和 Orin 上值得做。
 
 **V4.1-Flash 的部署形态**：激活只有 16B，但总参 552B 加 196B Engram，再加 host 内存预取，本质是数据中心形态，不适合边缘。
 
@@ -3456,7 +3468,7 @@ $$
 AI = \frac{2MNK}{2(MK + KN + MN)} \approx M \quad (M \ll K, N)
 $$
 
-- Decode 时 M = batch，AI ≈ B FLOP/Byte，远低于 GPU 的 ridge point（峰值算力 / 峰值带宽，一般几百）。
+- Decode 时 M = batch，AI ≈ B FLOP/Byte，远低于 GPU 的 ridge point（峰值算力 / 峰值带宽，一般几百；H100 的算例见 8.7）。
 - batch 增大，AI 线性上升，所以服务端用 continuous batching 提高吞吐。
 
 > **常见错误**：把 prefill 说成访存瓶颈。第一反应要稳。
@@ -3800,7 +3812,7 @@ $$
 
 - 张量并行时的 **all-reduce**
 - 量化模型中未融合的**反量化 / 激活量化** kernel
-- 小 batch decode 的 **kernel launch 开销** → 用 CUDA Graph
+- 小 batch decode 的 **kernel launch 开销** → 用 CUDA Graph（原理与限制见 8.5）
 
 **一句话**：GEMM 永远是大头，长上下文时 attention 追上来，elementwise 靠融合解决。
 
@@ -4084,6 +4096,225 @@ $$
 - 新语言、扩词表或改 tokenizer，embedding 和 lm_head 必须动；
 - 目标分布离基座很远，LoRA 的容量不够；
 - 追求最高效果，并且算力充足。
+
+## 第 8 章 基础知识速查（GPU 与推理）
+
+> 前面各章默认读者已经掌握的基础概念，集中在这里补齐。新手可以先读本章再读面经。已经在前文展开的内容只给结论并注明位置。硬件数字以 H100 SXM 为例，取官方规格的量级，具体以所用硬件的规格书为准。
+
+### 8.1 GPU 执行模型：SM、Warp、SIMT
+
+**线程层级**：grid → cluster（Hopper 起，可选）→ block（CTA，最多 1024 线程）→ warp（32 线程）→ thread。
+
+- 一个 block 只会被调度到一个 SM 上，从开始到结束都不迁移；一个 SM 可以同时驻留多个 block，个数受寄存器、Shared Memory、线程数和 block 数四项上限约束（Occupancy 的计算见 2.6 详解三）。
+- 不同 block 之间没有执行顺序保证，也不能互相等待（除非用 cooperative launch 或 cluster），所以 block 之间的依赖只能靠拆成多个 kernel 或原子操作解决。
+
+**SM 的构成**（H100 每个 SM）：4 个子分区，每个子分区有一个 warp 调度器、一份寄存器文件和一个 Tensor Core；整个 SM 共享 256 KB 的 L1 / Shared Memory。全卡 132 个 SM。
+
+| 资源（H100，每个 SM） | 上限 |
+|---|---|
+| 驻留线程 / warp | 2048 / 64 |
+| 驻留 block | 32 |
+| 32 位寄存器 | 64K 个（256 KB），每线程最多 255 个 |
+| Shared Memory | 最多 228 KB（与 L1 共用 256 KB） |
+
+**延迟隐藏**：warp 的上下文常驻寄存器，切换没有开销。一个 warp 等访存时，调度器下一拍就发射另一个就绪 warp 的指令。所以 GPU 靠"足够多的 warp 或足够多的独立指令（ILP）"掩盖几百个周期的访存延迟，而不是靠大缓存。
+
+**SIMT 与分支发散**：同一个 warp 的 32 个线程执行同一条指令。warp 内走不同分支时，两条路径依次执行，另一半线程被屏蔽，等于浪费了一半算力。Volta 起每个线程有独立的程序计数器（independent thread scheduling），发散后不保证自动重新汇合，所以 warp 级原语都要显式传入参与线程的掩码（`__shfl_sync(mask, ...)`、`__syncwarp(mask)`）。
+
+**warp 级原语**：`__shfl_sync` 系列在寄存器之间交换数据，`__ballot_sync` / `__any_sync` 做投票，`__reduce_add_sync`（sm_80 起，整数）做归约。warp 内归约用 shuffle 不需要 Shared Memory 和 `__syncthreads`，代码示例见 2.3 详解 4、6.10。
+
+### 8.2 存储层次与数量级
+
+| 层级 | 作用范围 | 容量（H100） | 延迟（量级） | 说明 |
+|---|---|---|---|---|
+| 寄存器 | 线程私有 | 每 SM 256 KB | 约 1 个周期 | 用超了会溢出到 Local Memory |
+| Shared Memory / L1 | block 共享 / SM | 每 SM 256 KB | 约 20～30 个周期 | Shared Memory 由程序显式管理，有 bank conflict（见 2.4 二面） |
+| Tensor Memory | SM（Blackwell 数据中心卡） | 每 SM 256 KB | — | 存 MMA 累加器（见 3.5 一） |
+| L2 | 全卡共享 | 50 MB | 约 200 个周期 | 所有 SM 的全局访存都经过 L2 |
+| HBM（Global Memory） | 全卡 | 80 GB，3.35 TB/s | 数百个周期 | 权重、激活、KV Cache 都在这里 |
+| Local Memory | 线程私有 | 在 HBM 上 | 同 HBM | 名字叫 local，实际在片外；寄存器溢出和动态索引的局部数组会落到这里 |
+| Constant Memory | 全卡只读 | 64 KB | 有缓存 | warp 内所有线程读同一地址时一次广播 |
+
+**两条规律**：越靠近计算单元，容量越小、带宽越高、延迟越低；优化的本质是让数据在靠近计算单元的层级被**尽量多次复用**（GEMM 的多级分块就是这个思路，见 1.6 Q1）。
+
+### 8.3 合并访存与向量化
+
+- **粒度**：全局访存以 32 字节的 sector 为单位，L1 cache line 是 128 字节（4 个 sector）。一个 warp 的一条访存指令，实际搬运的是它触及的所有 sector。
+- **理想情况**：32 个线程依次读连续的 4 字节，正好 128 字节、4 个 sector，利用率 100%。
+- **跨步访问**：线程 i 读 `a[2i]` 时要搬 8 个 sector，只用到一半；步长不小于 8 个 float 时每个线程各占一个 sector，利用率只有 12.5%。
+- **不对齐**：起始地址偏移一个元素，就会多触及一个 sector。
+- **AoS 与 SoA**：结构体数组（AoS）里同一字段在内存中不连续，相邻线程读同一字段就是跨步访问；改成数组结构体（SoA）即可合并。
+- **向量化**：每个线程一次读 16 字节（`float4`、`uint4`），同样的数据量指令数减为四分之一，也更容易保持足够多的在途请求。前提是地址 16 字节对齐，长度不整除时要有尾部处理。
+- **只读数据**：加 `const __restrict__`，编译器可以走只读缓存路径（`__ldg`）。
+- **怎么检查**：Nsight Compute 的 sectors per request（每线程 4 字节时理想值是 4）和 L1 / L2 命中率（见 6.7）。
+
+### 8.4 同步、原子操作与内存可见性
+
+| 范围 | 手段 | 注意 |
+|---|---|---|
+| warp 内 | `__syncwarp(mask)`、`*_sync` 原语 | 掩码要覆盖所有参与的线程 |
+| block 内 | `__syncthreads()` | 必须被 block 内所有线程执行到，放在发散分支里会死锁或出现未定义行为 |
+| 异步拷贝 | mbarrier、`cp.async.wait_group` | 见 2.6 详解二 |
+| 全卡 | kernel 结束（下一个 kernel 开始） | 最常用的"全局屏障"；需要 kernel 内全局同步时用 cooperative launch 的 `grid.sync()` |
+
+**原子操作**：`atomicAdd`、`atomicCAS` 等在 Shared Memory 或全局内存上做读-改-写。很多线程争同一个地址时会串行化，所以归约的标准做法是分层：warp 内 shuffle → block 内 Shared Memory → 每个 block 只做一次全局原子（或写出部分和，再起一个 kernel 归约）。浮点 `atomicAdd` 的累加顺序不固定，结果不能逐位复现，这是推理结果非确定性的常见来源之一（见 3.6 Q3）。
+
+**内存可见性**：一个线程写全局内存后，其他 block 何时看到是不保证的。`__threadfence()` 保证本线程在它之前的写对全卡可见后才继续。典型用法是"最后一个 block 做收尾"：每个 block 写完部分和 → `__threadfence()` → 原子计数器加一 → 拿到最后一个计数的 block 读取所有部分和。
+
+### 8.5 Stream、Event 与 CUDA Graph
+
+- **Stream**：一个按顺序执行的命令队列。不同 stream 上的工作可以重叠，例如拷贝引擎搬数据的同时 SM 在计算，但不一定真的并行（见 2.6 详解三）。异步拷贝要用 pinned memory 才真正异步（见 2.3 详解 1）。
+- **默认 stream**：传统的默认 stream 会与其他所有阻塞 stream 隐式同步，常常意外地把并发打断；编译时加 `--default-stream per-thread`，或显式创建非阻塞 stream。
+- **Event**：`cudaEventRecord` 在 stream 中打一个时间点，既能计时，也能用 `cudaStreamWaitEvent` 让另一个 stream 等它，实现跨 stream 依赖而不阻塞 CPU。
+- **CUDA Graph**：把一串 kernel 启动录制成一张图，之后一次调用整体重放。
+  - **为什么推理需要它**：每次 kernel 启动在 CPU 侧要几微秒。decode 一层有十几个 kernel，每个只跑几微秒到几十微秒，整个模型每个 token 要启动几百个 kernel，CPU 下发跟不上，GPU 就会空等。重放一张图只需一次启动，batch 小时提速明显。
+  - **限制**：图里固化了 kernel 参数，包括张量的形状和地址，所以输入必须先拷进固定地址的缓冲区；录制期间不能有 CPU 同步，也不能有依赖数据的 CPU 分支。推理引擎因此按一组 batch 大小（如 1、2、4、8……）分别录制，运行时把 batch 补齐到最近的一档。
+  - **PyTorch 写法**：
+
+```python
+g = torch.cuda.CUDAGraph()
+static_x = torch.zeros(B, D, device="cuda")          # 输入放在固定地址
+
+s = torch.cuda.Stream()                               # 先在旁路 stream 上热身几次
+s.wait_stream(torch.cuda.current_stream())
+with torch.cuda.stream(s):
+    for _ in range(3):
+        model(static_x)
+torch.cuda.current_stream().wait_stream(s)
+
+with torch.cuda.graph(g):                             # 录制
+    static_y = model(static_x)
+
+static_x.copy_(x_new)                                 # 每步：拷入新输入，重放
+g.replay()
+y = static_y.clone()
+```
+
+### 8.6 浮点格式基础
+
+| 格式 | 符号 / 指数 / 尾数 | 最大值 | 最小正规数 | 相对精度 ε（1 附近的间距） | 典型用途 |
+|---|---|---|---|---|---|
+| FP32 | 1 / 8 / 23 | 3.4×10³⁸ | 1.2×10⁻³⁸ | 2⁻²³ ≈ 1.2×10⁻⁷ | 累加器、优化器主参数 |
+| TF32 | 1 / 8 / 10 | 同 FP32 | 同 FP32 | 2⁻¹⁰ ≈ 9.8×10⁻⁴ | Ampere 起 Tensor Core 做 FP32 矩阵乘时的输入格式 |
+| BF16 | 1 / 8 / 7 | 3.4×10³⁸ | 1.2×10⁻³⁸ | 2⁻⁷ ≈ 7.8×10⁻³ | 训练和推理的主流格式 |
+| FP16 | 1 / 5 / 10 | 65504 | 6.1×10⁻⁵ | 2⁻¹⁰ ≈ 9.8×10⁻⁴ | 推理；训练要配合 loss scaling |
+| FP8 E4M3 | 1 / 4 / 3 | 448 | 2⁻⁶ ≈ 0.016 | 2⁻³ = 0.125 | 前向的权重与激活 |
+| FP8 E5M2 | 1 / 5 / 2 | 57344 | 2⁻¹⁴ ≈ 6.1×10⁻⁵ | 2⁻² = 0.25 | 梯度（需要更大的范围） |
+| FP4 E2M1 | 1 / 2 / 1 | 6 | 1 | 2⁻¹ = 0.5 | 只能表示 0、0.5、1、1.5、2、3、4、6 及其负数，必须配块级 scale |
+| INT8 | — | 127 | — | 均匀间隔 | 权重 / 激活量化 |
+
+- **指数位决定范围，尾数位决定精度**。BF16 与 FP32 指数位相同，范围一样大，训练时一般不需要 loss scaling；FP16 精度更高，但最大只有 65504，未缩放的 logits 或平方和容易溢出（见 4.4 Q11）。
+- **次正规数**：比最小正规数还小的值用"指数为 0、尾数非零"表示，有效位逐渐减少（渐进下溢），再小就变成 0。FP8 的次正规区间很窄，scale 选得过大时大量小值会被冲成 0。
+- **累加要用高精度**：低精度乘、FP32 累加是 Tensor Core 的标准做法。长求和若用 BF16 累加，每次加法只有约 8 位有效位，大数加小数时小数直接被吞掉。
+- **舍入**：默认就近舍入，恰好在中间时取偶（round-to-nearest-even）。实现量化时取偶规则写错，常常导致与参考实现差一个 ULP。
+- 带块级 scale 的格式（MXFP8、MXFP4、NVFP4、block-wise FP8）见 3.7。
+
+### 8.7 峰值算力、Roofline 与性能估算
+
+**峰值算力** = SM 数 × 每个 SM 每周期的 FLOPs × 时钟频率。H100 SXM 的稠密峰值约为 BF16 989 TFLOPS、FP8 1979 TFLOPS，HBM 带宽 3.35 TB/s。规格书里常列的"稀疏"算力是 2:4 结构化稀疏的数字，是稠密的 2 倍，估算时要用稠密值。
+
+**Ridge point** = 峰值算力 / 峰值带宽。H100 BF16 约为 989 / 3.35 ≈ 295 FLOP/Byte。算术强度低于它就是 memory-bound，高于它是 compute-bound（Roofline 的用法见 2.3 详解 2）。
+
+**decode 的算术强度约等于 batch**：BF16 权重乘 B 个 token，FLOPs 约 2·B·K·N，读权重约 2·K·N 字节，强度约为 B。所以在 H100 上，batch 到两三百之前，线性层都是访存瓶颈。Attention 读的是每条序列各自的 KV Cache，不能在请求之间共享，batch 再大也是访存瓶颈。
+
+**常用估算公式**（N 为参数量）：
+
+| 量 | 公式 |
+|---|---|
+| 每 token 前向 FLOPs | ≈ 2N（另加 attention 的 $4 \cdot L \cdot S \cdot d$，长上下文时才明显） |
+| 每 token 训练 FLOPs | ≈ 6N（前向 2N + 反向 4N，见 4.4 Q13） |
+| 权重显存 | N × 每参数字节数 |
+| 每 token KV Cache | 2 × 层数 × KV head 数 × head_dim × 字节数（见 6.2） |
+| batch 1 decode 速度上界 | 带宽 /（权重字节数 + 本步读取的 KV 字节数）（见 5.3.3） |
+| prefill 耗时下界 | 2N × prompt 长度 /（峰值算力 × MFU） |
+
+**例子：Llama-3-8B 在一张 H100 上，BF16**（32 层，hidden 4096，32 个 query head，8 个 KV head，head_dim 128，FFN 14336，词表 128256）：
+
+1. **参数量**：每层 attention 约 4096 × (4096 + 2 × 1024) + 4096 × 4096 ≈ 41.9M，SwiGLU 约 3 × 4096 × 14336 ≈ 176.2M，32 层合计约 6.98B；embedding 与 lm_head 不共享，各 128256 × 4096 ≈ 0.53B。总计约 8.0B，权重约 16 GB。
+2. **decode 上界**：16 GB / 3.35 TB/s ≈ 4.8 ms，即 batch 1 最多约 210 tok/s；实际能用到带宽的 70%～85%，大约 150～180 tok/s。
+3. **KV Cache**：每 token 2 × 32 × 8 × 128 × 2 B = 128 KB；8K 上下文每条序列 1 GB。80 GB 显存扣掉权重和运行时开销，大约还能放五六十条 8K 序列，这就是并发上限。
+4. **prefill**：2K token 的 prompt 约 2 × 8×10⁹ × 2048 ≈ 3.3×10¹³ FLOPs，attention 只多约 2×10¹² FLOPs；按 60% MFU 算约 55 ms，这是 TTFT 中计算部分的量级。
+
+### 8.8 集合通信原语一览
+
+N 张卡，每张卡数据量为 D，按 ring 算法统计每卡的发送量：
+
+| 原语 | 做什么 | 每卡发送量 | 典型用途 |
+|---|---|---|---|
+| Broadcast | 一张卡的数据发给所有卡 | ≈ D | 初始化时分发权重 |
+| Reduce | 求和到一张卡 | ≈ D | — |
+| All-Reduce | 求和，每张卡都拿到完整结果 | 2(N−1)/N · D | DP 梯度同步，TP 行切后的输出 |
+| Reduce-Scatter | 求和，每张卡只拿到 1/N | (N−1)/N · D | ZeRO / FSDP 的梯度，Sequence Parallel |
+| All-Gather | 每张卡出 1/N，拼成完整数据给所有卡 | (N−1)/N · D | FSDP 取参数，Sequence Parallel |
+| All-to-All | 每张卡给每张卡发一份不同的数据 | (N−1)/N · D | MoE 的 dispatch / combine，Ulysses |
+| Send / Recv | 点对点 | D | PP 传激活，PD 分离传 KV |
+
+- **All-Reduce = Reduce-Scatter + All-Gather**。Sequence Parallel、ZeRO 都是利用这个分解，把中间的计算放到"每卡只有 1/N"的状态下做（见 1.2 第 7 节、7.2）。
+- **算法带宽与总线带宽**：nccl-tests 报两个数，algbw = 数据量 / 耗时，busbw 再乘上与算法相关的系数（All-Reduce 为 2(N−1)/N），可以直接与链路带宽比较，判断有没有跑满（见 7.7）。
+- 延迟与带宽的权衡：ring 带宽最优但延迟随 N 线性增长，小消息用 tree 更好（见 7.3）。
+
+### 8.9 LLM 推理一次前向与采样
+
+**一次前向的流程**：
+
+1. 文本经 tokenizer（BPE 等）变成 token id，套 chat template；
+2. 查 embedding 表得到 hidden；
+3. L 层 decoder，每层：RMSNorm → Attention（QKV 投影、RoPE、写入 KV Cache、计算 attention、O 投影）→ 残差加 → RMSNorm → MLP（SwiGLU）→ 残差加（RMSNorm 见 6.10，SwiGLU 见 6.14）；
+4. 最后一层 RMSNorm → lm_head 得到词表大小的 logits（只需要最后一个位置的）；
+5. 采样得到下一个 token，增量 detokenize 后流式返回。
+
+**采样方法**：
+
+| 方法 | 做法 |
+|---|---|
+| Greedy | 取 argmax，结果确定 |
+| Temperature | logits 除以 T 再 softmax；T < 1 更集中，T > 1 更发散，T → 0 退化为 greedy |
+| Top-k | 只在概率最高的 k 个 token 中采样 |
+| Top-p（nucleus） | 按概率从高到低累加，取累计概率刚达到 p 的最小集合，在其中采样 |
+| Min-p | 只保留概率不低于"最大概率 × p"的 token |
+| 重复惩罚 | repetition / presence / frequency penalty，按 token 是否出现过、出现次数调低其 logits |
+| Beam search | 保留多个候选序列；服务场景很少用，代价高 |
+
+- **常见顺序**：先做惩罚 → 温度 → top-k / top-p / min-p 截断 → 归一化后采样。
+- **工程问题**：词表十几万，top-p 需要排序，按朴素写法开销不小；FlashInfer 等用基于拒绝采样的免排序 kernel。投机解码的验证也依赖同一套采样分布（见 4.4 Q9）。
+- **停止条件**：EOS、stop 字符串、最大长度。
+- **增量 detokenize**：一个汉字或 emoji 可能被拆成多个 token，前几个 token 单独解码会得到半个 UTF-8 字符，要等凑齐再输出。
+- **确定性**：即使 greedy，batch 大小不同时可能走不同的 kernel 或归约顺序，结果出现分叉（见 3.6 Q3、8.4）。
+
+### 8.10 怎样正确地测性能
+
+| 坑 | 后果 | 正确做法 |
+|---|---|---|
+| 不热身 | 首次运行包含 JIT 编译、cuBLAS 选算法、显存分配，耗时偏大 | 先跑若干次再计时；对比两个版本时，两边都要热身 |
+| 用 `time.time()` 直接计时 | GPU 是异步的，只量到了 CPU 下发的时间 | 用 CUDA Event，或计时前后 `torch.cuda.synchronize()` |
+| 只跑一次、只看平均值 | 被偶发抖动带偏 | 重复多次，报中位数和 p90 / p99；两组结果的差距必须明显大于各自的波动，否则是噪声 |
+| L2 缓存是热的 | 小于 50 MB 的数据第二次就在 L2 里，带宽虚高 | 每次迭代前写一块大于 L2 的缓冲区把 L2 冲掉，或者用大于 L2 的数据 |
+| 时钟不稳 | boost、温度降频、功耗墙让同一个 kernel 时快时慢 | 比较 kernel 时锁频（`nvidia-smi -lgc`），并记录频率；共享机器上先确认没有别的进程 |
+| 微基准被编译器优化掉 | 结果没被使用，计算被消除，测出"超过峰值" | 把结果写回内存或参与后续计算；测出的值超过理论峰值，就说明测错了 |
+| 用 Nsight Compute 的时间当真实耗时 | ncu 默认把时钟锁在基础频率并串行化 kernel | ncu 只用来看指标；要看真实耗时用 nsys 或 `--clock-control none` |
+| 口径不清 | 结果无法复现、无法比较 | 写明硬件、驱动与 CUDA 版本、dtype、batch、序列长度、是否包含前后处理 |
+
+```python
+import torch
+
+def bench(fn, iters=100, warmup=10):
+    """返回 fn 的 GPU 耗时中位数（毫秒）。"""
+    for _ in range(warmup):
+        fn()
+    flush = torch.empty(256 * 1024 * 1024, dtype=torch.int8, device="cuda")   # 大于 L2
+    start = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+    end = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+    for i in range(iters):
+        flush.zero_()                      # 冲掉 L2
+        start[i].record()
+        fn()
+        end[i].record()
+    torch.cuda.synchronize()
+    t = sorted(s.elapsed_time(e) for s, e in zip(start, end))
+    return t[len(t) // 2]
+```
+
+`triton.testing.do_bench` 的做法与此类似。端到端的服务压测还要固定请求分布（输入、输出长度）和并发数，在满足 SLO 的前提下比较吞吐（goodput），而不是只比峰值吞吐。
 
 ## 附录 A 来源链接
 
