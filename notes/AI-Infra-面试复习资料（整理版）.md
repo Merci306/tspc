@@ -32,6 +32,7 @@
   - 3.6 蚂蚁 AI Infra 一面
   - 3.7 百度 AI Infra 一面
   - 3.8 通用推理服务与后端问题
+  - 3.9 推理方向面试：基础题与实习追问（CP / DCP）
 - **第 4 章 训练框架与分布式并行**
   - 4.1 字节跳动芯片部门训练方向一面
   - 4.2 拼多多 AI Infra 二面
@@ -77,7 +78,7 @@
 | weight-only（W4A16）与 W8A8 / FP8 各自在哪个阶段加速 | 6.4 | 3.8 |
 | 低比特格式：FP8、MXFP、NVFP4 | 3.7 格式表 | 2.1、2.2、3.5 |
 | GPTQ / AWQ / SmoothQuant | 4.4 Q8 | 3.8 |
-| Prefill vs Decode、算术强度 | 6.1 | 1.6 补充、3.7 |
+| Prefill vs Decode、算术强度 | 6.1 | 1.6 补充、3.7、3.9 |
 | GEMM 分块、边界处理 | 1.6 Q1–Q2 | 2.1、9.6（代码与实测） |
 | GEMV、memory-bound 算子 | 2.3 | 3.2、6.7 |
 | NCU 指标、Profile 热点 kernel | 6.12、6.13 | 2.3、2.5 五 |
@@ -89,19 +90,21 @@
 | FlashAttention、Online Softmax | 1.6 Q6–Q7（入门）、4.4 Q1（推导与反向） | 2.4（FA1–FA4）、2.5（FA3）、3.2、3.4、6.5、9.3 |
 | LSE 合并（Ring / DCP / Split-KV） | 2.2 详解 3 | 3.4 |
 | KV Cache 优化、PagedAttention、Prefix / Radix Cache、多级缓存 | 4.3（优化清单）、3.3（多级缓存） | 1.1 Q8、2.1、3.1、3.7、3.8、6.2、6.3、11.2–11.3 |
-| Continuous batching、TTFT / TPOT | 6.8、6.11 | 3.1、3.4、3.8 |
+| KV Cache 量化（INT8 / FP8）的收益与风险 | 3.9 Q5 | 1.1 Q8、4.3 |
+| Continuous batching、TTFT / TPOT | 6.8、6.11 | 3.1、3.4、3.8、3.9 |
 | PD 分离、路由、调度 | 3.2、3.5 二（路由打分） | 3.3 |
-| 投机解码 | 4.4 Q9 | 3.2、6.6 |
+| 投机解码 | 4.4 Q9 | 3.2、3.9、6.6 |
 | 张量并行 Column / Row | 1.2 | 3.3、6.9 |
 | Ulysses、Ring Attention、DCP | 2.2 详解 2 | 3.4、3.7、4.2、4.4 Q10 |
+| Ring 与 All-Gather 式 CP 对比；DCP 的收益归因、开销取舍与精度验证 | 3.9 Q6–Q12 | 2.2 详解 2 |
 | MoE EP、DeepEP、通信计算重叠 | 2.2 详解 1、2.5 一 | 3.3、3.4、4.1 |
-| DP / TP / PP 组合、通信量、PP bubble | 7.1、4.4 Q5 | 1.2、4.1 |
+| DP / TP / PP 组合、通信量、PP bubble | 7.1、4.4 Q5 | 1.2、4.1、3.9 Q9（bubble 怎么实测） |
 | ZeRO / FSDP 显存账与流程 | 7.2 | 4.1、4.3、4.4 Q5 |
 | Ring AllReduce、互联（NVLink / IB / RoCE） | 7.3、7.7 | 1.2、4.1 |
 | 训练显存优化、梯度检查点 | 7.4、7.5 | 4.1 |
 | 训练稳定性工程：利用率震荡、Checkpoint 与续训 | 7.6、7.8 | 2.4 一面、4.1 |
 | 微调：LoRA / QLoRA / 全量 | 7.9 | 3.8 |
-| MLA、稀疏注意力、线性注意力 | 3.2 Q13–Q14、第 5 章 | 3.4、4.3 |
+| MLA、稀疏注意力、线性注意力 | 3.2 Q13–Q14、第 5 章 | 3.4、4.3、3.9 Q11（MHA / MQA / GQA / MLA 的 KV 布局） |
 | 性能分析方法：Roofline、nsys / ncu、MFU | 2.3 详解 2、2.4 一面 | 1.1 Q10、3.2、3.7、6.7、7.6 |
 | GPU 执行模型、存储层次、合并访存 | 8.1–8.3 | 2.1、2.3 |
 | 同步、原子操作、内存可见性 | 8.4 | 2.1 代码题检查清单 |
@@ -1398,6 +1401,8 @@ DeepEP 是面向 MoE Expert Parallel 的 All-to-All 通信库：dispatch 把 tok
 - Ring Attention：各 Rank 持有各自序列分片的 $Q, K, V$，沿环状拓扑传递 $K, V$ 块，边接收远端 $K, V$ 边计算当前块的局部 Attention，并与历史结果做在线合并。优势是不受 Head 数整除限制、支持超长序列，且可将环传与计算重叠；局限是多轮迭代在短块或高延迟互联下存在流水气泡与通信尾效。
 - DCP（Context Parallel / Distributed Context Parallel，如 KV 分片 + 传 $Q$ 路线）：
   - 做法：将 KV Cache 按 sequence 维度分片驻留在各 Rank；需要计算注意力时，在各 Rank 间传递 $Q$（或按需拉取/轮转 $Q$ 分片），每个 Rank 用本地持有的 KV 分片对传来的 $Q$ 算 partial attention（输出局部 $O$ 与局部 log-sum-exp LSE），最后在对应 Rank 上对各分片的 (O, LSE) 做合并。
+
+Ring 与 All-Gather 两种 CP 的对比，以及 DCP 的收益归因、开销取舍和精度验证见 3.9 第 6–12 题。
 
 ##### 3. Online Softmax / LSE Merge
 
@@ -2929,6 +2934,158 @@ M16N8K64 表示该矩阵乘分块在三个维度上的大小：
 | 13 | 击穿（热点 key 过期）：互斥锁重建、逻辑过期；穿透（查询不存在的数据）：布隆过滤器、缓存空值；雪崩（大量 key 同时失效或 Redis 宕机）：过期时间加随机值、多级缓存、限流降级、集群高可用。分布式锁：`SET key value NX PX ttl`，释放时用 Lua 校验 value 后再删除；或用 Redisson（看门狗自动续期） |
 | 14 | 不会丢，会重复消费（at-least-once）。幂等：消息带唯一 ID，消费端用唯一索引、去重表或 Redis SETNX 判重，或让业务操作本身幂等（如按状态机条件更新） |
 | 15 | corePoolSize、maximumPoolSize、keepAliveTime、workQueue、threadFactory、RejectedExecutionHandler。任务先交给核心线程，核心线程满了进队列，队列满了再扩到最大线程数，仍然满就执行拒绝策略。突发流量：CPU 密集型线程数约为核数 + 1，IO 密集型可以更多；用有界队列防止 OOM；按峰值 QPS × 平均耗时估算需要的并发；配合限流与降级 |
+
+### 3.9 推理方向面试：基础题与实习追问（CP / DCP）
+
+> 原稿只有问题。从实习部分的追问看，候选人在推理框架里做过长上下文的 context parallel（Ring 与 All-Gather 两种 CP，以及 decode 阶段的 DCP），下面按这个背景给参考思路。实际回答时要换成自己项目里的数字和测试口径。
+
+#### 面试题
+
+**基础**
+
+1. prefill 和 decode 分别是什么 bound
+2. continuous batching 和离线组 batch 有什么区别
+3. 投机解码加速的原理是什么
+4. GQA 和 MHA 有什么区别
+5. KV Cache 量化到 INT8 的收益和风险是什么
+
+**实习追问**
+
+6. Ring 和 All-Gather 有什么区别，各自的收益是什么
+7. 收益分析过吗，主要是什么贡献的
+8. 显存变小了，batch size 会变大吗
+9. PP 的 bubble 是怎么测的
+10. DCP 修改后如何确保精度
+11. 4 种注意力机制在 layout 上有什么区别
+12. （追问）不是有额外开销吗，如何取舍
+
+#### 参考答案
+
+##### 1. Prefill 和 Decode 分别是什么 bound
+
+- **Prefill 是 compute-bound**：一次处理整段 prompt，线性层是 [S, d] × [d, d′] 的 GEMM，算术强度约等于 token 数（几百到几千），远高于 ridge point（H100 BF16 约 295 FLOP/B）；attention 的计算量随 S² 增长，也偏计算。
+- **Decode 是 memory-bound**：每个请求每步只有 1 个 token，线性层退化成 GEMV（batch 为 B 时是很瘦的 GEMM），算术强度约等于 B，batch 到两三百之前都在等读权重；attention 读每条序列自己的 KV Cache，不能在请求之间复用，batch 再大也是 memory-bound。
+- **推论**：prefill 靠算力优化（FP8、FlashAttention、更好的分块）；decode 靠少读字节（权重量化、KV 量化、GQA / MLA）和用大 batch 摊薄权重读取。详见 6.1，数量级估算见 8.7。
+
+##### 2. Continuous batching 和离线组 batch 的区别
+
+- **离线组 batch**（static batching）：一批请求一起进、一起出，生成过程中 batch 不变。短请求生成完后槽位空转，新请求要等整批结束；输入还要补齐到同样长度。
+- **Continuous batching**：以每个 decode 迭代为调度粒度，请求结束立即退出、新请求随时插入；配合 PagedAttention 按需分配 KV，chunked prefill 把长 prompt 切块后与 decode 混排。GPU 一直满载，吞吐高得多，排队时间也短。
+- 对比表见 6.8，vLLM 调度器的规则见 4.3。
+
+##### 3. 投机解码加速的原理
+
+- **为什么能快**：decode 是 memory-bound，大模型一次前向验证 k + 1 个 token 和生成 1 个 token 读的权重一样多，耗时几乎相同。
+- **做法**：先用便宜的草稿（小模型、EAGLE / MTP 头、n-gram）猜 k 个 token，大模型一次前向并行验证，接受最长的正确前缀，再补一个 token。每步平均产出"接受数 + 1"个 token，成本只多了草稿和稍大的验证。
+- **不损失质量**：按拒绝采样规则接受，输出分布与大模型完全相同；greedy 时逐 token 一致。
+- **收益取决于**：接受率和草稿开销。batch 大到接近 compute-bound 时，验证多出来的 token 不再"免费"，加速比下降。
+- 接受率、加速比公式和 tree attention 见 4.4 Q9，入门见 6.6。
+
+##### 4. GQA 和 MHA 的区别
+
+- **MHA** 每个 query head 有自己的 K、V head；**GQA** 把 H 个 query head 分成 G 组，每组共享一个 KV head；MQA 是 G = 1 的特例。
+- **KV Cache 缩小 H / G 倍**，decode 时读的 KV 字节同样缩小，效果接近 MHA。例如 Llama-3-8B 有 32 个 query head、8 个 KV head，缩小 4 倍。
+- **kernel 上**：把共享同一 KV 的多个 query head 拼在一起与这份 KV 做矩阵乘，decode attention 的算术强度提高 H / G 倍。
+- 详见 6.3，各种 attention 的 KV 布局见本节第 11 题。
+
+##### 5. KV Cache 量化到 INT8 的收益和风险
+
+**收益**：
+
+- **容量**：相对 BF16 减半，同样的显存能放 2 倍的"并发 × 上下文长度"，或者缓存更多前缀；
+- **带宽**：decode attention 是 memory-bound，读的 KV 字节减半，长上下文时 attention 耗时接近减半；
+- **传输**：PD 分离传 KV、把 KV 卸载到 CPU 或 SSD 的流量也减半。
+
+**风险**：
+
+- **精度**：K 有明显的离群通道（少数 channel 的幅值远大于其他），用整个张量一个 scale 会把其他通道的精度压没；V 的分布相对均匀。常见做法是 K 按 channel、V 按 token 量化（KIVI 的结论），或者按 head、按 token 分组，scale 动态计算。误差会在长上下文、长推理链上累积，短评测看不出来。
+- **实现**：量化要融合进写 KV 的 kernel，反量化要在 attention kernel 里做（读进寄存器后转回 FP16 / BF16 再算）。如果 attention kernel 不支持，只能先反量化到临时缓冲区再算，带宽收益就没了。scale 本身也占显存，PD 分离和前缀缓存时 scale 要跟着 KV 一起走。
+- **只对 decode 有用**：prefill 是 compute-bound，KV 量化帮不上，反而多了量化的开销。
+- **INT8 与 FP8 的差别**：FP8（E4M3）自带指数，动态范围大，整个张量一个 scale 往往就够；INT8 是均匀刻度，对离群值更敏感，需要更细的量化粒度。
+
+**怎么验证**：困惑度、长上下文评测（大海捞针、LongBench 一类）、业务任务的准确率；分别测只量化 K、只量化 V 的影响，定位误差主要来自哪边。
+
+##### 6. Ring 和 All-Gather 的区别与收益
+
+两者都是 context parallel：序列切成 N 份，每张卡持有自己那段 token 的 Q、K、V。难点是每个 query 要看到全部（因果时是之前的）K、V。
+
+| | Ring | All-Gather |
+|---|---|---|
+| 通信方式 | N − 1 步，每步把一块 KV 点对点发给环上的下一张卡 | 一次 All-Gather 拿到全量 KV |
+| 通信与计算重叠 | 算当前块时传下一块，可以完全掩盖 | 先通信再计算，同一层内难重叠（可以提前为下一层发起） |
+| 显存 | 每步只多一块 KV | 要放下一整层的完整 KV（算完即释放） |
+| 结果合并 | 每步得到部分结果，用 LSE 合并（2.2 详解 3） | 一次算完，不需要合并 |
+| mask 与负载均衡 | 因果 mask 下各卡工作量不均，要按 zigzag 方式切分；文档内 mask 等复杂 mask 难处理 | 拿到全量 KV 后任意 mask 都好做 |
+| 适合 | MHA、超长序列、通信能被计算掩盖时 | GQA / MQA（KV 比 Q 小得多，All-Gather 的数据量小）、序列不是极端长时 |
+
+- **Ring 的收益**：省显存，通信可以全部藏在计算后面。代价是步数多；切得太细时每步的计算掩盖不住通信，互联延迟低才划算。
+- **All-Gather 的收益**：实现简单、kernel 调用少、mask 灵活。Llama 3 训练选的就是 All-Gather 式 CP，理由正是 GQA 下 KV 小、通信暴露的时间短，以及要支持文档内 mask。
+- Ulysses 和 DCP 的做法对比见 2.2 详解 2。
+
+##### 7. 收益分析过吗，主要是什么贡献的
+
+讲法是先拆端到端时间，再归因到具体项。以 decode 阶段的 DCP 为例（KV 按 token 切到 N 张卡上）：
+
+1. **拆分**：用 nsys 看每一步的时间构成（attention、GEMM、通信、调度空隙），对比开启前后各项的变化。
+2. **归因**：
+   - **显存**：每张卡只存 1/N 的 KV。MLA 模型只有一份潜向量，没法按 head 切，TP 下每张卡都存一份完整的 KV；DCP 去掉了这个重复，KV 容量直接变成 N 倍。这通常是最大的收益来源：能同时容纳的请求变多，吞吐上去。
+   - **计算**：每张卡的 decode attention 只读 1/N 的 KV，长上下文时 attention 耗时下降。
+   - **代价**：每层多了通信（汇集 Q，交换部分输出和 LSE）和合并计算，单步延迟会略有上升。
+3. **结论要带口径**：什么模型、多长的上下文、多大的并发下，吞吐提升多少、TPOT 变化多少、各项各占多少。主要贡献一般是"省下的显存换成了更大的 batch"，而不是单步变快。
+
+##### 8. 显存变小了，batch size 会变大吗
+
+不一定，要看原来的瓶颈在哪：
+
+- **原来受限于 KV 容量**（调度器因为 KV block 不够而让请求排队或被抢占）：会变大。能容纳的并发约为"KV 可用显存 /（每 token 的 KV 字节 × 平均序列长度）"。
+- **受限于配置**（`max_num_seqs`、`max_num_batched_tokens`）：不会自动变大，要同步调参数。
+- **负载不够**（请求到达率低）：实际 batch 由流量决定，省下的显存用不上。
+- **受限于 SLO**：batch 变大后每一步变慢、TPOT 上升，要在 TPOT 约束内选 batch。
+- **已接近 compute-bound**：再加 batch 吞吐也不再增长（8.7）。
+
+回答时要说清：省下的是哪部分显存（KV 还是权重），调度器实际的 batch 分布（监控正在运行的请求数）有没有变，吞吐和延迟各变了多少。
+
+##### 9. PP 的 bubble 怎么测
+
+- **理论值**：p 个 stage、m 个 micro-batch 时，GPipe 和 1F1B 的 bubble 比例为 (p − 1) / (m + p − 1)（推导见 4.4 Q5、7.1），先用它估一个下界。
+- **实测方法**：
+  1. **nsys 时间线**：抓每个 stage（每张卡）的时间线，统计一个训练 step（或一轮推理）里 GPU 没有计算 kernel 在跑的时间，bubble = 1 − Σ计算 kernel 时间 / step 墙钟时间。还要区分"在等 P2P 接收"和"纯空闲"。
+  2. **打点画甘特图**：在每个 micro-batch 的前向、反向开始和结束处记录 CUDA event，把各 stage 的时间戳（对齐到 step 开始前 barrier 之后的同一起点）汇总成甘特图，bubble 一目了然。Megatron 的计时器会分别报告 forward-recv、backward-send 等等待时间，可以直接用。
+  3. **对照实验**：全局 batch 不变，改 micro-batch 数 m，看 step 时间是否按 (m + p − 1) / m 的规律变化；或者与不切 PP 时的纯计算时间比较。
+- **推理里的 PP**：没有反向，bubble 来自同时在途的 batch 数少于 stage 数，或者各 batch 大小不均，看各 stage 的 GPU 空闲时间和单步延迟。
+- **实测比理论值大的常见原因**：各 stage 的计算量不均（首末 stage 还有 embedding 和 lm_head）、P2P 通信没有与计算重叠、CPU 调度跟不上。
+
+##### 10. DCP 修改后如何确保精度
+
+1. **算子级单测**：同一组 Q、K、V，分别用不切分的参考实现和 DCP 实现计算，比较输出（参考用 FP32，按相对误差设容差）。要覆盖的边界：序列长度不能被 N 整除；序列比 N 还短，某些卡分到 0 个 token，局部 LSE 是 −inf，合并时要特判，否则出 NaN；因果 mask；同一 batch 里长度差异很大；prefill 和 decode 混合的 batch。
+2. **检查容易错的地方**：LSE 合并在 FP32 下做；RoPE 用 token 的全局位置，而不是分片内的位置；token 按交错或分块分配到各卡后，KV 写入的 slot mapping 与 block table 要一致。
+3. **逐层对拍**：同一个 prompt，DCP = 1 与 DCP = N 逐层比较 attention 输出和 hidden state。正常误差是浮点求和顺序不同带来的量级（BF16 下约 1e-2 的相对误差）；误差突然变大的那一层就是 bug 所在。
+4. **端到端**：greedy 解码比较生成的文本，前面一段应当一致（后面可能因浮点误差分叉，属于正常）；在 GSM8K、MMLU 等评测集和长上下文评测上比较准确率与困惑度，差异应在评测噪声以内。
+5. **长度和调度路径要覆盖全**：bug 往往只在长上下文或特定长度边界出现，测试长度要扫到上限，还要覆盖抢占、前缀缓存命中等调度路径。
+
+##### 11. 4 种注意力机制在 layout 上的区别
+
+原稿没说是哪 4 种，这里按 MHA、MQA、GQA、MLA 回答，比较每个 token、每层的 KV Cache：
+
+| | 缓存什么 | 每 token 每层的元素数 | 分页布局（以 FlashInfer 的 NHD 为例） |
+|---|---|---|---|
+| MHA | 每个 head 各一份 K、V | 2 × H × d | `[num_blocks, 2, block_size, H, d]` |
+| GQA | G 个 KV head，每 H / G 个 query head 共享一个 | 2 × G × d | 同上，head 维从 H 变成 G |
+| MQA | 只有 1 个 KV head | 2 × d | 同上，head 维为 1 |
+| MLA | 低秩压缩后的潜向量 c_KV 加一段解耦的 RoPE key，所有 head 共享，K、V 不分开存 | d_c + d_R（DeepSeek-V3 为 512 + 64 = 576） | `[num_blocks, block_size, 576]` |
+
+- **计算上**：MHA 按 head 并行；GQA / MQA 把共享同一份 KV 的多个 query head 拼成矩阵乘的 M 维，decode 的算术强度提高 H / G 倍；MLA 在 decode 时把 K 的上投影吸收进 Q、V 的上投影吸收进输出投影，attention 直接在 576 维的潜空间里算，形式上相当于一个 head 维很大的 MQA。
+- **并行切分上**：MHA / GQA 的 KV 可以按 head 切给 TP 的各张卡，KV head 数少于 TP 度时要复制；MLA 只有一份潜向量，TP 下每张卡都存完整的一份，这正是 DCP 按 token 切 KV 的动机（第 7 题）。
+- **如果问的是 attention 后端**（FlashAttention、FlashInfer、FlashMLA 等）：要点是各后端要求的 KV 布局不同（K、V 分开还是放在一起、block 大小、head 维在哪一维），换后端可能要换 cache 布局。
+
+##### 12. 不是有额外开销吗，如何取舍
+
+先承认开销，再给出判断方法：
+
+- **开销**：每层每步多两次通信（汇集 Q，交换部分输出和 LSE），通信量与"batch × head 数 × head_dim"成正比，与上下文长度无关；另外还有合并计算和更多的 kernel 启动。单步延迟会增加多少取决于互联和层数，要实测。
+- **收益**：每张卡存的 KV 和读的 KV 都只有 1/N，与上下文长度成正比。
+- **盈亏点**：上下文越长、并发越受 KV 容量限制，越划算；短上下文、低并发、对延迟敏感的场景不开，或者用更小的 N。
+- **怎么定**：在目标模型和真实流量下扫 N 和并发，画吞吐与 TPOT 的关系曲线，取满足 SLO 时吞吐最高的配置。通信放在 NVLink 域内，并尽量与其他计算重叠（比如与下一层的 GEMM 重叠，或者两个 micro-batch 交错执行）。
 
 ## 第 4 章 训练框架与分布式并行
 
