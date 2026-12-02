@@ -321,6 +321,23 @@ class Conv1dOp(IRDLOperation):
     scale_out = prop_def(FloatAttr)
     silu = opt_prop_def(UnitAttr)
     parents = opt_prop_def(DenseArrayBase)   # 树式投机解码:每个新 token 的父节点(-1 = 接在历史之后),窗口沿祖先链取
+    dilation = opt_prop_def(IntegerAttr)     # 膨胀(省略 = 1):抽头间隔 dilation 个位置,hist 须有 (K-1)·dilation 行
+
+
+@irdl_op_definition
+class EngramGateOp(IRDLOperation):
+    """Engram(DeepSeek V4.1 的 n-gram 条件记忆)的上下文门控(语义见 numerics.engram_gate):
+        s[b] = Σ_j k[b, j]·h[b, j] · scale      k = RMSNorm(e·W_K),h = RMSNorm(残差流);scale 含 1/√d
+        g[b] = σ(sign(s)·√max(|s|, 1e-6))
+        y[b, j] = encode(v[b, j] · g[b] · scale_out)   v = e·W_V
+    芯片上:逐元素乘积 / SQ_SCALE 编码成 E4M3,经 MXM 全 1 矩阵求和(同 FP8 的 RMSNorm),g 存在 VXM slot 里再逐 tile 乘 v。"""
+    name = "tsp.engram_gate"
+    k = operand_def(TensorType)          # [B, D] FP8
+    h = operand_def(TensorType)          # [B, D] FP8
+    v = operand_def(TensorType)          # [B, D] FP8
+    res = result_def(TensorType)
+    scale = prop_def(FloatAttr)
+    scale_out = prop_def(FloatAttr)
 
 
 @irdl_op_definition
@@ -550,6 +567,7 @@ class VxmOp(_Isa):
         rms    (两个 int32 操作数 = Σhi、Σlo(经全 1 矩阵求和并广播)-> 1/rms 存进 slot;
                 scale = scale_in,scale_b = eps,dim = 真实维度,lanes = 含 padding 的 lane 数)
         rmsmul (x、w 两个 int8 操作数 × slot 里的 1/rms × scale -> int8)
+        gprod / gate / gmul  (Engram 门控:逐元素乘积 -> E4M3;Σ 乘积 -> 门 g 存进 slot;v × slot 里的 g × scale)
         rope   (x、配对 lane 的 x、cos、sin -> int8)
         带 pc 标志的 requant:最后 4 个操作数是逐通道 float32 scale 的字节平面
     """
@@ -669,5 +687,5 @@ class RecvOp(_Isa):
 
 ISA_OPS = (ReadOp, ReadIndOp, WriteOp, InstallOp, Install4Op, ActivateOp, MatvecOp, MatvecOutOp, VxmOp,
            RouteOp, SendOp, RecvOp, TLoadOp, TEmitOp, PermOp)
-TSP = Dialect("tsp", [RequantOp, RequantPcOp, RmsROp, RequantROp, RmsNormHeadOp, RopeOp, AddOp, LutOp, MulOp, RmsNormOp, LayerNormOp, AttentionOp, MatmulNvfp4Op, SparseAttentionOp, ShuffleOp, TopkIndexOp, Conv1dOp, GdnOp, MoeFfnOp,
+TSP = Dialect("tsp", [RequantOp, RequantPcOp, RmsROp, RequantROp, RmsNormHeadOp, RopeOp, AddOp, LutOp, MulOp, RmsNormOp, LayerNormOp, AttentionOp, MatmulNvfp4Op, SparseAttentionOp, ShuffleOp, TopkIndexOp, Conv1dOp, EngramGateOp, GdnOp, MoeFfnOp,
                       ProgramOp, PreloadOp, OutputOp, *ISA_OPS], [LinkType])

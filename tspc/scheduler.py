@@ -34,9 +34,9 @@ from .dialect import (
 )
 
 _VACC_FNS = ("gacc", "gout", "smax", "ssum", "sprob", "rms", "rmsmul",
-             "gdn_acc", "gdn_gate", "gdn_mix", "gdn_sq", "gdn_norm", "gdn_upd", "iacc", "ikey", "sexp", "lsum", "anorm", "lsep", "spm", "spw", "cacc", "cfin", "lnsx", "lnst", "lnmul", "accp", "accadd", "padd", "prq", "prq_relu", "fstore", "kstore", "kplane", "kadd", "kout", "kout_relu", "requant_r", "requant_r_relu", "rqadd", "koadd", "pqadd")     # 使用 VXM 累加器 slot 的函数
+             "gdn_acc", "gdn_gate", "gdn_mix", "gdn_sq", "gdn_norm", "gdn_upd", "iacc", "ikey", "sexp", "lsum", "anorm", "lsep", "spm", "spw", "cacc", "cfin", "lnsx", "lnst", "lnmul", "accp", "accadd", "padd", "prq", "prq_relu", "fstore", "kstore", "kplane", "kadd", "kout", "kout_relu", "requant_r", "requant_r_relu", "rqadd", "koadd", "pqadd", "gate", "gmul")     # 使用 VXM 累加器 slot 的函数
 # 只读 slot、不改它的函数(彼此之间不必按程序顺序)
-_VACC_READERS = frozenset({"gdn_sq", "gdn_norm", "gdn_upd", "requant_r", "requant_r_relu", "rqadd"})
+_VACC_READERS = frozenset({"gdn_sq", "gdn_norm", "gdn_upd", "requant_r", "requant_r_relu", "rqadd", "gmul"})
 from .target import Target
 
 

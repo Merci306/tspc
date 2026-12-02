@@ -61,6 +61,7 @@ TSPC_CACHE=1 python examples/llama_sim.py   # llama-160m + 68m 在模拟芯片�
 TSPC_CACHE=1 python examples/llama_sim.py --weights nvfp4   # 同上,线性层权重换成 NVFP4
 TSPC_CACHE=1 python examples/specdec_tau.py  # 8 个 prompt 统计投机解码的接受率与加速
 python examples/model_zoo.py <config 目录>  # DeepSeek / Qwen 系列在 TSP 上的估算
+python examples/engram_v41.py <V4.1-Flash 的 config.json> --sim   # V4.1 的 Engram:片上代价 + host 取数能否藏住
 python examples/dse_sweep.py        # 扫“每拍装几行权重 × batch”
 python examples/perf_70b.py         # 校验性能模型,并估算 Llama-2-70B / Llama-3-8B
 python examples/specdec_70b.py      # 投机解码各方法(EAGLE-3 / DFlash / DDTree / DSpark / Medusa)的代价
@@ -75,13 +76,14 @@ pytest -q
 | 文件 | 内容 |
 |---|---|
 | `tspc/target.py` | 硬件描述 `Target`:版图、延迟、端口容量、C2C 链路与拓扑 |
-| `tspc/dialect.py` | `tsp` 方言:tensor 层 `requant/add/mul/lut/rmsnorm/rope/attention/moe_ffn/shuffle/gdn/conv1d/topk_index/sparse_attention/matmul_nvfp4`;ISA 层 `read/read_ind/write/install/install4/activate/matvec/matvec_out/vxm/route/send/recv/tload/temit/perm`;host 接口 `preload/output` |
+| `tspc/dialect.py` | `tsp` 方言:tensor 层 `requant/add/mul/lut/rmsnorm/rope/attention/moe_ffn/shuffle/gdn/conv1d/topk_index/sparse_attention/matmul_nvfp4/engram_gate`;ISA 层 `read/read_ind/write/install/install4/activate/matvec/matvec_out/vxm/route/send/recv/tload/temit/perm`;host 接口 `preload/output` |
 | `tspc/lower_attention.py` | 注意力的降级:q 权重构造、三遍 softmax、概率转置 + AV、拼回输出 |
 | `tspc/models.py` | 常用结构的 MLIR 生成器(注意力、decoder 块、RMSNorm、多层语言模型、mask) |
 | `tspc/specrun.py` | host 端推理循环:贪心 decode、链式 / 树式投机解码(在模拟芯片上执行) |
 | `tspc/frontend_hf.py` | HuggingFace LLaMA 导入:numpy float 前向、校准、FP8 激活 + int8 逐通道权重、MLIR 生成 |
 | `tspc/frontend_ds.py` | DeepSeek 式 MLA 缩小版模型:float 前向(吸收形式与标准形式互相校验)、FP8 量化、MLIR 生成 |
 | `tspc/frontend_qwen.py` | Qwen3-Next 式混合模型(Gated DeltaNet + 全注意力)缩小版:float 前向、FP8 量化、MLIR 生成 |
+| `tspc/frontend_engram.py` | DeepSeek V4.1 的 Engram(n-gram 条件记忆):host 端词表压缩 + n-gram 哈希 + 查表、float 参考、FP8 量化、MLIR 生成、host 循环 |
 | `tspc/stack.py` | 层模板复用:分层 + 结构检查、模板编译、段级调度、盖章(地址按帧平移、换参数名与立即数) |
 | `tspc/zoo.py` | 模型库:解析 DeepSeek / Qwen 的 config.json 并在性能模型上估算 |
 | `tspc/lowering.py` | Pass `tsp-lower`:多芯片切分、需求分析、SRAM 分配、结果投递、MoE 展开 |
@@ -438,7 +440,7 @@ SXM:lane 置换(`tsp.perm`)+ 320×320 转置器(`tsp.tload` 写行、`tsp.temit`
 | DeepSeek-V3.2(DSA) | 672B | 37.4B | 672 GB | 288 MB | 3248 | 759 |
 | DeepSeek-V4-Flash | 281B | 10.4B | 151 GB | 27 MB | 744 | 1626 |
 | DeepSeek-V4-Pro | 1562B | 37.4B | 834 GB | 39 MB | 4032 | 967 |
-| DeepSeek-V4.1-Flash | 549B | 13.2B | 293 GB | 5 MB | 1440 | 1698 |
+| DeepSeek-V4.1-Flash(含 Engram) | 549B | 13.5B | 294 GB | 5 MB | 1440 | 1656 |
 | Qwen3-30B-A3B | 31B | 3.0B | 31 GB | 403 MB | 152 | 1741 |
 | Qwen3-235B-A22B | 235B | 21.6B | 235 GB | 789 MB | 1136 | 745 |
 | Qwen3-Next-80B-A3B | 80B | 3.6B | 80 GB | 176 MB | 392 | 2238 |
@@ -451,7 +453,47 @@ SXM:lane 置换(`tsp.perm`)+ 320×320 转置器(`tsp.tload` 写行、`tsp.temit`
 - **纯 SRAM 跑前沿 MoE 需要几千颗芯片。** FP4 专家能省一半(V4-Flash 只要 744 颗)。
 - **V4.1 的 KV 压缩加跨层共享非常适合纯 SRAM 芯片**:8k 上下文时每条序列只要 5 MB。
 - **稀疏注意力的收益取决于上下文长度。** 有了序列并行,8k 上下文的稠密注意力已经很便宜,V3.2 的 indexer 多出来的权重反而让它比 V3 慢 5%(759 对 796)。上下文到 32k 时 V3.2 快 1.27×(748 对 589),128k 时快 2.44×(703 对 288)。indexer 的代价按周期级实测重新标定:每 320 个位置 `max(B·H/2, di/8)` 拍。旧模型按每个位置 1 拍算,高估了约 10 倍,所以以前的 128k 结论只有 1.43×。注意 V3.2 每个 token 选 2048 个位置,而索引寄存器只假设了 64 个:真要在芯片上跑,选中的位置号得写进 SRAM 再间接取行,这里只估算。Qwen 的 DeltaNet 混合结构达到 1500–2300 tok/s。
-- 标 [近似] 的部分:V4 / V4.1 的 O-LoRA 分组、压缩器、hyper-connection、Engram。这些配置里有超参数,但公开资料没有给出精确的计算图。MoE 在 batch>1 时按期望激活专家数计算。
+- 标 [近似] 的部分:V4 / V4.1 的 O-LoRA 分组、压缩器、hyper-connection。这些配置里有超参数,但公开资料没有给出精确的计算图。MoE 在 batch>1 时按期望激活专家数计算。
+- V4.1 的 Engram 现在按实际结构计入:片上投影的权重、投影之后的门控 / 卷积(按周期级模拟拟合),大表放 host、不占 SRAM。它让 V4.1-Flash 从 1698 降到 1656 tok/s,见下面“Engram”一节。
+
+### Engram:V4.1 的 n-gram 条件记忆
+`python examples/engram_v41.py <V4.1-Flash 的 config.json> [--sim] [--tokenizer tokenizer.json]`;实现在 `tspc/frontend_engram.py`。
+
+**它是什么**:V4.1-Flash 在第 1、14 层的注意力之前各有一个 Engram。用最近 2/3/4 个 token 组成的 n-gram 去一张大表里查向量,经门控加回残差流。
+- host 端:先把词表多对一压缩(129280 → 99092),再给每种 n-gram 算 8 个哈希(各项乘一个奇数后异或,对各自的素数取模),每层取 24 行 × 256 维。
+- 芯片上(每层,残差流有 4 路 hyper-connection):
+  - v = e·W_V(4 路共用);每路 k = e·W_K;
+  - 门 = σ(sign(s)·√|s|),s = RMSNorm(k)·RMSNorm(h)/√d;
+  - u = 门·v;再过 RMSNorm、膨胀为 4 的短卷积(核 4)和 SiLU,与 u 相加后加回残差流。
+
+**结构从哪来**:V4.1 只公开了 config,计算图按 DeepSeek 开源的 Engram 参考实现(engram_demo_v1.py)自己实现。有两处可以和 config 逐位核对:
+- 各表行数按参考实现的取法(从 1600 万往上依次取互不相同的素数)算出 384006168 / 384016682,与 config 完全相同;
+- 用 V4.1-Flash 的 tokenizer.json 按参考实现的归一化压缩词表，正好得到 99092。
+
+只有哈希乘数的随机种子没公开，它只决定取哪几行，不影响代价。
+
+**模拟芯片上**:
+- 新增 `tsp.engram_gate` 算子：逐元素乘积编码成 E4M3,经全 1 矩阵求和;门值存进 VXM slot,再逐 tile 乘 v。
+- `tsp.conv1d` 新增膨胀(`dilation`)属性。
+- 完整 Engram 块(多步 decode、一次验证 4 个 token、按接受长度回滚)与参考实现逐字节一致;FP8 / 16 位残差、单芯片 / 多芯片都测过。
+- Engram 的增量与 float 参考的余弦约 0.997(随机权重)。
+
+**代价**(batch 1,上下文 8k):
+
+| | 结果 |
+|---|---|
+| 一个 Engram 块,真实尺寸,TP=8,模拟芯片 | 8.1 µs(验证 5 个 token:14.4 µs) |
+| 同一块，性能模型 | 8.7 µs / 14.9 µs(高 7% / 4%) |
+| V4.1-Flash 每 token 多出的片上时间 | 14.9 µs(+2.5%,1698 → 1656 tok/s) |
+| 第 1 / 14 层的预取窗口 | 12.7 µs / 192 µs |
+| 每 token 从 host 送上芯片 | 12 KB(约 20 MB/s) |
+| 大表也放进 SRAM 的话 | 还要 947 颗芯片(全模型现在 1440 颗) |
+
+- **大表放 host 是对的。** 197B 参数的表放进 SRAM 要多 2/3 的芯片;放在 host,每个 token 只需搬 12 KB。
+- **host 取数藏得住。** 查表地址只取决于输入 token,新 token 一确定就能开始取，和前面各层的计算重叠。最紧的是第 1 层，只有第 0 层的 12.7 µs。哈希 + 主存随机读 24 行 + PCIe 传输只要比送 embedding 多出的延迟小于它，就完全不拖慢 decode;默认按 5 µs 估 [假设]。
+- **真正的代价在片上。** 每层约 7 µs:投影约 1 µs,其余是 4 路的 norm、门控、卷积挤在一颗芯片上排队。验证多个 token 时这部分随 token 数线性增长(N=5 时每步 +27 µs)。
+  - 试过把 4 路分到 4 颗芯片：验证 5 个 token 快 4%,单 token 反而慢 12%,所以没采用。
+- 核心周期的拟合覆盖 d = 1280~5120、M = 1~4、N = 1/5,共 18 点，平均误差 2.8%。
 
 ### 设计空间扫描(单芯片)
 `python examples/dse_sweep.py`:一层 `[B,1280]×[1280,1280]` int8。单元格依次为:总周期 / 每个 batch 向量的平均周期 / MXM 占用率。
@@ -780,6 +822,7 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 387 tok/s;8 → 65
 - [x] 注意力其余部分:B·H > 320 按 query 分块;稀疏注意力 B > 1;indexer 扫描任意多位置(按 tile 流式 top-k);V4 HCA 的整层 decode 循环(普通步 / 压缩步两段程序)
 - [x] 注意力按 head 切(QKV 谁要谁算、o_proj 按 head 组行切分;短上下文时比序列并行快);与序列并行的组合(G 组 × S 段)
 - [x] norm 与残差加融进矩阵乘(残差加自动融进前面矩阵乘的输出;RMSNorm 的权重折进后面的矩阵乘、r 在输出重量化时乘上)
+- [x] DeepSeek V4.1 的 Engram:host 端词表压缩 + n-gram 哈希 + 查表(表行数与压缩词表大小都与 V4.1 config 逐位吻合);门控算子 `tsp.engram_gate`、膨胀短卷积;整块在模拟芯片上逐字节对拍;性能模型计入片上代价与 host 预取窗口
 
 **数值格式**
 - [x] int8、FP8(E4M3 / E5M2)数据通路,格式写在张量类型上
@@ -825,6 +868,7 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 387 tok/s;8 → 65
 - 16 位激活(双 E4M3)只覆盖残差加、RMSNorm 的输入输出、矩阵乘的输出;LayerNorm 还不支持 16 位输入;矩阵乘的输入、注意力、RoPE、查表激活还是 8 位。
 - 校准余量的异常:离线模拟量化里,激活 scale 留 2 倍余量有帮助;但在芯片数值语义下,llama-160m 反而从 73.8% 掉到 65.1%,原因还没查清。
 - FP4 只用于权重;W4A4 掉点大(见量化格式诊断)。160m 上 FP4 权重单 token 只快 1.23×:装权重减半后,固定延迟和不用 FP4 的注意力 / norm 占了大头(见“单 token 时间拆解”)。
+- Engram:计算图按 DeepSeek 开源的参考实现;V4.1 的权重与哈希乘数没有用到(随机权重、乘数按参考实现的做法生成)。host 取数的延迟是假设值(默认 5 µs),没有实测。片上的 4 路门控 / 卷积都在 stage 的第一颗芯片上，验证多个 token 时会成为瓶颈。
 - DeepSeek / Qwen 的新结构是随机权重的缩小版。`tsp.moe_ffn` 是 softmax top-k + ReLU FFN,与 DeepSeek 的 sigmoid 门控 + 共享专家 + SwiGLU 不完全一致;Qwen3-Next 全注意力层省略了 q/k norm、输出门、部分 RoPE。
 
 ### 路线图(按优先级)

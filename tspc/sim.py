@@ -332,7 +332,7 @@ class Simulator:
         return SimStats(end, len(binary.instrs), len(chips), dict(busy))
 
     # 这些 VXM 运算的前几个操作数是码字(依次按 fa、fb 的格式);16 位格式占两个操作数(hi、lo)
-    _CODE_OPS = {"add2": 2, "mul2": 2, "rmsmul": 1, "sqf": 1}
+    _CODE_OPS = {"add2": 2, "mul2": 2, "rmsmul": 1, "sqf": 1, "gprod": 2, "gmul": 1}
 
     def _vxm(self, ch, a, opnd, who, cycle):
         fn = a["fn"]
@@ -446,6 +446,16 @@ class Simulator:
             if st is None or "r" not in st:
                 raise Hazard(f"{who} @ 第 {cycle} 拍: RMSNorm 状态 {a['slot']} 未初始化")
             return nm.rms_apply(opnd[0], opnd[1], st["r"], a["scale"], fa, fo)
+        if fn == "gprod":                            # Engram 门控:逐元素乘积 -> E4M3
+            return nm.gate_prod(opnd[0], opnd[1], fa, fb)
+        if fn == "gate":                             # Σ 乘积(经全 1 矩阵求和并广播)-> 门 g 存进 slot
+            self.attn[(ch, a["slot"])] = {"g": nm.gate_val(opnd[0], a["ush"], a["scale"])}
+            return None
+        if fn == "gmul":
+            st = self.attn.get((ch, a["slot"]))
+            if st is None or "g" not in st:
+                raise Hazard(f"{who} @ 第 {cycle} 拍: Engram 门 {a['slot']} 未就绪")
+            return nm.gate_apply(opnd[0], st["g"], a["scale"], fa, fo)
         if fn == "conv":
             K = len(opnd) // 2
             fs = a["fs"]

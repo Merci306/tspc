@@ -43,6 +43,7 @@ PATCH = {
     "sattn": {"smax": {"scale": "scale_qk"}, "sexp": {"scale": "scale_qk"}, "anorm": {"scale": "scale_out"}},
     "moe": {"route": {"scale": "scale_gate"}, "requant": {"scale": "scale1"}, "requant_relu": {"scale": "scale1"},
             "gout": {"scale": "scale2"}},
+    "egate": {"gate": {"scale": "scale"}, "gmul": {"scale": "scale_out"}},
 }
 PATCHABLE = {k: {a for m in v.values() for a in m.values()} for k, v in PATCH.items()}
 

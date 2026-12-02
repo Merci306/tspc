@@ -699,11 +699,13 @@ def conv_apply(rows, wrows, sx: float, sw: float, so: float, silu: bool, fa: str
     return conv_out(conv_acc(None, rows, wrows, sx, sw, fa), so, silu, fo)
 
 
-def conv_window(n: int, K: int, parents=None) -> list:
-    """第 n 个新 token 的卷积窗口在 [hist(K-1 行) | x] 里的下标(从旧到新)。parents 给定时沿祖先链取,
-    祖先不够 K-1 个就用历史行补。"""
+def conv_window(n: int, K: int, parents=None, dil: int = 1) -> list:
+    """第 n 个新 token 的卷积窗口在 [hist((K-1)·dil 行) | x] 里的下标(从旧到新)。parents 给定时沿祖先链取,
+    祖先不够 K-1 个就用历史行补。dil:膨胀(Engram 的短卷积 = 最大 n-gram 长度),抽头间隔 dil 个位置。"""
     if parents is None:
-        return [n + t for t in range(K)]
+        return [n + t * dil for t in range(K)]
+    if dil != 1:
+        raise ValueError("树式投机解码的卷积暂不支持膨胀")
     path = [n]
     while len(path) < K and parents[path[-1]] >= 0:
         path.append(int(parents[path[-1]]))
@@ -711,11 +713,36 @@ def conv_window(n: int, K: int, parents=None) -> list:
     return [K - 1 - m + j for j in range(m)] + [K - 1 + p for p in reversed(path)]
 
 
-def conv1d(x, hist, w, sx, sw, so, silu, fa="i8", fo="i8", parents=None):
+def conv1d(x, hist, w, sx, sw, so, silu, fa="i8", fo="i8", parents=None, dil=1):
     xx = np.concatenate([np.asarray(hist), np.asarray(x)], 0)
     K = w.shape[0]
-    return np.stack([conv_apply([xx[i] for i in conv_window(n, K, parents)], [w[t] for t in range(K)], sx, sw, so, silu,
-                                fa, fo) for n in range(x.shape[0])])
+    return np.stack([conv_apply([xx[i] for i in conv_window(n, K, parents, dil)], [w[t] for t in range(K)], sx, sw, so,
+                                silu, fa, fo) for n in range(x.shape[0])])
+
+
+# ---------------- Engram 门控(DeepSeek V4.1 的 n-gram 条件记忆;语义见 tsp.engram_gate) ----------------
+def gate_prod(a, b, fa: str, fb: str) -> np.ndarray:
+    """逐元素乘积 a·b / SQ_SCALE 编码成 E4M3(之后经 MXM 全 1 矩阵求和,整数单位精确累加;同 FP8 的 RMSNorm)。"""
+    return encode(decode(a, fa) * decode(b, fb) / SQ_SCALE, SQ_FMT)
+
+
+def gate_val(units, ush: int, scale: float) -> np.ndarray:
+    """s = Σ 乘积(MXM 整数单位)· 2^-ush · SQ_SCALE · scale;g = σ(sign(s)·√max(|s|, 1e-6))(float32)。"""
+    s = np.asarray(units, np.float64) * 2.0 ** -ush * SQ_SCALE * scale
+    z = np.sign(s) * np.sqrt(np.maximum(np.abs(s), 1e-6))
+    return (1.0 / (1.0 + np.exp(-z))).astype(np.float32)
+
+
+def gate_apply(v, g, scale_out: float, fv: str, fo: str) -> np.ndarray:
+    """u = v · g · scale_out,编码成输出格式(g 是每个 token 一个的 float32)。"""
+    return encode(decode(v, fv) * (np.asarray(g, np.float32).astype(np.float64) * scale_out), fo)
+
+
+def engram_gate(k, h, v, scale: float, scale_out: float, fk: str, fh: str, fv: str, fo: str) -> np.ndarray:
+    """tsp.engram_gate 的参考实现:每个 token 一个门 g = σ(sgn·√|k·h·scale|),输出 v·g。"""
+    ush = UNIT_SHIFT[SQ_FMT]
+    units = (decode(gate_prod(k, h, fk, fh), SQ_FMT) * 2.0 ** ush).sum(axis=1)     # 整数,精确
+    return gate_apply(v, gate_val(units, ush, scale)[:, None], scale_out, fv, fo)
 
 
 def gdn(q, k, v, a, b, z, state, alog, dtb, w, H, KH, dk, dv, sc, fq="i8", fk="i8", fv="i8", fa="i8", fb="i8",

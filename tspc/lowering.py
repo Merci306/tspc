@@ -24,7 +24,7 @@ from xdsl.passes import ModulePass
 from xdsl.dialects.builtin import DenseArrayBase, f32, f64, i32
 
 from .dialect import (
-    ActivateOp, AddOp, AttentionOp, Conv1dOp, GdnOp, Install4Op, MatmulNvfp4Op, SparseAttentionOp, TopkIndexOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, MulOp, OutputOp, PermOp,
+    ActivateOp, AddOp, AttentionOp, Conv1dOp, EngramGateOp, GdnOp, Install4Op, MatmulNvfp4Op, SparseAttentionOp, TopkIndexOp, InstallOp, LutOp, MatvecOp, MatvecOutOp, MoeFfnOp, MulOp, OutputOp, PermOp,
     PreloadOp, ProgramOp, ReadIndOp, ReadOp, RecvOp, RequantOp, RequantPcOp, RmsNormOp, LayerNormOp, RmsROp, RequantROp, RmsNormHeadOp, RopeOp, RouteOp, SendOp, ShuffleOp,
     VxmOp, WriteOp, _i, _s, vec,
 )
@@ -227,6 +227,8 @@ def collect_nodes(f):
             nodes.append(Node("topk", o, [o.qi], o.res))
         elif isinstance(o, Conv1dOp):
             nodes.append(Node("conv", o, [o.x], o.res))
+        elif isinstance(o, EngramGateOp):
+            nodes.append(Node("egate", o, [o.k, o.h, o.v], o.res))
         elif isinstance(o, GdnOp):
             n = Node("gdn", o, [o.q, o.k, o.v, o.a, o.b, o.z], o.res)
             n.extra = [o.state_out]                 # 第二个结果:更新后的 float32 状态(原地更新,host 取回)
@@ -391,7 +393,7 @@ class _Lowerer:
                 act.prod = (lambda node, a_: lambda nt: node.local_owner(a_.lt(nt)))(n, act)
             elif n.kind == "matmul":
                 act.prod = (lambda node, a_: lambda nt: self.chip_plane(node, a_.lt(nt))[0])(n, act)
-            elif n.kind in (("moe", "attn", "sattn", "topk", "norm", "rope", "shuffle", "conv", "gdn")):
+            elif n.kind in (("moe", "attn", "sattn", "topk", "norm", "rope", "shuffle", "conv", "gdn", "egate")):
                 act.prod = (lambda c: lambda nt: c)(n.chips[0])
             else:
                 act.prod = (lambda node, a_: lambda tt: node.chips[a_.lt(tt) % len(node.chips)])(n, act)
@@ -523,7 +525,7 @@ class _Lowerer:
                     for tt in range(x.T):
                         for c in self.norm_replicas(n):
                             x.needs[(b, tt)].add((c, "W"))
-            if n.kind in ("conv", "gdn", "topk"):  # 激活输入都在西侧(gdn 的 q、k、a、b 经 SXM_W 广播)
+            if n.kind in ("conv", "gdn", "topk", "egate"):  # 激活输入都在西侧(gdn 的 q、k、a、b 经 SXM_W 广播)
                 for v in n.ins:
                     a = self.acts[v]
                     for b in range(a.B):
@@ -1392,15 +1394,20 @@ class _Lowerer:
 
     # ---------------- Gated DeltaNet 与短卷积 ----------------
     def lower_conv(self, n):
-        """因果深度卷积:输出第 b 行 = Σ_t xx[b+t]·w[t],xx = [hist(K-1 行) | x]。K 个输入行 + K 个权重行同拍进 VXM。"""
+        """因果深度卷积:输出第 b 行 = Σ_t xx[b+t·dil]·w[t],xx = [hist((K-1)·dil 行) | x]。
+        K 个输入行 + K 个权重行同拍进 VXM。"""
         V, c, op = self.V, n.chips[0], n.op
         pars = [int(v) for v in op.parents.get_values()] if op.parents is not None else None
+        dil = op.dilation.value.data if op.dilation is not None else 1
         x, out = self.acts[op.x], self.acts[n.res]
         K, C = _shape(op.w)
         T = cdiv(C, V)
+        Hn = (K - 1) * dil                              # 历史行数
+        if _shape(op.hist)[0] != Hn:
+            raise LoweringError(f"conv1d 的 hist 应有 (K-1)·dilation = {Hn} 行")
         hloc, wloc = {}, {}
         for tt in range(T):
-            for r in range(K - 1):
+            for r in range(Hn):
                 hloc[(r, tt)] = self.alloc.alloc(c, "W")
                 self.preload(c, *hloc[(r, tt)], self.names[op.hist], (r, tt))
             for r in range(K):
@@ -1412,8 +1419,8 @@ class _Lowerer:
         G = max(1, self.t.vxm_alus // 2)               # 一条 VXM 指令最多 G 个抽头(每个抽头 2 个 ALU)
         for b in range(out.B):
             for tt in range(out.T):
-                win = conv_window(b, K, pars)              # 树式时沿祖先链取窗口
-                rows = [hloc[(i, tt)] if i < K - 1 else x.loc[(c, "W", i - (K - 1), tt)] for i in win]
+                win = conv_window(b, K, pars, dil)         # 树式时沿祖先链取窗口
+                rows = [hloc[(i, tt)] if i < Hn else x.loc[(c, "W", i - Hn, tt)] for i in win]
 
                 def reads(t0, t1, rows=rows, tt=tt):
                     locs = self.distinct(c, rows[t0:t1] + [wloc[(t, tt)] for t in range(t0, t1)],
@@ -1432,6 +1439,43 @@ class _Lowerer:
                              alus=2 * G)
                 ins = reads(starts[-1], K)
                 self.deliver(lambda ins=ins, vs=vs: self.vxm(ins, "cfin", c, slot=vs, fa=fa, fo=fo, fs=fs, alus=len(ins)),
+                             out, b, tt, c)
+
+    def lower_egate(self, n):
+        """Engram 门控:每个 token 的 Σ k·h 同 FP8 RMSNorm 的 Σx² —— 逐元素乘积 / SQ_SCALE 编码成 E4M3,经 plane 0 的
+        全 1 矩阵求和(结果广播到所有 lane);g = σ(sgn·√|s|) 存进 VXM slot,再逐 tile 输出 v·g。整个算子在一颗芯片上。"""
+        t, V, op, c = self.t, self.V, n.op, n.chips[0]
+        k, h, v, out = self.acts[op.k], self.acts[op.h], self.acts[op.v], self.acts[n.res]
+        if any(a.x2 for a in (k, h, v, out)):
+            raise LoweringError("tsp.engram_gate 暂不支持 16 位激活")
+        fk, fh, fv, fo = fmt_of(op.k), fmt_of(op.h), fmt_of(op.v), fmt_of(n.res)
+        if "i8" in (fk, fh):
+            raise LoweringError("tsp.engram_gate 的 k、h 须为 FP8")
+        D, T = _shape(op.k)[1], k.T
+        if D * 448 * 2 ** UNIT_SHIFT[SQ_FMT] >= 2 ** 31:
+            raise LoweringError(f"tsp.engram_gate:D = {D} 时 MXM 的 int32 累加可能溢出")
+        sc, so = op.scale.value.data, op.scale_out.value.data
+        ones, used = [], set()
+        for _ in range(min(8, t.install_rows_per_cycle)):
+            s, a = self.alloc.alloc(c, "W", avoid=used)
+            used.add(s)
+            ones.append((s, a))
+            self.preload(c, s, a, "__ones__", (0, 0), xform="ones")
+        self.install_tile(c, 0, lambda r: ones[r % len(ones)])
+        vs = self.vslot
+        self.vslot += k.B
+        for b in range(k.B):
+            for tt in range(T):
+                rk, rh = self.read_tiles(c, b, tt, [k, h])
+                p = self.vxm([rk, rh], "gprod", c, fa=fk, fb=fh)
+                if tt < T - 1:
+                    self.emit(MatvecOp(p, 0, b, tt == 0, chip=c, fmt=SQ_FMT))
+                    continue
+                ms = self.emit(MatvecOutOp(p, 0, b, tt == 0, V, chip=c, fmt=SQ_FMT)).res
+                self.vxm([ms], "gate", c, result=False, slot=vs + b, scale=sc, ush=UNIT_SHIFT[SQ_FMT])
+            for tt in range(out.T):
+                (rv,) = self.read_tiles(c, b, tt, [v])
+                self.deliver(lambda rv=rv, b=b: self.vxm([rv], "gmul", c, slot=vs + b, scale=so, fa=fv, fo=_f(fo)),
                              out, b, tt, c)
 
     def bcast(self, c, srcs, lanes):

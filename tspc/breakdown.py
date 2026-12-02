@@ -14,7 +14,7 @@ UNIT_CAT = {"tsp.install": "装权重", "tsp.install4": "装权重", "tsp.activa
             "tsp.tload": "SXM", "tsp.temit": "SXM", "tsp.perm": "SXM"}
 OP_NAME = {"matmul": "矩阵乘", "attn": "注意力", "sattn": "稀疏注意力", "topk": "indexer", "norm": "RMSNorm", "rmsr": "RMSNorm(r)",
            "add": "残差加", "lut": "查表激活", "mul": "逐元素乘", "rope": "RoPE", "shuffle": "列重排", "moe": "MoE",
-           "gdn": "GatedDeltaNet", "conv": "短卷积"}
+           "gdn": "GatedDeltaNet", "conv": "短卷积", "egate": "Engram 门控"}
 WAIT = "等待(流水 / 横穿芯片 / 链路延迟)"
 
 

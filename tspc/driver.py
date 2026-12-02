@@ -18,7 +18,7 @@ from xdsl.parser import Parser
 from . import numerics as nm
 from .dialect import (TSP, AddOp, AttentionOp, LutOp, MoeFfnOp, MulOp, ProgramOp, RequantOp, RequantPcOp,
                       RmsNormOp, RopeOp, ShuffleOp, Conv1dOp, GdnOp, SparseAttentionOp, TopkIndexOp, MatmulNvfp4Op,
-                      LayerNormOp, RmsROp, RequantROp, RmsNormHeadOp)
+                      LayerNormOp, RmsROp, RequantROp, RmsNormHeadOp, EngramGateOp)
 from xdsl.dialects.builtin import Float32Type
 
 from .lowering import LowerToISA, fmt_of
@@ -342,7 +342,11 @@ def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
             env[o.res] = np.stack(rows)
         elif isinstance(o, Conv1dOp):
             env[o.res] = nm.conv1d(env[o.x], env[o.hist], env[o.w], o.scale_x.value.data, o.scale_w.value.data,
-                                   o.scale_out.value.data, o.silu is not None, F(o.x), F(o.res), parents=_parents(o))
+                                   o.scale_out.value.data, o.silu is not None, F(o.x), F(o.res), parents=_parents(o),
+                                   dil=o.dilation.value.data if o.dilation is not None else 1)
+        elif isinstance(o, EngramGateOp):
+            env[o.res] = nm.engram_gate(env[o.k], env[o.h], env[o.v], o.scale.value.data, o.scale_out.value.data,
+                                        F(o.k), F(o.h), F(o.v), F(o.res))
         elif isinstance(o, GdnOp):
             g = lambda x: getattr(o, x).value.data          # noqa: E731
             env[o.res], env[o.state_out] = nm.gdn(

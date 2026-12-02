@@ -45,6 +45,29 @@ class FfnSpec:
 
 
 @dataclass
+class EngramSpec:
+    """Engram(V4.1 的 n-gram 条件记忆,结构见 frontend_engram.py):大表放 host 内存,芯片上只有投影、门控、短卷积。"""
+    layers: tuple             # 带 Engram 的层号
+    rows: int                 # 每个 token 每层取几行 = (最大 n-gram - 1) · 哈希头数
+    hd: int                   # 每行的维度(host 上存 FP8,1 字节)
+    M: int                    # hyper-connection 路数(每路一个 W_K、一个门)
+    d: int
+    table_params: list        # 每层大表的参数量
+
+    @property
+    def E(self):
+        return self.rows * self.hd
+
+    @property
+    def onchip_params(self):  # 每层:W_V + M 个 W_K(norm、卷积权重可忽略)
+        return (1 + self.M) * self.E * self.d
+
+    @property
+    def bytes_per_token(self):   # 每个 token 每层从 host 送上芯片的字节数(FP8)
+        return self.E
+
+
+@dataclass
 class ModelSpec:
     name: str
     d: int
@@ -52,6 +75,7 @@ class ModelSpec:
     layers: list = field(default_factory=list)       # [(AttnSpec, FfnSpec)]
     notes: list = field(default_factory=list)
     host_params: float = 0.0                         # 放在 host 的查表参数(Engram / n-gram 嵌入)
+    engram: EngramSpec | None = None
 
     # ---------- 参数量 ----------
     def params(self):
@@ -69,10 +93,15 @@ class ModelSpec:
                 e = 3 * self.d * f.inter
                 tot += f.experts * e + 3 * self.d * f.shared_inter + self.d * f.experts
                 act += f.topk * e + 3 * self.d * f.shared_inter + self.d * f.experts
+        if self.engram is not None:                  # Engram 的片上投影(大表在 host,不计)
+            tot += len(self.engram.layers) * self.engram.onchip_params
+            act += len(self.engram.layers) * self.engram.onchip_params
         return tot, act
 
-    def layer_bytes(self, a, f, expert_bpw):
+    def layer_bytes(self, a, f, expert_bpw, l=None):
         b = sum(K * N // g for K, N, g in a.weights)
+        if self.engram is not None and l in self.engram.layers:
+            b += self.engram.onchip_params
         if f.kind == "dense":
             return b + 3 * self.d * f.inter
         return b + f.experts * 3 * self.d * f.inter * expert_bpw + 3 * self.d * f.shared_inter
@@ -80,7 +109,8 @@ class ModelSpec:
     def weight_bytes(self, expert_bpw=None):
         """片上权重字节:dense 部分 FP8(1 B/参数);专家按 expert_bpw(默认用配置里的格式)。"""
         return 2 * self.d * self.vocab + sum(
-            self.layer_bytes(a, f, f.expert_bpw if expert_bpw is None else expert_bpw) for a, f in self.layers)
+            self.layer_bytes(a, f, f.expert_bpw if expert_bpw is None else expert_bpw, l)
+            for l, (a, f) in enumerate(self.layers))
 
     def seq_bytes(self, ctx):
         """一条序列的 KV cache + 线性注意力状态(字节)。"""
@@ -165,7 +195,12 @@ def parse(c: dict, name: str = "") -> ModelSpec:
             m.notes.append(f"[近似] hyper-connection ×{c['hc_mult']}:残差流变宽,混合矩阵很小,计算忽略")
         if c.get("engram_num_embeddings"):
             m.host_params = sum(c["engram_num_embeddings"]) * c["engram_head_dim"]
-            m.notes.append(f"Engram 记忆约 {m.host_params / 1e9:.0f}B 参数,放 host 内存查表")
+            rows = (c["engram_max_ngram_size"] - 1) * c["engram_n_heads"]
+            m.engram = EngramSpec(tuple(c["engram_layer_ids"]), rows, c["engram_head_dim"], c.get("hc_mult", 1), d,
+                                  [n * c["engram_head_dim"] for n in c["engram_num_embeddings"]])
+            m.notes.append(f"Engram:第 {list(m.engram.layers)} 层;大表约 {m.host_params / 1e9:.0f}B 参数放 host 内存,"
+                           f"每 token 每层取 {rows} 行 × {m.engram.hd} 维(FP8 {m.engram.bytes_per_token / 1024:.0f} KB);"
+                           f"片上投影每层 {m.engram.onchip_params / 1e6:.0f}M 参数")
         if c.get("kv_source_layer_ids"):
             m.notes.append(f"跨层共享 KV:只有 {len(kv_src)} 层自己算 KV")
         if c.get("dspark_block_size"):
@@ -206,10 +241,30 @@ def parse(c: dict, name: str = "") -> ModelSpec:
 
 
 # ======================= 在 TSP 上估算 decode =======================
-def layer_chain(m: ModelSpec, t: Target, tp: int, ctx: int, batch: int = 1, expert_bpw=None):
-    """把一层拆成性能模型的 Layer 序列(与 perfmodel.decoder_layers 同一套计时)。"""
+def engram_core_cycles(t: Target, d: int, M: int, batch: int) -> float:
+    """Engram 投影之后的部分(每路:两个 RMSNorm → 门控 → RMSNorm → 膨胀短卷积 → 两个残差加)的周期数。
+    这些都是逐 token 的 VXM 运算 + 全 1 矩阵求和,M 路挤在 stage 第一颗芯片上排队;系数按周期级模拟拟合
+    (整块 − 只有投影的程序;TP = 8,d = 1280 ~ 5120,M = 1 ~ 4,N = 1 / 5 共 18 点,误差平均 2.8%、最大 9.4%;
+    见 examples/engram_v41.py --fit):固定约 1340 拍(链路一跳 + 各段流水延迟),每路约 420 拍,
+    每路每 tile 每 token 约 22 拍(几遍逐 tile 的 VXM / 求和)。"""
+    T = cdiv(d, t.vl)
+    return ENGRAM_FIT[0] + ENGRAM_FIT[1] * M + ENGRAM_FIT[2] * M * T * batch + ENGRAM_FIT[3] * T
+
+
+ENGRAM_FIT = (1339.4, 417.3, 21.7, 21.4)
+
+
+def layer_chain(m: ModelSpec, t: Target, tp: int, ctx: int, batch: int = 1, expert_bpw=None,
+                owners: list | None = None, engram: bool = True):
+    """把一层拆成性能模型的 Layer 序列(与 perfmodel.decoder_layers 同一套计时)。
+    owners 不为 None 时,依次记下每一段属于第几层(lm_head 记为 L);engram = False 时不含 Engram 的片上计算。"""
     chain = []
-    for a, f in m.layers:
+    for l, (a, f) in enumerate(m.layers):
+        start = len(chain)
+        eg = m.engram
+        if engram and eg is not None and l in eg.layers:     # Engram 在本层注意力之前,结果加回残差流
+            chain.append(Layer(eg.E, (1 + eg.M) * eg.d, batch, "engram k/v"))
+            chain.append(Layer(0, eg.M * eg.d, batch, "engram core", fixed=engram_core_cycles(t, eg.d, eg.M, batch)))
         for K, N, g in a.weights:
             chain.append(Layer(K, N, batch, a.kind, groups=g))
         if a.kind == "gdn":
@@ -243,33 +298,65 @@ def layer_chain(m: ModelSpec, t: Target, tp: int, ctx: int, batch: int = 1, expe
                       Layer(f.inter * Ue, int(f.d * bpw) * Ue, bpe, "experts down", groups=Ue)]
             if f.shared_inter:
                 chain += [Layer(f.d, 2 * f.shared_inter, batch, "shared"), Layer(f.shared_inter, f.d, batch, "shared down")]
+        if owners is not None:
+            owners.extend([l] * (len(chain) - start))
     chain.append(Layer(m.d, m.vocab, batch, "lm_head"))
+    if owners is not None:
+        owners.append(len(m.layers))
     return chain
 
 
-def estimate(m: ModelSpec, t: Target = Target(), ctx: int = 8192, tp: int = 8, batch: int = 1, expert_bpw=None):
+def estimate(m: ModelSpec, t: Target = Target(), ctx: int = 8192, tp: int = 8, batch: int = 1, expert_bpw=None,
+             host_us: float = 5.0, host_gbps: float = 25.0):
     """返回 dict:参数、片上权重、每序列 KV/状态、所需芯片、decode 速度。
     tp:每个 stage 的最少芯片数;若单层放不下,自动加宽(对 MoE 层相当于专家并行)。
-    expert_bpw:专家权重每参数字节数(None = 按配置;1.0 = FP8;0.53 = FP4 含块 scale)。"""
+    expert_bpw:专家权重每参数字节数(None = 按配置;1.0 = FP8;0.53 = FP4 含块 scale)。
+    带 Engram 时另算 host 取数能否藏住(结果里的 "engram"):
+      host_us   [假设] host 端一次取数的固定延迟(哈希 + 主存随机读 24 行 + PCIe DMA 启动),比送 embedding 多出的部分
+      host_gbps [假设] host → 芯片的带宽(PCIe Gen4 x16 的有效值)
+      窗口 = 本步开始(新 token 确定、embedding 送出)到该层 Engram 开始的时间;取数时间超出窗口的部分才真正拖慢 decode。"""
     tot, act = m.params()
     wb = m.weight_bytes(expert_bpw)
     seq = m.seq_bytes(ctx)
     per_chip = t.sram_bytes * 0.9
-    biggest = max(m.layer_bytes(a, f, f.expert_bpw if expert_bpw is None else expert_bpw) + a.kv_bytes_per_token * ctx
-                  + a.state_bytes for a, f in m.layers)
+    biggest = max(m.layer_bytes(a, f, f.expert_bpw if expert_bpw is None else expert_bpw, l) + a.kv_bytes_per_token * ctx
+                  + a.state_bytes for l, (a, f) in enumerate(m.layers))
     tp = max(tp, 8 * math.ceil(biggest / per_chip / 8))
     chips_min = math.ceil((wb + seq) / per_chip)
     stages = max(1, math.ceil(chips_min / tp))
     chips = stages * tp
     L = len(m.layers)
-    chain = layer_chain(m, t, tp, ctx, batch, expert_bpw)
-    per_layer = (len(chain) - 1) / L
-    stage_of = lambda i: min(int(i // (per_layer * math.ceil(L / stages))), stages - 1)    # noqa: E731
-    cyc = chain_cycles(chain, t, chips, tp, stage_of)
+    lps = math.ceil(L / stages)
+
+    def run_chain(engram):
+        owners = []
+        chain = layer_chain(m, t, tp, ctx, batch, expert_bpw, owners, engram)
+        stage_of = lambda i: min(owners[i] // lps, stages - 1)      # noqa: E731
+        return chain, owners, stage_of, chain_cycles(chain, t, chips, tp, stage_of)
+
+    chain, owners, stage_of, cyc = run_chain(True)
     us = t.cycles_to_us(cyc)
-    return {"name": m.name, "total_B": tot / 1e9, "active_B": act / 1e9, "weights_GB": wb / 1e9,
-            "seq_MB": seq / 1e6, "host_B": m.host_params / 1e9, "chips": chips, "stages": stages, "tp": tp,
-            "us_per_token": us, "tok_s": 1e6 / us, "notes": m.notes}
+    res = {"name": m.name, "total_B": tot / 1e9, "active_B": act / 1e9, "weights_GB": wb / 1e9,
+           "seq_MB": seq / 1e6, "host_B": m.host_params / 1e9, "chips": chips, "stages": stages, "tp": tp,
+           "us_per_token": us, "tok_s": 1e6 / us, "notes": m.notes}
+    eg = m.engram
+    if eg is not None:
+        us0 = t.cycles_to_us(run_chain(False)[3])
+        layers, stall = [], 0.0
+        for l in eg.layers:
+            i = next(j for j, ly in enumerate(chain) if ly.name == "engram k/v" and owners[j] == l)
+            win = t.cycles_to_us(chain_cycles(chain[:i], t, chips, tp, stage_of)) if i else 0.0
+            fetch = host_us + batch * eg.bytes_per_token / (host_gbps * 1e3)
+            stall += max(0.0, fetch - win)
+            layers.append({"layer": l, "window_us": win, "fetch_us": fetch, "stall_us": max(0.0, fetch - win)})
+        table_bytes = sum(eg.table_params)                     # FP8:1 字节 / 参数
+        res["us_per_token"] = us + stall
+        res["tok_s"] = 1e6 / res["us_per_token"]
+        res["engram"] = {"layers": layers, "onchip_us": us - us0, "stall_us": stall,
+                         "bytes_per_token": len(eg.layers) * eg.bytes_per_token,
+                         "host_GBps_needed": len(eg.layers) * eg.bytes_per_token * batch / res["us_per_token"] / 1e3,
+                         "table_GB": table_bytes / 1e9, "table_chips_if_onchip": math.ceil(table_bytes / per_chip)}
+    return res
 
 
 def load(path: str, name: str = "") -> ModelSpec:
