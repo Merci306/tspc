@@ -3416,6 +3416,748 @@ $$\text{tok/s} \le \frac{BW}{\text{active\_bytes} + \text{KV\_bytes}}$$
 **对静态调度类芯片的影响**：Symatics 这类芯片主打 MoE、长上下文和静态调度，而现在的主流结构对静态调度并不友好。DSA 和 CSA 的 top-k gather 是数据依赖的，MoE 路由是数据依赖的，Engram 的 hash 寻址虽然确定，但需要从 host 预取。真正适合编译期确定调度的部分是线性 attention（KDA/GDN）和 SWA，因为它们的访存模式是固定的。
 
 **新 kernel 热点**：FP4 KV 的在线反量化 attention、top-k gather attention、chunked gated delta rule、Mega-mHC 式的残差融合，都适合用 CuTeDSL 来实现。
+# 大模型推理模拟面试复盘
+
+> 11 道面试题 + 3 个延伸问题，附参考答案、公式、常见错误与复盘建议。
+
+## 目录
+
+| # | 题目 | 核心考点 |
+|---|---|---|
+| 1 | Prefill vs Decode | 算术强度、算力 / 访存瓶颈 |
+| 2 | KV cache 原理与大小 | 显存估算公式 |
+| 3 | GQA 与 PagedAttention | 结构层 vs 系统层省显存 |
+| 4 | W4A16 量化 | 访存加速 vs 算力加速 |
+| 5 | FlashAttention | tiling、online softmax、融合 |
+| 6 | 投机解码 | draft-verify、拒绝采样 |
+| 7 | NCU 分析 GEMV | Memory SOL、Roofline |
+| 8 | Continuous batching | iteration-level 调度 |
+| 9 | 张量并行 | 列切 / 行切、all-reduce 次数 |
+| 10 | RMSNorm | 公式、CUDA kernel 设计 |
+| 11 | TTFT 与 TPOT | 指标定义、线上排查 |
+| A | NCU：elementwise vs GEMM vs GEMV | 不同瓶颈看不同指标 |
+| B | 推理 profile Top 5 kernel | Prefill / Decode 对比 |
+| C | SwiGLU 的 gate / up / down | MLP 结构与融合 |
+
+---
+
+## 1. Prefill 和 Decode 的计算特性
+
+**题目**：两个阶段在计算特性上有什么区别？瓶颈分别是算力还是访存？为什么？
+
+| | Prefill | Decode |
+|---|---|---|
+| 一次处理 | 整段 prompt，S 个 token | 每个请求 1 个 token |
+| 主要算子 | GEMM（M = B·S） | GEMV / 小 M GEMM（M = B） |
+| 算术强度 | 高 | 低，约等于 batch |
+| 瓶颈 | **算力** | **访存**（读整份权重 + KV cache） |
+| 对应指标 | TTFT | TPOT |
+
+**算术强度**（FP16，GEMM 尺寸 M×K 乘 K×N）：
+
+$$
+AI = \frac{2MNK}{2(MK + KN + MN)} \approx M \quad (M \ll K, N)
+$$
+
+- Decode 时 M = batch，AI ≈ B FLOP/Byte，远低于 GPU 的 ridge point（峰值算力 / 峰值带宽，一般几百）。
+- batch 增大，AI 线性上升，所以服务端用 continuous batching 提高吞吐。
+
+> **常见错误**：把 prefill 说成访存瓶颈。第一反应要稳。
+
+---
+
+## 2. KV cache 原理与显存估算
+
+**题目**：KV cache 为什么能加速？32 层、hidden 4096、FP16、无 GQA、序列 4096，单请求 KV cache 多大？
+
+**通用公式**：
+
+$$
+\text{KV bytes} = 2 \times L \times n_{kv\_heads} \times d_{head} \times S \times B \times \text{bytes}
+$$
+
+无 GQA 时 \(n_{kv\_heads} \times d_{head} = \text{hidden}\)：
+
+$$
+2 \times 32 \times 4096 \times 4096 \times 2\,\text{B} = 2^{31}\,\text{B} = 2\,\text{GiB}
+$$
+
+（两个 4096 分别是 hidden 和序列长度。）
+
+**为什么能加速**：
+
+- 自回归生成时，历史 token 的 K、V 不变，缓存起来就不用重算。
+- 每步 decode 只算新 token 的 QKV，用新 Q 和缓存的 K、V 做 attention。
+- 每步计算量从 O(n²) 降到 O(n)（相对序列长度）。
+- 代价：显存占用，且读 KV cache 是 decode 访存瓶颈的主要来源之一。
+
+> **常见错误**：只说"提前算好、快速取出"，太笼统。要讲到"历史 K、V 不变、避免重算"。
+
+---
+
+## 3. GQA 与 PagedAttention
+
+**题目**：改成 GQA（32 个 query head，8 个 KV head），KV cache 多大？PagedAttention 解决什么问题，和 GQA 思路有何不同？
+
+**GQA 计算**：KV cache 只与 KV head 数有关，与 query head 无关。
+
+$$
+2\,\text{GiB} \times \frac{8}{32} = 512\,\text{MiB}
+$$
+
+**PagedAttention**：
+
+- 解决的是**显存碎片和预留浪费**，不是让 KV cache 本身变小。
+- 旧做法：每个请求按最大长度预留连续显存，内部 + 外部碎片浪费可达 60%–80%。
+- 做法：借鉴 OS 分页，KV cache 切成固定大小 block，用 block table 映射逻辑块到物理块，按需分配；支持前缀共享（copy-on-write）。
+
+| | GQA / MQA | PagedAttention |
+|---|---|---|
+| 层面 | 模型结构 | 推理系统 / 显存管理 |
+| 省什么 | 每个 token 要存的数据量 | 碎片和预留浪费 |
+| 效果 | KV cache 按 KV head 比例缩小 | 显存利用率接近 100%，batch 开得更大 |
+| 是否需要重训 | 是（或 uptraining） | 否 |
+
+> **常见错误**：GQA 用乘法算；把 PagedAttention 说成"解决 HBM 容量不够"。
+
+---
+
+## 4. W4A16 量化的加速原理
+
+**题目**：W4A16 为什么能在 decode 加速？为什么 prefill 或大 batch 时效果变差？
+
+**Decode 加速**：
+
+- Decode 是访存瓶颈，耗时 ≈ 读权重字节数 / 带宽。
+- 权重 16 bit → 4 bit（加上 group scale，约 4.1–4.25 bit），每 token 读权重量约降 4 倍，接近按带宽成比例加速。
+- 关键是**每步读的字节少了**，不是"显存占得少"。
+
+**Prefill / 大 batch 变差**：
+
+- 瓶颈从访存变成算力。
+- 权重需反量化回 FP16，在 FP16 Tensor Core 上计算，算力上限不变。
+- 多了反量化开销，有时甚至比 FP16 慢。
+
+**为什么 W8A8 / FP8 能真正提高算力**：
+
+- 两个操作数都是低精度，直接用 INT8 / FP8 Tensor Core 做 MMA，无需反量化。
+- 同一 GPU 上 INT8 / FP8 Tensor Core 峰值一般是 FP16 的 2 倍。
+- 累加用 INT32 / FP32，epilogue 中做一次 scale。
+
+| 硬件 | 架构 | INT8 | FP8 | FP4 |
+|---|---|---|---|---|
+| Jetson Orin | Ampere SM87 | ✓ | ✗ | ✗ |
+| Jetson Thor | Blackwell | ✓ | ✓ | ✓ |
+
+| 方案 | 适合场景 | 加速来源 |
+|---|---|---|
+| W4A16 / W8A16 | 小 batch decode | 减少访存 |
+| W8A8 / FP8 | prefill、大 batch | 低精度 Tensor Core 算力翻倍 + 减少访存 |
+
+> **常见错误**：把 prefill 变差归因于"超过 HBM 容量"。真正原因是瓶颈变成算力 + 反量化开销。
+
+---
+
+## 5. FlashAttention
+
+**题目**：FlashAttention 为什么能加速？减少计算还是访存？怎么做到的？
+
+**答**：减少**访存**。计算量没少，反向还因重计算略有增加。
+
+三个关键点：
+
+1. **不把 N×N 注意力矩阵写回 HBM**。标准实现把 \(S = QK^T\)、\(P = \text{softmax}(S)\) 完整写回 HBM 再读，访存 O(N²)。
+2. **Tiling + online softmax**。Q、K、V 分块放进 SRAM，逐块计算，用 running max / running sum 增量修正。
+3. **算子融合**。matmul、softmax、乘 V 在一个 kernel 内完成。
+
+**Online softmax 递推**（处理第 j 个 K/V 块）：
+
+$$
+m^{(j)} = \max\!\left(m^{(j-1)},\ \text{rowmax}(S_j)\right)
+$$
+
+$$
+\ell^{(j)} = e^{m^{(j-1)} - m^{(j)}}\,\ell^{(j-1)} + \text{rowsum}\!\left(e^{S_j - m^{(j)}}\right)
+$$
+
+$$
+O^{(j)} = e^{m^{(j-1)} - m^{(j)}}\,O^{(j-1)} + e^{S_j - m^{(j)}}\,V_j
+$$
+
+最终 \(O = O^{(last)} / \ell^{(last)}\)。
+
+**HBM 访问量**（d 为 head dim，M 为 SRAM 大小）：
+
+| 实现 | HBM 访问 |
+|---|---|
+| 标准 attention | \(O(Nd + N^2)\) |
+| FlashAttention | \(O(N^2 d^2 / M)\) |
+
+**加分项**：FlashAttention 3 在 Hopper 上用 TMA + warp specialization 做 producer / consumer 流水，以及 softmax 与 GEMM 重叠，但这是进一步优化，不是本质。
+
+> **常见错误**：只说"放进 SRAM、流水线掩盖延迟"，没讲出 N×N 矩阵不落 HBM 和 online softmax。
+
+---
+
+## 6. 投机解码（Speculative Decoding）
+
+**题目**：原理是什么？为什么不改变输出分布？什么时候反而变慢？
+
+**原理**：
+
+1. 小的 draft 模型自回归猜 k 个 token。
+2. 大模型一次 forward 并行验证 k 个 token。
+3. Decode 是访存瓶颈，验证 k 个 token 和生成 1 个耗时接近，一次接受多个就赚了。
+
+**分布不变（拒绝采样）**：设大模型概率 p，draft 概率 q。
+
+- 对 draft token x，以 \(\min\!\left(1,\ \frac{p(x)}{q(x)}\right)\) 接受。
+- 拒绝时从修正分布采样：
+
+$$
+p'(x) = \frac{\max\big(0,\ p(x) - q(x)\big)}{\sum_x \max\big(0,\ p(x) - q(x)\big)}
+$$
+
+- 数学上严格保证输出分布与大模型一致。
+
+**期望加速**（单 token 接受率 α，猜 k 个）：
+
+$$
+\mathbb{E}[\text{每次验证产出 token 数}] = \frac{1 - \alpha^{k+1}}{1 - \alpha}
+$$
+
+**何时变慢**：
+
+| 情况 | 原因 |
+|---|---|
+| 接受率低 | draft 猜不准，验证白做 |
+| draft 太慢 | draft 开销吃掉收益 |
+| batch 很大 | 大模型已是算力瓶颈，并行验证不再"免费" |
+
+**常见变体**：独立 draft 模型、Medusa（多 head）、EAGLE（特征层 draft）、n-gram / prompt lookup。
+
+> **常见错误**：和"选 head / head pruning"混淆。
+
+---
+
+## 7. NCU 分析 decode GEMV
+
+**题目**：profile 一个 decode GEMV kernel 主要看哪些指标？怎么判断优化到位？
+
+| 指标 | 关注点 |
+|---|---|
+| Memory SOL / DRAM throughput | 占峰值 80%–90% 以上基本到位 |
+| Compute SOL | 低是正常的，不用追 |
+| Roofline | 确认落在访存斜线上 |
+| Sectors per request | 访存是否合并，是否 128 bit 向量化加载 |
+| Warp stall reason | long scoreboard 为主 → 在等访存，增加每线程在飞的加载数或提高 occupancy |
+
+> **常见错误**：说看 compute 占用率。GEMV 是访存瓶颈，应看带宽利用率。
+
+---
+
+## 8. Continuous batching vs Static batching
+
+**题目**：两者区别？为什么能大幅提高吞吐？
+
+| | Static batching | Continuous batching |
+|---|---|---|
+| 调度粒度 | request-level | **iteration-level**（in-flight batching） |
+| 短请求结束后 | 空位 padding，陪最长请求跑完 | 立即退出 |
+| 新请求加入 | 等整个 batch 结束 | 下一个 decode step 立即补入 |
+| GPU 利用率 | 低 | batch 始终满载 |
+
+**吞吐提升原因**：decode 是访存瓶颈，读一次权重服务的请求越多越划算；batch 保持满载，单位权重读取收益最大。配合 PagedAttention 按需分配，batch 还能开更大。
+
+> **常见错误**：把 continuous batching 说成"到时间自动填空数据"，恰好说反。
+
+---
+
+## 9. 张量并行（Tensor Parallelism）
+
+**题目**：Transformer 层内如何切 MLP？一层几次 all-reduce？为什么 Jetson 上基本用不到？
+
+**Megatron 切法**（MLP：\(Y = \text{act}(XW_1)W_2\)）：
+
+| 层 | 切法 | 通信 |
+|---|---|---|
+| \(W_1\)（up / gate） | **按列切**，每卡得到部分输出 | 无，激活可各自算 |
+| \(W_2\)（down） | **按行切**，每卡得到部分和 | 1 次 all-reduce |
+
+- MLP 前向：1 次 all-reduce
+- Attention（按 head 切 QKV，O 投影按行切）：1 次 all-reduce
+- **整层前向：2 次**（反向也是 2 次）
+
+**Jetson 用不上的原因**：
+
+1. **只有一颗 GPU**，没有可切的对象。
+2. CPU / GPU 共享 LPDDR 统一内存：Thor 128 GB，Orin 最高 64 GB，量化后模型一般放得下。
+3. 多个 Jetson 互联只有以太网 / PCIe，没有 NVLink，每层 2 次 all-reduce 的通信开销远超收益。
+4. 边缘端提速主要靠量化、投机解码、算子融合、CUDA Graph。
+
+> **常见错误**：行列说混；把原因说成"数据量不够大"。
+
+---
+
+## 10. RMSNorm
+
+**题目**：RMSNorm 和 LayerNorm 区别？为什么大模型用 RMSNorm？CUDA kernel 怎么设计？
+
+**公式**（对每个 token，在 hidden 维度 d 上归一化）：
+
+$$
+\text{LayerNorm}(x) = \frac{x - \mu}{\sqrt{\sigma^2 + \epsilon}} \odot \gamma + \beta
+$$
+
+$$
+\text{RMSNorm}(x) = \frac{x}{\sqrt{\frac{1}{d}\sum_i x_i^2 + \epsilon}} \odot \gamma
+$$
+
+| | LayerNorm | RMSNorm |
+|---|---|---|
+| 减均值 | ✓ | ✗ |
+| 规约次数 | 2（均值、方差；或 Welford 一次） | 1（平方和） |
+| 参数 | γ、β | γ |
+| 效果 | 基准 | 基本持平，起作用的主要是缩放 |
+
+> LayerNorm 的 "Layer" 指跨特征维度，不是"按层"；对比 BatchNorm 是跨 batch。
+
+**Kernel 设计**：
+
+- 并行：一个 block（或一个 warp）处理一行 token
+- 加载：128 bit 向量化（8 × FP16），数据留在寄存器，**只读一次 HBM**
+- 规约：FP32 累加平方和，warp 内 shuffle，跨 warp 用 shared memory
+- 计算：`rsqrtf` 求倒数，乘 γ 写回
+- 融合加分项：residual add、输出 FP8 / INT8 量化结果给下一个 GEMM
+
+```cuda
+#include <cuda_fp16.h>
+
+// 每个 block 处理一行；HIDDEN 编译期常量，数据全程留在寄存器
+template <int HIDDEN, int BLOCK>
+__global__ void rmsnorm_fp16(const half* __restrict__ x,
+                             const half* __restrict__ gamma,
+                             half* __restrict__ y,
+                             float eps) {
+    static_assert(HIDDEN % (8 * BLOCK) == 0, "HIDDEN must be divisible by 8*BLOCK");
+    static_assert(BLOCK % 32 == 0 && BLOCK <= 1024, "bad BLOCK");
+    constexpr int VPT = HIDDEN / 8 / BLOCK;   // 每线程 uint4 个数
+    constexpr int NWARP = BLOCK / 32;
+
+    const size_t base = (size_t)blockIdx.x * HIDDEN;
+    const uint4* xv = reinterpret_cast<const uint4*>(x + base);
+    const uint4* gv = reinterpret_cast<const uint4*>(gamma);
+    uint4*       yv = reinterpret_cast<uint4*>(y + base);
+
+    // 1. 向量化加载 + 平方和
+    uint4 reg[VPT];
+    float sum = 0.f;
+    #pragma unroll
+    for (int i = 0; i < VPT; ++i) {
+        reg[i] = xv[threadIdx.x + i * BLOCK];
+        const half2* h = reinterpret_cast<const half2*>(&reg[i]);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __half22float2(h[j]);
+            sum += f.x * f.x + f.y * f.y;
+        }
+    }
+
+    // 2. block 规约：warp shuffle + shared memory
+    __shared__ float smem[NWARP];
+    __shared__ float s_inv;
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        sum += __shfl_xor_sync(0xffffffff, sum, off);
+    if (lane == 0) smem[wid] = sum;
+    __syncthreads();
+    if (wid == 0) {
+        sum = (lane < NWARP) ? smem[lane] : 0.f;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            sum += __shfl_xor_sync(0xffffffff, sum, off);
+        if (lane == 0) s_inv = rsqrtf(sum / HIDDEN + eps);
+    }
+    __syncthreads();
+    const float inv = s_inv;
+
+    // 3. 归一化 × gamma，向量化写回
+    #pragma unroll
+    for (int i = 0; i < VPT; ++i) {
+        const int idx = threadIdx.x + i * BLOCK;
+        uint4 g = gv[idx];
+        const half2* xh = reinterpret_cast<const half2*>(&reg[i]);
+        const half2* gh = reinterpret_cast<const half2*>(&g);
+        uint4 out;
+        half2* oh = reinterpret_cast<half2*>(&out);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 a = __half22float2(xh[j]);
+            float2 b = __half22float2(gh[j]);
+            oh[j] = __floats2half2_rn(a.x * inv * b.x, a.y * inv * b.y);
+        }
+        yv[idx] = out;
+    }
+}
+
+// 启动示例：hidden = 4096，每个 token 一个 block
+// rmsnorm_fp16<4096, 256><<<num_tokens, 256>>>(x, gamma, y, 1e-6f);
+```
+
+---
+
+## 11. TTFT 与 TPOT
+
+**题目**：TTFT、TPOT 是什么？受哪个阶段影响？TTFT 突然变高怎么排查？
+
+| 指标 | 全称 | 定义 | 主要影响因素 |
+|---|---|---|---|
+| TTFT | Time To First Token | 请求到达 → 第一个 token | 排队 + **prefill** |
+| TPOT | Time Per Output Token | 后续 token 平均间隔 | **decode**（带宽、batch） |
+
+$$
+\text{E2E latency} \approx \text{TTFT} + \text{TPOT} \times (N_{out} - 1)
+$$
+
+**TTFT 突然变高的排查**：
+
+| 方向 | 现象 / 原因 | 对策 |
+|---|---|---|
+| 排队 | QPS 上升、KV cache 不够，新请求进不来 | 扩容、限流、KV 量化 |
+| 长 prompt | 输入长度分布变化，attention 近似平方增长 | 限制长度、chunked prefill |
+| prefill 被 decode 挤占 | continuous batching 中 decode 请求过多 | chunked prefill、PD 分离 |
+| 前缀缓存失效 | prefix caching 命中率下降 | 检查 system prompt 是否变化、缓存淘汰策略 |
+| 抢占 / 换出 | 显存紧张，请求被 preempt 后重算 | 调整调度、预留显存 |
+
+**排查顺序**：拆分排队时间与 prefill 计算时间 → 看输入长度与缓存命中率 → 看调度策略。
+
+---
+
+## 附录 A：NCU 分析 elementwise / GEMV / GEMM
+
+| | Elementwise | GEMV（decode） | GEMM（prefill） |
+|---|---|---|---|
+| 瓶颈 | 纯访存 | 访存 | 算力 |
+| 核心指标 | DRAM throughput 占峰值 | Memory SOL、DRAM 带宽利用率 | Compute SOL、Tensor pipe 利用率 |
+| 达标线 | 85%–90%+ | 80%–90%+ | Tensor Core 尽量打满 |
+| 访存检查 | 合并、128 bit 向量化 | sectors per request、向量化 | shared memory bank conflict、ldmatrix / swizzle、L2 命中与 tile reuse |
+| Stall | 一般不是重点 | long scoreboard → 增加在飞加载 | long scoreboard / barrier / mio throttle → 加深 multistage pipeline（cp.async、TMA、warp specialization） |
+| 其他 | grid 填满 SM、小 tensor 的 tail effect | Roofline 确认在斜线上 | occupancy、寄存器溢出、wave quantization（tile 数为 SM 数整数倍） |
+| 最大优化空间 | **融合**进前后 GEMM epilogue | 量化减字节、batch | 流水线掩盖访存 |
+
+**一句话**：elementwise 追求带宽打满，再靠融合消灭它；GEMM 追求 Tensor Core 打满，靠流水线掩盖访存。
+
+---
+
+## 附录 B：推理 profile 耗时 Top 5 kernel
+
+| 排名 | Prefill（算力瓶颈） | Decode（访存瓶颈） |
+|---|---|---|
+| 1 | MLP GEMM（gate / up / down），常占 50%+ | MLP GEMV / 小 M GEMM |
+| 2 | Attention（FlashAttention），长序列占比快速上升 | QKV、O 投影 GEMV |
+| 3 | QKV、O 投影 GEMM | Decode attention / PagedAttention（长上下文可冲第一） |
+| 4 | RMSNorm（常融合 residual add） | RMSNorm、SiLU×、RoPE 等 elementwise（单个快，次数多） |
+| 5 | SiLU×、RoPE 等 elementwise | 采样（softmax、top-k / top-p）+ lm_head 大词表 GEMV |
+
+**可能冲进前五的**：
+
+- 张量并行时的 **all-reduce**
+- 量化模型中未融合的**反量化 / 激活量化** kernel
+- 小 batch decode 的 **kernel launch 开销** → 用 CUDA Graph
+
+**一句话**：GEMM 永远是大头，长上下文时 attention 追上来，elementwise 靠融合解决。
+
+---
+
+## 附录 C：SwiGLU 中的 gate / up / down
+
+$$
+\text{MLP}(x) = W_{down}\Big(\text{SiLU}(W_{gate}\,x) \odot (W_{up}\,x)\Big), \quad \text{SiLU}(z) = z \cdot \sigma(z)
+$$
+
+以 LLaMA-7B 为例（hidden 4096，intermediate 11008）：
+
+| 投影 | 形状 | 作用 |
+|---|---|---|
+| gate_proj | 4096 → 11008 | 过 SiLU，作为"门" |
+| up_proj | 4096 → 11008 | 不过激活，与 gate 结果逐元素相乘 |
+| down_proj | 11008 → 4096 | 投影回 hidden |
+
+- 传统 MLP 只有 up + 激活 + down 两个线性层。
+- SwiGLU 多一个 gate，为保持参数量，中间维度从 4d 缩到约 \(\frac{8}{3}d\)。
+
+**工程优化**：gate 和 up 输入都是 x，权重拼成 4096 × 22016 的一个 GEMM，SiLU 和逐元素乘融合进 epilogue。所以 profile 里常只看到两个 MLP GEMM。
+
+```python
+import torch
+import torch.nn.functional as F
+
+def swiglu_mlp_fused(x, w_gate_up, w_down):
+    # x: [T, 4096], w_gate_up: [4096, 2*11008], w_down: [11008, 4096]
+    gu = x @ w_gate_up                 # 一个 GEMM 同时算 gate 和 up
+    gate, up = gu.chunk(2, dim=-1)
+    return (F.silu(gate) * up) @ w_down
+```
+
+---
+
+## 复盘总结
+
+| 题目 | 表现 | 要补的点 |
+|---|---|---|
+| Prefill / Decode | 一开始说反，后改对 | 第一反应要稳；补 batch 对算术强度的影响 |
+| KV cache | 公式对 | 原理讲到"历史 K、V 不变，避免重算" |
+| GQA / Paged | GQA 算错，Paged 说偏 | GQA 按 KV head 比例缩小；Paged 解决碎片而非容量 |
+| W4A16 | 一半对 | Prefill 不加速 = 算力瓶颈 + 反量化开销 |
+| FlashAttention | 方向对 | N×N 不落 HBM、tiling + online softmax、算子融合 |
+| 投机解码 | 概念混淆 | draft 猜、大模型并行验证、拒绝采样保分布 |
+| NCU GEMV | 基本对 | 看 DRAM 带宽利用率和 Roofline |
+| Continuous batching | 说反 | iteration-level 调度，不做 padding |
+| 张量并行 | 基本对 | 先列后行别说混；Jetson 只有一颗 GPU |
+| RMSNorm | 不熟 | 不减均值、无 β；kernel 单次读 + 规约 + 融合 |
+| TTFT / TPOT | 不熟 | 定义、公式、排查顺序 |
+
+**重点复习**：投机解码、PagedAttention、continuous batching、RMSNorm、TTFT / TPOT。
+
+**答题框架**：先说结论 → 再说原因（瓶颈是什么、省的是什么）→ 最后讲 trade-off 和适用场景。
+
+# 分布式训练参考答案
+
+## 3. DP、TP、PP 分别解决什么问题，怎么组合
+
+| | 数据并行 DP | 张量并行 TP | 流水线并行 PP |
+|---|---|---|---|
+| 切什么 | 数据，每卡一份完整模型 | 层内矩阵（按列或行） | 按层切成多个 stage |
+| 解决的问题 | 吞吐和数据量 | 单层太大、单卡放不下 | 模型太深、总参数放不下 |
+| 通信 | 每步一次梯度 all-reduce | 每层前向 2 次、反向 2 次 all-reduce | stage 之间点对点传激活 |
+| 通信量和频率 | 量大，频率低，能和反向重叠 | 量中等，**频率极高**，在关键路径上 | 量小 |
+| 对互联的要求 | 跨节点可以 | 必须用 NVLink，一般限节点内 | 跨节点可以 |
+| 主要代价 | 不省显存（ZeRO 除外） | 通信多，TP 规模一般不超过 8 | 流水线气泡 |
+
+**PP 的气泡比例**（p 个 stage，m 个 micro-batch，1F1B 调度）：
+
+$$
+\text{bubble} = \frac{p-1}{m+p-1}
+$$
+
+m 远大于 p 时气泡就小了。Interleaved 1F1B 每卡放 v 个虚拟 stage，气泡还能再降到大约 1/v。
+
+**按规模组合**，总卡数 = TP × PP × DP：
+
+| 模型规模 | 常见组合 |
+|---|---|
+| 1B 以下 | DDP |
+| 1B 到 10B | FSDP 或 ZeRO-2/3 |
+| 10B 到 70B | 节点内 TP=8，外层 DP 加 ZeRO-1，必要时加 PP |
+| 100B 以上 | 3D 并行：节点内 TP，跨节点 PP，最外层 DP |
+| 长序列 / MoE | 再加 SP 或 CP（上下文并行）/ EP（专家并行） |
+
+原则：**通信最频繁的放在带宽最高的链路上**，所以 TP 放 NVLink，PP 和 DP 走 IB。
+
+---
+
+## 4. ZeRO stage 1/2/3 和 FSDP
+
+混合精度加 Adam，每个参数的显存开销是 **16 字节**：FP16 参数 2 字节，FP16 梯度 2 字节，FP32 主参数、m、v 共 12 字节。设参数量为 Φ，DP 卡数为 N：
+
+| | 切了什么 | 每卡显存 | 通信量（相对 DDP） |
+|---|---|---|---|
+| DDP | 不切 | 16Φ | 1× |
+| ZeRO-1 | 优化器状态 | 4Φ + 12Φ/N | 1× |
+| ZeRO-2 | + 梯度 | 2Φ + 14Φ/N | 1× |
+| ZeRO-3 | + 参数 | 16Φ/N | 约 1.5× |
+
+例子：7B 模型、8 卡，DDP 每卡要 112 GB；ZeRO-3 每卡约 14 GB，再加激活。
+
+ZeRO-3 多出来的通信：前向要 all-gather 参数，反向要再 all-gather 一次，最后梯度 reduce-scatter。
+
+**FSDP 和 DeepSpeed ZeRO 的关系**：FSDP 是 PyTorch 原生对 ZeRO 思路的实现。
+
+| FSDP 模式 | 对应 |
+|---|---|
+| `FULL_SHARD` | ZeRO-3 |
+| `SHARD_GRAD_OP` | ZeRO-2 |
+| `NO_SHARD` | DDP |
+| `HYBRID_SHARD` | 节点内切、节点间复制，类似 ZeRO++ 的 hpZ |
+
+区别在生态上：DeepSpeed 多了 ZeRO-Offload 和 ZeRO-Infinity（卸载到 CPU 或 NVMe）；FSDP2 基于 DTensor 按参数切，和 `torch.compile`、TP 组合更自然。
+
+---
+
+## 5. Ring AllReduce
+
+**原理**：N 张卡连成环，数据切成 N 块。
+
+1. **Reduce-scatter**：走 N−1 步，每步把一块发给下一张卡并累加。结束时每张卡拥有一块完整的归约结果。
+2. **All-gather**：再走 N−1 步，把各自的完整块传一圈。
+
+每张卡的发送量和耗时（数据量 D，带宽 B，单次延迟 α）：
+
+$$
+\text{发送量} = \frac{2(N-1)}{N} D \approx 2D, \qquad
+T \approx 2(N-1)\alpha + \frac{2(N-1)}{N}\cdot\frac{D}{B}
+$$
+
+**为什么比参数服务器抗瓶颈**：
+
+| | 参数服务器 | Ring AllReduce |
+|---|---|---|
+| 流量分布 | 所有 worker 都打到 server | 每条链路负载均匀 |
+| server 端流量 | 接收 N·D，发送 N·D | 没有中心节点 |
+| 每卡带宽开销随 N | 线性增长（server 端） | 约为常数 2D，**带宽最优** |
+
+**Ring 的缺点**：延迟项随 N 线性增长，小消息、大规模时吃亏；任何一个慢节点会拖慢整个环。所以 NCCL 还会用 tree（双二叉树）算法，以及节点内和节点间分层的 all-reduce。
+
+---
+
+## 6. 单卡装不下时，先看哪个，怎么压
+
+先量化：静态部分是 16Φ，激活随 batch × 序列长度增长。用 `torch.cuda.memory._record_memory_history()` 看 snapshot。
+
+一般顺序：**先看优化器状态，它最大，占 12Φ；再看激活，长序列时它可能最大；然后是参数和梯度。**
+
+| 对象 | 大小 | 怎么压 |
+|---|---|---|
+| 优化器状态 | 12Φ | ZeRO-1、8-bit Adam、换 Adafactor 等低状态优化器、CPU offload |
+| 梯度 | 2Φ | ZeRO-2、BF16 梯度、梯度累加时就地累加 |
+| 参数 | 2Φ | ZeRO-3/FSDP、TP/PP、冻结大部分参数（LoRA）、4-bit 量化（QLoRA） |
+| 激活 | 随 b·s 变化 | 梯度检查点、减小 micro-batch 配合梯度累加、FlashAttention、序列并行、激活 offload |
+
+**Megatron 的激活估算**（每层，FP16，不重计算）：
+
+$$
+\text{activation} \approx s \cdot b \cdot h \cdot \left(34 + \frac{5 a s}{h}\right)\ \text{bytes}
+$$
+
+其中 s 是序列长度，b 是 batch，h 是 hidden，a 是 head 数。第二项是 attention 的 N² 部分，用 FlashAttention 可以去掉。
+
+---
+
+## 7. 梯度检查点
+
+**为什么省显存**：前向只保存部分节点（比如每层的输入），丢掉中间激活，反向时再重算一次前向。
+
+| 策略 | 激活显存 | 额外计算 |
+|---|---|---|
+| 不重计算 | O(L)，全部中间激活 | 0 |
+| 每层做 checkpoint | 每层只存输入 2sbh，加上一层的完整激活 | 多一次完整前向 |
+| √L 分段（Chen 2016） | O(√L) | 多一次前向 |
+| 选择性重计算（Megatron） | 只丢 attention 的 softmax、dropout 这类占显存但计算便宜的部分 | 约 2% 到 4% |
+
+**代价**：前向和反向的计算量大约是 1:2，完整重计算多一次前向，总计算变成 4/3 倍，**吞吐通常掉 20% 到 30%**。
+
+**什么时候不划算**：
+- 显存本来就够，或者省下的显存换不来更大的有效 batch；
+- 模型小、序列短，激活本来就不大；
+- 已经是算力瓶颈的大规模训练，多 33% 的计算就是多 33% 的成本；这时优先用选择性重计算、序列并行；
+- 用卡数换显存（加 DP 或 ZeRO）比重计算更便宜的时候。
+
+---
+
+## 8. GPU 利用率在 30% 左右震荡怎么查
+
+先说明一点：nvidia-smi 的 utilization 只表示"有 kernel 在跑的时间占比"，不代表 SM 效率。**周期性震荡**通常说明有周期性的停顿。
+
+先用 **Nsight Systems** 看时间线，找 GPU 空闲的间隙前面 CPU 在干什么。
+
+| 方向 | 典型现象 | 对策 |
+|---|---|---|
+| 数据加载 | 每步开头 GPU 空闲，CPU 满载 | 增加 `num_workers`、`pin_memory`、`prefetch_factor`；预处理离线做；用 DALI 在 GPU 上解码；检查存储 IO |
+| 通信 | 反向结束后长时间 NCCL kernel | 梯度桶大小、通信和计算重叠、检查网络（见第 9 题） |
+| Host 端开销 | 大量小 kernel，kernel 之间有缝隙 | 增大 batch、`torch.compile`、CUDA Graph、算子融合 |
+| 同步点 | 每步都有 `.item()`、打印 loss、`cuda.synchronize` | 降低日志频率，异步统计 |
+| 负载不均 | 某些 rank 一直在等其他 rank | 序列长度变化大的话用 packing 或按长度分桶，查慢节点 |
+| 流水线气泡 | PP 下各 stage 交替空闲 | 增加 micro-batch 数、用 interleaved 调度 |
+| 周期性任务 | 固定步数出现长停顿 | eval、checkpoint 保存阻塞，改成异步 |
+| 硬件 | 时钟频率掉下来 | 查功耗墙、温度降频，`nvidia-smi -q -d PERFORMANCE`；查 CPU 亲和性和 NUMA 绑定 |
+
+---
+
+## 9. NVLink、IB、RoCE 用在哪，瓶颈在哪
+
+| 互联 | 位置 | 带宽量级（以 H100 为例） | 承载的并行方式 |
+|---|---|---|---|
+| NVLink + NVSwitch | 节点内 GPU 和 GPU 之间 | 每卡约 900 GB/s（双向） | TP、EP、SP |
+| InfiniBand | 节点间 | 每张网卡 400 Gb/s，约 50 GB/s，一般每节点 8 张卡配 8 张网卡 | DP、PP、ZeRO、跨节点 EP |
+| RoCE | 节点间，替代 IB | 和 IB 同量级 | 同 IB，成本更低 |
+| PCIe | GPU 到网卡、GPU 到 CPU | 远低于 NVLink | GPUDirect RDMA 的路径 |
+
+**RoCE 和 IB 的区别**：RoCE 是基于以太网的 RDMA，需要 PFC、ECN 配置成无损网络。规模大了以后拥塞控制、PFC 风暴、尾延迟比 IB 难调。
+
+**通信瓶颈一般卡在哪**：
+- **节点间带宽**：每卡 NVLink 和 IB 差了将近一个数量级，所以跨节点的 DP 梯度同步、ZeRO-3 的 all-gather、MoE 的跨节点 all-to-all 最容易成为瓶颈；
+- **拓扑**：GPU 和网卡不在同一个 PCIe switch 或 NUMA 节点下，GPUDirect 走不通；
+- **网络拥塞和尾延迟**：多个任务共享网络、非 rail-optimized 组网；
+- **小消息延迟**：Ring 算法在大规模下延迟项变大。
+
+排查工具：`nccl-tests` 的 `all_reduce_perf` 看 busbw 是否接近理论值，`NCCL_DEBUG=INFO` 看走的是哪条路径。
+
+---
+
+## 10. Checkpoint 保存频率和续训
+
+**频率怎么定**：在"保存开销"和"故障时丢失的进度"之间权衡。经典的 Young/Daly 公式（C 为单次保存耗时，MTBF 为平均故障间隔）：
+
+$$
+T_{opt} \approx \sqrt{2 \cdot C \cdot \text{MTBF}}
+$$
+
+集群越大 MTBF 越短，千卡以上几个小时出一次故障很常见，所以保存要更频繁，同时要把 C 压小。
+
+| | 太密 | 太疏 |
+|---|---|---|
+| 坑 | 同步保存阻塞训练，几千个 rank 同时写，压垮共享文件系统，存储成本高 | 一次故障丢掉几小时的算力，大集群里反复丢进度 |
+
+**降低保存开销**：
+- **异步保存**：先拷到 CPU 内存，后台线程写盘，训练继续跑；
+- **分片保存**：每个 rank 只写自己的分片，比如 `torch.distributed.checkpoint`；
+- **内存级 checkpoint**：高频存到对端节点内存，低频再落盘；
+- 只保留最近 K 个。
+
+**必须保存的状态**：模型参数、优化器状态、LR scheduler、global step、所有 RNG 状态、dataloader 和 sampler 的位置、混合精度的 grad scaler。
+
+**节点挂了怎么续训**：
+1. 发现故障：NCCL timeout、健康检查、心跳；
+2. 用备用节点替换，或者用弹性训练（TorchElastic、`torchrun --max-restarts`）重新组网；
+3. 加载最新的**完整一致**的 checkpoint：先写临时目录，所有 rank 写完后再原子地更新 `latest` 标记，避免读到写了一半的；
+4. world size 变了的话需要 reshard，DCP 支持加载时重新切分；
+5. 恢复数据位置，避免重复或跳过数据，检查续训后 loss 曲线是否接上。
+
+---
+
+## 11. LoRA、QLoRA、全量微调
+
+**LoRA 公式**：冻结 W，只训练低秩的 A、B：
+
+$$
+W' = W + \frac{\alpha}{r} BA, \quad B \in \mathbb{R}^{d_{out}\times r},\ A \in \mathbb{R}^{r\times d_{in}}
+$$
+
+每个矩阵的可训练参数是 r(d_in + d_out)，一般占总参数的 0.1% 到 1%。
+
+**显存对比**（7B 模型，不算激活）：
+
+| 方法 | 基座权重 | 梯度 + 优化器 | 大约总量 | 速度 |
+|---|---|---|---|---|
+| 全量微调 | BF16，14 GB | 16Φ 全算，约 112 GB | 100 GB 以上，需要多卡加 ZeRO | 基准 |
+| LoRA | BF16 冻结，14 GB | 只有 LoRA 参数，很小 | 约 16 到 20 GB | 略快 |
+| QLoRA | NF4 冻结，约 4 GB | 只有 LoRA 参数，加 paged optimizer | 约 6 到 10 GB | 更慢，有反量化开销 |
+
+**效果上的取舍**：
+- **指令微调、风格、格式、对齐**：LoRA 和全量基本接近，QLoRA 也接近 LoRA；
+- **学新知识、大的领域迁移**（代码、数学的大规模继续训练）：LoRA 明显落后于全量；
+- LoRA 遗忘更少，而且一个基座可以挂多个 adapter，部署方便。
+
+**什么时候必须全量**：
+- 继续预训练，或者有大规模领域数据要注入新知识；
+- 新语言、扩词表或改 tokenizer，embedding 和 lm_head 必须动；
+- 目标分布离基座很远，LoRA 的容量不够；
+- 追求最高效果，并且算力充足。
+
+---
+
+
 
 ## 附录 A 来源链接
 
