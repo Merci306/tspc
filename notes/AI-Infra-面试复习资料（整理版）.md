@@ -57,7 +57,7 @@
   - 9.7 手写题的答题顺序
 - **第 10 章 Python 与 C++ 基础**
   - 10.1 Python：对象模型、拷贝、生成器、内存管理、并发、类、复杂度、与 C++ / CUDA 衔接
-  - 10.2 C++：对象生命周期、多态、链接、内存、STL、模板、并发、未定义行为、lambda、两道手写题
+  - 10.2 C++：指针与引用、类的基础、对象生命周期、多态与继承、编译链接与内存布局、智能指针、异常、STL 与容器、模板与类型推导、并发、未定义行为、整数与位运算、lambda、C++11–23 新特性、五道手写题
 - **第 11 章 推理引擎对比：vLLM、SGLang、TensorRT-LLM、llama.cpp**
   - 11.1 总览对比
   - 11.2–11.5 各引擎的架构与取舍
@@ -116,7 +116,7 @@
 | 性能测量方法学（热身、计时、L2、锁频） | 8.10 | 1.1 Q10、2.1 第 21 题、11.6 |
 | 手写 kernel 模板：归约、Softmax、前缀和、转置、分块 GEMM | 9.1–9.6 | 1.6 Q1、2.3 详解 4、2.5 六、3.4 代码题、6.10 |
 | Python 基础：对象模型、拷贝、生成器、GC、多进程与 CUDA | 10.1 | 3.1 Q8–Q12 |
-| C++ 基础：生命周期、多态、STL、并发、手写 shared_ptr 与阻塞队列 | 10.2 | 1.6 Q8–Q12、3.3（LRU） |
+| C++ 基础：指针与引用、类、多态与继承、编译链接与内存布局、异常、STL、类型推导、并发、新特性；手写 shared_ptr、阻塞队列、String、单例、memmove | 10.2 | 1.6 Q8–Q12、3.3（LRU） |
 | 推理引擎对比与选型（vLLM / SGLang / TensorRT-LLM / llama.cpp） | 第 11 章 | 3.1 Q7、3.3、3.6 Q2 / Q5、4.3 |
 | ML 基础：正则、Dropout、BERT、双塔检索、手写 backprop | 1.2 | — |
 | 长上下文：RoPE 外推、attention sink | 4.4 Q2 / Q10 | — |
@@ -1106,7 +1106,7 @@ void flash_attention_row(
 
 ##### 三、现代 C++ 与底层编译分析（8–12）
 
-更多 C++ 基础（对象生命周期、多态、STL、并发、手写 shared_ptr 与阻塞队列）见 10.2。
+更多 C++ 基础（类与对象、多态与继承、编译链接、异常、STL、类型推导与完美转发、并发，以及五道手写题）见 10.2。
 
 ###### 8. 内联（`inline`）和宏定义（`#define`）的区别
 
@@ -4920,7 +4920,7 @@ sgemm_tiled(int M, int N, int K, const float* __restrict__ A,
 
 ## 第 10 章 Python 与 C++ 基础
 
-> 推理框架和算子岗的面试几乎都会问几道语言题：Python 考对象模型、内存管理和并发，C++ 考对象生命周期、多态、STL 和并发。前文已展开的不再重复：GIL、asyncio、装饰器见 3.1 Q8–Q12；inline 与宏、左值与右值、移动语义、智能指针、可变参数模板、怎么看编译产物见 1.6 Q8–Q12；LRU Cache 见 3.3；PyTorch 张量的 view 与拷贝见 1.2。本章代码和注释里写的输出都实际运行过（Python 3.13；g++ 9.4 与 g++ 11，`-std=c++17`），两道 C++ 手写题用 AddressSanitizer、UBSan 和 ThreadSanitizer 跑过多线程测试。
+> 推理框架和算子岗的面试几乎都会问几道语言题：Python 考对象模型、内存管理和并发，C++ 考对象生命周期、多态、STL 和并发。前文已展开的不再重复：GIL、asyncio、装饰器见 3.1 Q8–Q12；inline 与宏、左值与右值、移动语义、智能指针、可变参数模板、怎么看编译产物见 1.6 Q8–Q12；LRU Cache 见 3.3；PyTorch 张量的 view 与拷贝见 1.2。本章代码和注释里写的输出都实际运行过（Python 3.13；g++ 9.4 与 g++ 11，`-std=c++17`；CUDA 片段用 nvcc 13.2；求值顺序和大小端另在 aarch64 的 g++ 13 上跑过），注明"编译错误"的写法也逐一确认过确实编译不过。五道 C++ 手写题都用 AddressSanitizer 和 UBSan 测过，其中涉及多线程的三道还用 ThreadSanitizer 跑过；memmove 与 `std::memmove` 用 20 万组随机的重叠区间对拍过。
 
 ### 10.1 Python
 
@@ -5047,6 +5047,96 @@ with timer("load"):
 
 ### 10.2 C++
 
+#### 指针、引用与数组
+
+- **指针与引用**：
+  - 引用是别名：必须在定义时初始化，之后不能改去引用别的对象，也没有"空引用"。
+  - 指针可以为空、可以改指向，也可以有多级。
+  - `sizeof` 作用于引用，得到的是被引用类型的大小（`sizeof(double&)` 是 8）。
+  - 编译器通常用指针实现引用，所以按引用传参和传指针的开销一样。
+  - 只读参数优先用 `const T&`，既不拷贝也不可能为空；可能为空或需要改指向时才用指针。
+- **`nullptr` 与 `NULL`**：`NULL` 是整数 0（g++ 里是内置的 `__null`）；`nullptr` 的类型是 `std::nullptr_t`，只能转换成指针。有 `f(int)` 和 `f(char*)` 两个重载时：
+  - `f(nullptr)` 调用 `f(char*)`；
+  - `f(NULL)` 在 g++ 下直接报 `call of overloaded 'f(NULL)' is ambiguous`；
+  - 在把 `NULL` 定义成 `0` 的编译器上，`f(NULL)` 会调到 `f(int)`。
+- **野指针与悬空指针**：
+  - 野指针是没有初始化的指针，指向随机地址。
+  - 悬空指针指向的对象已经释放，常见于 `delete` 之后、返回局部变量的地址或引用，以及 vector 扩容后仍拿着旧元素的指针。
+  - 两种指针解引用都是未定义行为。
+  - 对策：声明时就初始化，`delete` 后置为 `nullptr`；更根本的是用智能指针和容器，不手动管理内存。
+- **数组退化**：数组作为函数参数时退化成指针，长度信息丢失。
+
+```cpp
+size_t g(int a[10]) { return sizeof(a); }   // 返回 8：形参 a 的类型就是 int*（g++ 给 -Wsizeof-array-argument 警告）
+int a[10];                                  // sizeof(a) = 40
+char s[] = "hello";                         // sizeof(s) = 6（含结尾的 '\0'），strlen(s) = 5
+const char* p = "hello";                    // sizeof(p) = 8，是指针本身的大小
+
+template <class T, size_t N>
+constexpr size_t len(T (&)[N]) { return N; }   // 按引用传数组，长度留在类型里；std::size 就是这样实现的
+```
+
+- **怎么传数组**：用 `std::array`（定长）、`std::vector`，或者传 `std::span`（C++20）；也可以传指针加长度。
+- **复杂声明**：从变量名开始，先往右读、再往左读。
+  - `int* p[10]`：10 个 `int*` 组成的数组（指针数组）。
+  - `int (*p)[10]`：指向"10 个 int 的数组"的指针（数组指针）。
+  - `int (*f)(int)`：函数指针。
+  - `int* f(int)`：返回 `int*` 的函数。
+  - 函数指针类型难读，一般用 `using Fn = int (*)(int);` 起别名。
+
+#### 类的基础
+
+- **struct 与 class**：唯一的区别是默认访问权限和默认继承方式，struct 默认 public，class 默认 private。习惯上，只装数据、没有不变量要维护的类型用 struct。
+- **编译器会自动生成的成员**：默认构造（类里没有声明任何构造函数时）、析构、拷贝构造、拷贝赋值、移动构造、移动赋值，都在用到时才生成。
+  - 它们之间的相互抑制规则见下一节"对象的生命周期"。
+  - `= default` 显式要求生成，`= delete` 禁止生成（比如禁止拷贝）。
+- **必须用初始化列表的情况**：const 成员、引用成员、没有默认构造函数的成员或基类。
+  - 其他成员也可以在构造函数体里赋值，但那是先默认构造、再赋值，对 string、vector 这类成员多做了一次工作。
+  - C++11 起也可以在成员声明处直接写默认值（`int n = 0;`）。
+- **拷贝构造函数的参数为什么必须是引用**：如果按值传，传参本身就要调用拷贝构造，会无限递归。
+  - 编译器直接拒绝：g++ 报 `invalid constructor; you probably meant 'A (const A&)'`。
+  - 参数加 const，是为了能从 const 对象和临时对象拷贝。
+- **深拷贝与浅拷贝**：编译器生成的拷贝构造逐个成员拷贝，指针成员只拷贝地址（浅拷贝）。
+  - 两个对象析构时会 `delete` 同一块内存，即 double free：glibc 报 `free(): double free detected`，AddressSanitizer 报 `attempting double-free`。
+  - 类里用裸指针管理资源时，要自己写深拷贝（手写题三）。
+  - 更好的做法是成员直接用 `std::string`、`std::vector`、`unique_ptr`（零法则）。
+- **`explicit`**：只有一个参数（或其余参数都有默认值）的构造函数，可以充当隐式类型转换。
+
+```cpp
+struct Buf { explicit Buf(size_t n); };
+void use(Buf b);
+use(1024);   // 有 explicit：编译错误；去掉 explicit：1024 被悄悄构造成一个 Buf
+```
+
+单参数构造函数默认都加 explicit，除非确实需要隐式转换（比如 `std::string` 可以从 `const char*` 隐式构造）。
+
+- **列表初始化 `{}`**：
+  - **禁止窄化转换**：`int x{3.5};` 是编译错误。标准规定从变量窄化也是错误，但 g++ 对 `int y{d};` 这种只给 `-Wnarrowing` 警告。
+  - **优先匹配 `initializer_list` 构造函数**：
+
+```cpp
+std::vector<int> v1(3, 1);   // 3 个 1：{1, 1, 1}
+std::vector<int> v2{3, 1};   // 两个元素：{3, 1}
+```
+
+- **`this` 指针与静态成员函数**：非静态成员函数有一个隐含的 `this` 参数，指向调用它的对象。静态成员函数没有 this，所以不能访问非静态成员，也不能是 virtual 或 const。
+- **友元**：`friend` 让指定的函数或类访问私有成员。友元关系不传递、不继承，也不是双向的。
+- **运算符重载**：
+  - `::`、`.`、`.*`、`?:`、`sizeof` 不能重载。
+  - 赋值运算符返回 `T&`，才能写 `a = b = c`。
+  - `operator<<` 要写成非成员函数（常声明为友元），因为左操作数是 `ostream`。
+  - 前置和后置自增的写法：
+
+```cpp
+struct It {
+    int* p;
+    It& operator++() { ++p; return *this; }                   // 前置 ++it：修改自己，返回引用
+    It operator++(int) { It old = *this; ++p; return old; }   // 后置 it++：int 是区分用的哑参数，多拷贝一次旧值
+};
+```
+
+所以对迭代器这类类类型，循环里写 `++it` 比 `it++` 省一次拷贝；对 int，编译器优化后两者没有区别。
+
 #### 对象的生命周期
 
 - **构造顺序**：基类 → 成员（按声明顺序，而不是初始化列表的书写顺序）→ 构造函数体。析构顺序完全相反。
@@ -5078,6 +5168,69 @@ struct E {};                              // sizeof(E) = 1：空类也要有唯�
 struct V { virtual ~V() {} int x; };      // sizeof(V) = 16：vptr 8 + int 4 + 对齐填充 4
 ```
 
+#### 重载、覆盖、隐藏与多继承
+
+| | 重载（overload） | 覆盖 / 重写（override） | 隐藏（hide） |
+|---|---|---|---|
+| 发生在哪 | 同一个作用域 | 基类与派生类之间 | 基类与派生类之间 |
+| 参数列表 | 必须不同（只有返回值不同不算重载） | 必须相同 | 相同或不同都会隐藏 |
+| 是否要求 virtual | 无关 | 基类函数必须是虚函数 | 基类函数不是虚函数，或者参数不同 |
+| 什么时候决定调用哪个 | 编译期 | 运行时（通过指针或引用调用时） | 编译期 |
+
+- **隐藏最容易出错**：派生类里只要出现一个同名函数，基类里所有同名的重载就都看不见了。
+
+```cpp
+struct B { void f(int); };
+struct D : B { void f(const char*); };
+D d;
+d.f(1);   // 编译错误：invalid conversion from 'int' to 'const char*'，B::f(int) 被隐藏了
+          // 在 D 里加一行 using B::f; 就能编译，两个 f 构成重载
+```
+
+- **虚函数的默认参数是静态绑定的**：函数体按对象的动态类型选，默认参数却按指针的静态类型取。所以覆盖虚函数时不要改默认参数。
+
+```cpp
+struct B { virtual void f(int x = 1) { printf("B %d\n", x); } virtual ~B() = default; };
+struct D : B { void f(int x = 2) override { printf("D %d\n", x); } };
+B* p = new D;
+p->f();   // 打印 D 1：调用的是 D::f，默认参数却取了 B 的 1
+```
+
+- **构造函数不能是虚函数**：
+  - 虚调用要通过 vptr 查表，而 vptr 正是在构造过程中才设置好的。
+  - 创建对象时必须写出确切的类型，本来就没有"按动态类型构造"的需求。
+  - g++ 对 `virtual A();` 报 `constructors cannot be declared 'virtual'`。
+  - 需要多态地创建或复制对象时，用工厂函数或者虚的 `clone()`。
+- **虚函数能不能内联**：
+  - 通过对象直接调用，或者编译器能确定动态类型时（比如类或函数标了 `final`，这种优化叫去虚化），可以内联。
+  - 通过基类指针或引用做多态调用时，不能内联。
+- **纯虚析构函数**：可以写 `virtual ~A() = 0;` 让类成为抽象类，但必须在类外给出定义。派生类析构时一定会调用它，不定义就会链接报错。
+- **菱形继承与虚继承**：
+  - B、C 都继承 A，D 同时继承 B 和 C，D 里就有两份 A，访问 `d.a` 有二义性。
+  - 把 B、C 改成 `virtual public A`，D 里就只剩一份 A，由最底层的 D 直接负责构造它。
+  - 代价是每个虚继承的子对象多一个指针，访问虚基类的成员要多一次间接寻址。
+
+```cpp
+struct A { int a; };
+struct B : A {};          struct C : A {};          struct D : B, C {};      // sizeof(D) = 8：两份 A
+struct VB : virtual A {}; struct VC : virtual A {}; struct VD : VB, VC {};   // sizeof(VB) = 16，sizeof(VD) = 24
+```
+
+VD 的 24 字节 = VB 部分的指针 8 + VC 部分的指针 8 + 一份 A 的 4 + 对齐填充 4。
+
+- **多继承下的指针调整**：
+
+```cpp
+struct X { virtual ~X() = default; int x; };   // sizeof(X) = 16
+struct Y { virtual ~Y() = default; int y; };
+struct Z : X, Y {};                             // sizeof(Z) = 32：两个子对象各带一个 vptr
+Z z;
+X* px = &z;   // 和 &z 地址相同
+Y* py = &z;   // 比 &z 大 16 字节：指向 Z 里的 Y 子对象
+```
+
+编译器在类型转换时自动加减偏移，`static_cast<Z*>(py)` 能还原回 `&z`。用 `reinterpret_cast`，或者中途转成 `void*` 再转回来，就不会做这个调整，得到的地址是错的。
+
 #### const、static 与链接
 
 - **const 与指针**：`const int* p` 不能通过 p 修改所指的值；`int* const p` 是 p 本身不能改指向。看 const 在 `*` 的哪一边。
@@ -5087,6 +5240,55 @@ struct V { virtual ~V() {} int x; };      // sizeof(V) = 16：vptr 8 + int 4 + �
 - **`extern "C"`**：按 C 的规则生成符号名，不做 C++ 的名字修饰，供 C 代码、ctypes、`dlsym` 调用。
 - **ODR（单一定义规则）**：非 inline 的函数和变量在整个程序中只能定义一次。头文件里定义函数要加 inline（模板除外），C++17 起变量也可以声明为 inline。
 - **静态库与动态库**：静态库在链接时拷进可执行文件；动态库在运行时加载，多个进程共享一份，可以单独更新。用 `ldd` 查依赖（见 1.6 Q12）。
+
+#### 从源码到进程：编译、链接与内存布局
+
+- **编译的四个阶段**：
+  1. **预处理**（`g++ -E`）：展开 `#include` 和宏，处理条件编译，得到一个完整的翻译单元。
+  2. **编译**（`g++ -S`）：语法和语义分析、优化，生成汇编，模板也在这一步实例化。
+  3. **汇编**（`g++ -c`）：生成目标文件 `.o`，其中引用的外部符号还没有地址。
+  4. **链接**：合并多个 `.o` 和库，解析符号、重定位地址，生成可执行文件或 `.so`。动态库里的符号要到加载时（或第一次调用时）才由动态链接器解析。
+- **头文件保护**：`#ifndef X_H` / `#define X_H` / `#endif`，或者 `#pragma once`，防止同一个翻译单元重复包含同一个头文件。它管不了多个 .cpp 各自包含后产生的重复定义，那要靠 inline（见上一节的 ODR）。
+- **前向声明**：只用到某个类的指针或引用时，写 `class Foo;` 而不包含它的头文件，可以减少编译依赖、加快编译。把实现细节藏进 .cpp 的 pimpl 写法也基于这一点。
+- **常见的链接错误**：
+  - `undefined reference to ...`，可能的原因有：
+    - 只声明没定义；
+    - 忘了链接某个库或 .o；
+    - 静态库顺序写反（GNU ld 从左到右解析，被依赖的库要写在后面）；
+    - C 和 C++ 混合编译时没加 `extern "C"`；
+    - 模板的定义写在 .cpp 里，其他文件实例化不到；
+    - 纯虚析构函数没有给定义。
+  - `multiple definition of ...`：头文件里定义了非 inline 的函数或全局变量，又被多个 .cpp 包含。
+  - 运行时报 `undefined symbol`：通常是动态库版本或 ABI 不一致（见 10.1 的 `_GLIBCXX_USE_CXX11_ABI`）。
+- **进程的内存布局**（Linux，地址从低到高）：
+
+| 区域 | 放什么 |
+|---|---|
+| 代码段 `.text` | 机器指令，只读 |
+| 只读数据 `.rodata` | 字符串字面量、部分 const 全局变量 |
+| 数据段 `.data` | 有非零初始值的全局变量和静态变量 |
+| BSS 段 `.bss` | 未初始化或初始化为 0 的全局变量和静态变量；可执行文件里只记录大小，加载时清零 |
+| 堆 | `new` / `malloc` 分配的内存，向高地址增长 |
+| 内存映射区 | 动态库、`mmap` 映射的文件；大块的 `malloc`（glibc 默认阈值 128 KB）也在这里分配 |
+| 栈 | 局部变量、函数参数、返回地址，向低地址增长 |
+
+```cpp
+int g_data = 1;              // .data（nm 显示 D）
+int g_bss;                   // .bss（nm 显示 B）
+const char* g_str = "abc";   // 指针 g_str 在 .data，字符串 "abc" 在 .rodata
+int counter() {
+    static int cnt = 0;      // .bss（nm 显示小写 b：只在本文件内可见）
+    int x = 0;               // 栈
+    int* p = new int[4];     // p 在栈上，它指向的 16 字节在堆上
+    delete[] p;
+    return ++cnt + x;
+}
+```
+
+- **字符串字面量不能修改**：
+  - `char* p = "abc";` 从 C++11 起就是不合法的转换，但 g++ 只给 `-Wwrite-strings` 警告。
+  - 通过 p 写入会段错误，因为字面量放在只读段。
+  - `char s[] = "abc";` 是把字面量拷贝到栈上的数组里，可以修改。
 
 #### 内存与对齐
 
@@ -5103,6 +5305,72 @@ struct S2 { int b; char a; char c; };   // sizeof = 8：成员从大到小排列
 - `alignas(16)` 指定对齐。CUDA 的 `float4` 等向量类型要求 16 字节对齐，`reinterpret_cast` 成 `float4*` 做向量化访存是 CUDA 的常见写法，但地址不对齐时运行时会报 misaligned address。
 - **排查内存问题**：AddressSanitizer（`-fsanitize=address`）查越界、释放后使用和泄漏；CUDA 代码用 `compute-sanitizer`。
 
+#### 智能指针的常见坑
+
+三种智能指针的基本用法见 1.6 Q10，这里补充常被追问的细节。
+
+- **不要用同一个裸指针构造两个 shared_ptr**：两个 shared_ptr 各有一个控制块，引用计数各算各的，最后会 delete 两次。
+  - 成员函数里想拿到指向自己的 shared_ptr，不能写 `shared_ptr<T>(this)`。
+  - 正确做法是让类继承 `std::enable_shared_from_this<T>`，再调用 `shared_from_this()`；前提是这个对象本身已经由 shared_ptr 管理。
+  - 实测：前一种写法运行时报 `double free or corruption`；后一种得到的两个指针，`use_count()` 都是 2。
+- **`make_shared` 的取舍**：
+  - 好处：对象和控制块一次分配，少一次 malloc，局部性也更好。
+  - 代价：只要还有 weak_ptr 活着，控制块就不能释放，和它分配在一起的对象内存也要等到那时才归还（析构函数仍会按时调用）。
+  - 所以对象很大、weak_ptr 又活得久时，改用 `shared_ptr<T>(new T)` 分开分配。
+- **大小**：`unique_ptr<T>` 是 8 字节，和裸指针一样；`shared_ptr<T>` 是 16 字节，存一个对象指针加一个控制块指针。
+- **unique_ptr 不能拷贝**：`auto q = p;` 编译错误（use of deleted function），要写 `std::move(p)`。作为函数返回值没问题，返回时会自动移动。
+- **自定义删除器**：用来管理不是 new 出来的资源，比如显存、文件句柄。删除器写成空的函数对象时，unique_ptr 的大小不变：
+
+```cpp
+struct CudaFree {
+    void operator()(void* p) const { cudaFree(p); }
+};
+using DeviceBuf = std::unique_ptr<float, CudaFree>;   // sizeof(DeviceBuf) == sizeof(float*)
+
+DeviceBuf alloc_device(size_t n) {
+    float* p = nullptr;
+    if (cudaMalloc(&p, n * sizeof(float)) != cudaSuccess) return nullptr;
+    return DeviceBuf(p);   // 离开作用域自动 cudaFree，中途 return 或抛异常也不会泄漏
+}
+```
+
+改用函数指针做删除器（`std::unique_ptr<float, decltype(&cudaFree)>`）也能工作，但要多存一个函数指针，unique_ptr 变成 16 字节。
+
+#### 异常
+
+- **抛出异常时发生什么**：沿调用栈向上找匹配的 catch，途中逐层析构已经构造好的局部对象，这叫栈展开。RAII 能保证异常安全，靠的就是栈展开时会调用析构函数。
+- **构造函数抛异常**：对象没有构造完，它自己的析构函数不会被调用，但已经构造好的成员和基类会被析构。
+
+```cpp
+struct M { ~M() { puts("~M"); } };
+struct C { M m; C() { throw 1; } ~C() { puts("~C"); } };
+try { C c; } catch (int) { puts("caught"); }   // 打印 ~M、caught，不打印 ~C
+```
+
+所以，如果构造函数里依次 new 了两个裸指针，第二个抛异常时第一个就泄漏了；成员改用 unique_ptr 就没有这个问题。
+
+- **析构函数不要抛异常**：
+  - C++11 起析构函数默认是 `noexcept`，从里面抛出异常会直接调用 `std::terminate`。g++ 编译时会警告 `throw will always call terminate`。
+  - 即使把析构函数声明成 `noexcept(false)`，在栈展开过程中再抛出第二个异常，也会 terminate。
+- **异常安全的三个级别**：
+  - **基本保证**：出错后不泄漏资源，对象仍处于有效状态（但内容可能已经变了）。
+  - **强保证**：要么完全成功，要么状态和调用前一样，像事务一样。常见做法是先在副本上修改，成功后再 swap（手写题三的赋值运算符就是这样）。
+  - **不抛保证**：`noexcept`。析构函数、swap、移动操作都应该做到这一级。
+- **`noexcept` 的作用**：告诉编译器和标准库这个函数不会抛异常。比如 vector 扩容时，只有元素的移动构造是 noexcept 的才用移动，否则为了维持强保证改用拷贝：
+
+```cpp
+struct S { S() = default; S(const S&) { puts("copy"); } S(S&&) { puts("move"); } };
+std::vector<S> v(1);
+v.emplace_back();   // 扩容时旧元素被拷贝，打印 copy；把移动构造声明为 noexcept 后打印 move
+```
+
+标了 noexcept 的函数如果还是抛出了异常，会直接 terminate，外层的 catch 接不住。
+
+- **开销**：
+  - 主流实现采用基于表的"零开销"模型：不抛异常时几乎没有运行时开销。
+  - 一旦抛出，要查表、展开栈。实测（x86-64，g++ 9 / 11，`-O2`）一次 throw 加 catch 约 0.56 µs，普通返回约 0.65 ns，差三个数量级。所以异常不能当作常规的控制流。
+  - CUDA 的 device 代码不支持异常。不少高性能代码库（如 Google 的 C++ 风格指南）也禁用异常，改用错误码或 `std::expected`（C++23）。
+
 #### STL
 
 - **vector**：连续存储，容量不够时按比例扩容（libstdc++ 是 2 倍，MSVC 是 1.5 倍），把旧元素移动或拷贝到新空间，所以 `push_back` 均摊 O(1)。已知大小时先 `reserve`。元素类型的移动构造声明为 `noexcept`，扩容时才会用移动而不是拷贝。
@@ -5112,12 +5380,104 @@ struct S2 { int b; char a; char c; };   // sizeof = 8：成员从大到小排列
 - **`std::sort`**：libstdc++ 用 introsort（快速排序，递归过深时换堆排序，小区间用插入排序），最坏 O(n log n)，不稳定；需要稳定排序用 `std::stable_sort`。
 - **`string_view` 与 `span`**：只引用、不拥有数据，要保证被引用的对象活得比它长。
 
+#### 容器的底层结构与常见坑
+
+| 容器 | 底层结构 | 随机访问 | 插入与删除 | 说明 |
+|---|---|---|---|---|
+| `vector` | 动态数组 | O(1) | 尾部均摊 O(1)，中间 O(n) | 默认首选，连续存储，对缓存友好 |
+| `deque` | 分段连续：一个中控数组指向多个固定大小的块 | O(1)，比 vector 多一次间接寻址 | 两端 O(1)，中间 O(n) | 两端插入不移动已有元素，所以元素的指针和引用不失效（迭代器会失效） |
+| `list` | 双向链表 | 不支持 | 已知位置 O(1) | `splice` 用 O(1) 时间把节点移到另一个 list；每个节点多两个指针，对缓存不友好 |
+| `map` / `set` | 红黑树 | 不支持 | O(log n) | 有序，支持 `lower_bound` 等范围查询 |
+| `unordered_map` / `unordered_set` | 哈希表：桶数组，每个桶挂一条链表 | 不支持 | 平均 O(1)，最坏 O(n) | 元素数超过"桶数 × max_load_factor（默认 1.0）"时 rehash |
+| `priority_queue` | 建在 vector 上的二叉堆 | 只能看堆顶 | O(log n) | 默认大顶堆 |
+| `stack` / `queue` | 容器适配器，默认基于 deque | 不支持 | O(1) | 不提供迭代器 |
+
+- **`map[key]` 会插入元素**：键不存在时，`[]` 先插入一个值初始化的元素，再返回它的引用。
+  - 实测：在空 map 上读一次 `m["k"]`，`size()` 就变成 1。
+  - 只查不插，用 `find`、`count`，或 C++20 的 `contains`。
+  - const map 根本不能用 `[]`（编译错误），要用 `at`（键不存在时抛 `std::out_of_range`）或 `find`。
+- **自定义类型做键**：
+  - `map` 需要 `operator<`（或者传入比较器），而且必须满足严格弱序。
+  - `unordered_map` 需要哈希函数和 `operator==`，两者必须一致：相等的对象，哈希值必须相同。
+- **vector 的 size 与 capacity**：
+  - `clear()` 只析构元素，不释放容量。实测 1000 个元素的 vector，clear 后 capacity 仍是 1000。
+  - `shrink_to_fit()` 只是请求释放多余的容量，标准不强制执行；libstdc++ 会照做，实测降到 0。
+  - C++11 之前的写法是 `std::vector<T>().swap(v)`。
+- **erase-remove**：
+  - `std::remove` 不删除元素，只把要保留的元素挪到前面，并返回新的结尾位置；要配合 `erase` 才真正删掉：`v.erase(std::remove(v.begin(), v.end(), x), v.end());`。
+  - C++20 可以直接写 `std::erase(v, x)`。
+- **`vector<bool>`**：它是按位存储的特化，`v[0]` 返回的是一个代理对象，不是 `bool&`。
+  - 所以 `bool* p = &v[0];` 编译不过，`auto x = v[0];` 得到的也不是 bool。
+  - 多个线程同时写相邻的元素会互相干扰，因为它们可能在同一个字节里。
+  - 需要真正的 bool 数组，用 `vector<char>` 或 `std::deque<bool>`。
+- **`std::string` 的短字符串优化（SSO）**：短字符串直接存在对象内部，不分配堆内存。
+  - libstdc++ 的 `sizeof(std::string)` 是 32，内部缓冲区能放 15 个字符（空字符串的 `capacity()` 是 15）。
+  - 所以移动一个短 string 其实是在拷贝字符，并不比拷贝快。
+- **priority_queue 的比较器方向**：
+  - 默认比较器是 `std::less`，堆顶是最大值（大顶堆）。
+  - 小顶堆要写成 `std::priority_queue<int, std::vector<int>, std::greater<int>>`。
+  - 方向和直觉相反，手写 top-k 时容易写反：取最大的 k 个，要用小顶堆。
+
 #### 模板
 
 - 模板在使用处实例化，编译器要看到完整定义，所以一般写在头文件里；或者在 .cpp 里对需要的类型显式实例化。
 - **特化**：类模板可以全特化和偏特化；函数模板只能全特化，想要偏特化的效果就用重载。
 - **SFINAE**（替换失败不是错误）配合 `std::enable_if`，按类型条件启用某个重载；C++17 的 `if constexpr`、C++20 的 concepts 写起来清楚得多。
 - **非类型模板参数**：`template <int BM, int BN>` 把 tile 大小变成编译期常量，CUDA kernel 常用它让循环完全展开、局部数组留在寄存器里（6.10、9.6）。
+
+#### 类型推导、引用折叠与完美转发
+
+```cpp
+const int ci = 0;
+const int& cr = ci;
+int x = 0;
+auto a = cr;           // int：按值推导时，引用和顶层 const 都被去掉
+auto& b = cr;          // const int&
+auto&& c = ci;         // const int&：auto&& 是万能引用，绑定左值时推导成左值引用
+auto&& d = 1;          // int&&
+decltype(ci) e = 0;    // const int：decltype 作用于变量名，得到它声明时的类型
+decltype(x) f = 0;     // int
+decltype((x)) g = x;   // int&：加了括号就成了表达式，左值表达式得到左值引用
+```
+
+（以上每一行的类型都用 `static_assert(std::is_same_v<...>)` 核对过。）
+
+- **auto 的推导规则**和模板参数推导一样。
+  - 常见的坑：`for (auto s : vec_of_strings)` 每轮都拷贝一个 string，应该写 `const auto&`。
+  - `auto x = v[0];` 对 `vector<bool>` 得到的是代理对象，不是 bool。
+- **`decltype(auto)`**（C++14）：按 decltype 的规则推导返回类型，用于原样转发返回值，引用不会丢。
+- **引用折叠**：在模板推导或类型别名中出现"引用的引用"时，只要有一个是左值引用，结果就是左值引用；两个都是右值引用，结果才是右值引用。即 `& &`、`& &&`、`&& &` 折叠为 `&`，`&& &&` 折叠为 `&&`。
+- **万能引用（转发引用）**：`template <class T> void f(T&& x)` 中：
+  - 传左值时，T 推导为 `U&`，`T&&` 折叠成 `U&`；
+  - 传右值时，T 推导为 `U`，`T&&` 就是 `U&&`。
+  - 只有 T 是当场被推导的模板参数时才是万能引用；`std::vector<T>&&`、类模板成员函数里的 `T&&` 都只是普通的右值引用。
+- **std::move 与 std::forward 的实现**（简化版，用途见 1.6 Q9）：
+
+```cpp
+namespace my {
+template <class T>
+constexpr std::remove_reference_t<T>&& move(T&& t) noexcept {
+    return static_cast<std::remove_reference_t<T>&&>(t);   // 不管传进来什么，都转成右值引用
+}
+template <class T>
+constexpr T&& forward(std::remove_reference_t<T>& t) noexcept {
+    return static_cast<T&&>(t);   // T 为 U& 时折叠成 U&（保持左值），T 为 U 时得到 U&&
+}
+}  // namespace my
+
+void sink(const std::string&);   // ①
+void sink(std::string&&);        // ②
+template <class T> void relay(T&& x) { sink(my::forward<T>(x)); }
+
+std::string s = "x";
+relay(s);                  // 调用 ①
+relay(std::string("y"));   // 调用 ②；如果 relay 里直接写 sink(x)，两次都调用 ①，因为有名字的 x 本身是左值
+```
+
+- **被移动之后的对象**：处于"有效但未指定"的状态，只应该析构或重新赋值，不要再读它的值。标准只对少数类型规定了移动后的状态，比如 `unique_ptr`、`shared_ptr` 移动后一定为空。
+- **对 const 对象调用 std::move 没有效果**：
+  - `std::move(cs)` 得到的是 `const string&&`，绑定不到移动构造函数的 `string&&` 参数，只能匹配拷贝构造的 `const string&`，于是悄悄退化成拷贝。
+  - 实测：move 之后 cs 的内容还在。
 
 #### 并发
 
@@ -5135,11 +5495,79 @@ struct S2 { int b; char a; char c; };   // sizeof = 8：成员从大到小排列
 - **后果不只是"结果不对"**：编译器可以假设未定义行为不会发生并据此优化，比如认为 `i + 1 > i` 对有符号 int 恒为真，直接删掉判断。
 - **四种转换**：`static_cast` 是编译期检查的常规转换；`dynamic_cast` 在运行时检查向下转换，需要 RTTI，指针转换失败返回空指针；`const_cast` 去掉 const，但修改一个本身就是 const 的对象仍是未定义行为；`reinterpret_cast` 按位重新解释，最危险。
 
+#### 整数、浮点、求值顺序与位运算
+
+- **整数除法和取模**：
+  - C++11 起整数除法向零截断：`-7 / 2 == -3`，`-7 % 2 == -1`，余数的符号跟被除数一致。
+  - Python 是向下取整：`-7 // 2 == -4`，`-7 % 2 == 1`。
+  - 所以在 C++ 里算环形下标，要写 `((i % n) + n) % n`。
+- **有符号数和无符号数混用**：比较时有符号数会先转成无符号数。
+  - `-1 < 1u` 的结果是 false（g++ 的 `-Wall` 给 `-Wsign-compare` 警告）。
+  - `for (size_t i = n - 1; i >= 0; --i)` 是死循环，因为无符号数永远 ≥ 0（`-Wextra` 给 `-Wtype-limits` 警告）。
+  - `n == 0` 时 `n - 1` 会变成一个极大的数，`v.size() - 1` 在 v 为空时也一样。
+- **溢出**：有符号整数溢出是未定义行为（见上一节）；无符号整数溢出按 2ⁿ 取模，是有定义的。
+- **求值顺序**：函数参数之间的求值顺序是未指定的。
+
+```cpp
+int next() { static int c = 0; return ++c; }
+printf("%d %d\n", next(), next());   // 实测：x86-64 上 g++ 9 / 11 打印 2 1，aarch64 上 g++ 13 打印 1 2
+```
+
+所以不要在同一个表达式里依赖副作用的先后。`i++ + i++` 对同一个变量做了两次无序的修改，是未定义行为。C++17 规定了一部分顺序（`<<` 和 `>>` 先算左边，赋值先算右边，`a[b]` 先算 a，函数调用先确定调用的是哪个函数），但函数参数之间仍然不确定。
+
+- **sizeof 在编译期求值**：操作数不会被执行，`sizeof(i++)` 之后 i 不变（实测）。
+- **浮点比较**：
+  - `0.1 + 0.2 == 0.3` 为 false，浮点数要按误差比较：`fabs(a - b) <= atol + rtol * fabs(b)`，`torch.allclose` 用的就是这个公式。
+  - NaN 和任何值（包括它自己）都不相等，所以 `x != x` 可以判断 NaN。
+  - 开了 `-ffast-math` 后，编译器假设不存在 NaN。实测 g++ 11 下，`x != x` 和 `std::isnan(x)` 对真正的 NaN 都返回 false。
+- **大小端**：
+
+```cpp
+uint32_t x = 0x01020304;
+unsigned char b;
+std::memcpy(&b, &x, 1);                // 取最低地址上的那个字节
+puts(b == 0x04 ? "little" : "big");    // x86-64 和 aarch64（Jetson Thor）上实测都是 little
+```
+
+网络字节序是大端，收发数据时用 `htonl` / `ntohl` 转换；C++20 可以直接查 `std::endian::native`。用 union 写一个成员、再读另一个成员来判断，在 C 里合法，在 C++ 里严格说是未定义行为，只是主流编译器都支持。
+
+- **常用位运算**（例子中 x = 12，即 0b1100）：
+
+| 写法 | 作用 | 例子 |
+|---|---|---|
+| `x & (x - 1)` | 清掉最低位的 1 | 8 |
+| `x & -x` | 只保留最低位的 1（树状数组的 lowbit） | 4 |
+| `x && !(x & (x - 1))` | 是不是 2 的幂 | 12 不是，16 是 |
+| `__builtin_popcount(x)`，C++20 的 `std::popcount` | 二进制里 1 的个数 | 2 |
+| `(n + a - 1) & ~(a - 1)` | 把 n 向上对齐到 a 的倍数（a 是 2 的幂） | n = 1000、a = 256 时得 1024 |
+| `(n + a - 1) / a` | 向上取整的除法，CUDA 里算 grid 大小的常用写法 | |
+
 #### lambda 与 std::function
 
 - **捕获**：`[=]` 按值、`[&]` 按引用、`[x, &y]` 逐个指定。按引用捕获局部变量后把 lambda 存起来异步执行，局部变量销毁后就是悬空引用。成员函数里的 `[=]` 捕获的是 `this` 指针，而不是成员的拷贝（C++20 起不建议这样隐式捕获 `this`）。
 - 按值捕获的变量默认不能修改，要修改得把 lambda 声明为 `mutable`。
 - 每个 lambda 都是一个独立的匿名类型，调用可以内联；`std::function` 做类型擦除，调用是间接的，较大的可调用对象还会在堆上分配。热路径上用模板参数接收可调用对象。
+
+#### C++11 到 C++23 的主要新特性
+
+| 标准 | 语言特性 | 标准库 |
+|---|---|---|
+| C++11 | auto、decltype、nullptr、右值引用与移动语义、lambda、范围 for、列表初始化、constexpr、`= default` / `= delete`、override / final、可变参数模板、enum class、static_assert、委托构造、`using` 别名模板、noexcept、thread_local | unique_ptr / shared_ptr / weak_ptr，thread / mutex / condition_variable / atomic，unordered 容器，array、tuple、function、chrono、random |
+| C++14 | 泛型 lambda（参数写 auto）、lambda 初始化捕获（`[p = std::move(p)]`）、函数返回类型推导、constexpr 函数可以有循环和局部变量、数字分隔符 `1'000'000` | make_unique、exchange |
+| C++17 | 结构化绑定（`auto [k, v] = *it;`）、if constexpr、折叠表达式、带初始化语句的 if / switch、inline 变量、类模板参数推导（`std::vector v{1, 2};`）、保证的拷贝省略、嵌套命名空间 `namespace a::b`、`[[nodiscard]]` | optional、variant、any、string_view、filesystem、并行算法、shared_mutex、std::size |
+| C++20 | concepts、协程、模块、三路比较 `<=>`、consteval / constinit、指定初始化（`{.x = 1}`） | ranges、span、jthread、format、`atomic<shared_ptr>`、bit_cast、`<bit>`（popcount 等）、map 的 contains、std::erase |
+| C++23 | 显式 this 参数（deducing this）、`if consteval`、多维下标 `a[i, j]` | expected、print、mdspan、flat_map、`import std;` |
+
+- **被问"用过哪些新特性"**：挑实际用过的讲清楚用途，比背列表有用。比如：
+  - 用结构化绑定遍历 map；
+  - 用 optional 表示可能查不到的结果；
+  - 用 if constexpr 在模板里按类型分支；
+  - 用 string_view 解析文本时避免拷贝子串。
+- **enum class 与 enum 的区别**：
+  - enum class 的枚举值有作用域，要写成 `Color::Red`；
+  - 不会隐式转换成 int；
+  - 可以指定底层类型，如 `enum class Dtype : uint8_t`；
+  - 可以直接前向声明（普通 enum 要指定了底层类型才能前向声明）。
 
 #### 手写题一：简化版 shared_ptr
 
@@ -5246,6 +5674,109 @@ private:
 - **关闭的语义**：关闭后 `push` 立即失败，`pop` 仍然能把剩余元素取完，取空后才返回 nullopt，这样消费者不会丢数据。
 - **无锁队列**：单生产者单消费者可以用环形缓冲区加两个原子下标（写下标用 release 发布、读下标用 acquire 读取）实现；多生产者多消费者的无锁队列复杂得多，一般直接用现成的库。
 - **用在哪**：推理服务里 API 层把请求交给调度器、tokenizer 线程与引擎之间传数据，都是这种生产者-消费者结构。
+
+#### 手写题三：管理资源的 String 类（五法则）
+
+```cpp
+#include <cstddef>
+#include <cstring>
+#include <utility>
+
+class String {
+public:
+    String(const char* s = "") : size_(std::strlen(s)), data_(new char[size_ + 1]) {
+        std::memcpy(data_, s, size_ + 1);
+    }
+    String(const String& o) : size_(o.size_), data_(new char[size_ + 1]) {   // 深拷贝
+        std::memcpy(data_, o.data_, size_ + 1);
+    }
+    String(String&& o) noexcept
+        : size_(std::exchange(o.size_, 0)), data_(std::exchange(o.data_, nullptr)) {}
+    // 拷贝并交换：参数按值传入，拷贝还是移动在构造 o 时就决定了
+    String& operator=(String o) noexcept {
+        swap(o);
+        return *this;                               // 旧数据随 o 析构而释放
+    }
+    ~String() { delete[] data_; }
+
+    void swap(String& o) noexcept {
+        std::swap(size_, o.size_);
+        std::swap(data_, o.data_);
+    }
+    size_t size() const { return size_; }
+    const char* c_str() const { return data_ ? data_ : ""; }   // 被移动过的对象 data_ 为空
+
+private:
+    size_t size_;   // 成员按声明顺序初始化：data_ 的初始化用到 size_，所以 size_ 必须先声明
+    char* data_;
+};
+```
+
+**追问**：
+
+- **赋值运算符为什么按值传参**：
+  - 一个函数同时实现拷贝赋值和移动赋值：实参是左值时拷贝构造出 o，是右值时移动构造出 o。
+  - 自赋值不需要特判。
+  - 新数据先在 o 里准备好再交换，new 失败时 `*this` 不受影响，达到了强异常安全。
+  - 代价是不能复用已有的缓冲区：即使原来的空间足够大，拷贝赋值也要重新分配一次。`std::string`、`std::vector` 为了性能会复用缓冲区，所以没有采用这种写法。
+- **移动构造为什么要标 noexcept**：否则 `vector<String>` 扩容时会退回拷贝（见"异常"一节）。可以用 `static_assert(std::is_nothrow_move_constructible_v<String>)` 检查。
+- **不写拷贝构造会怎样**：编译器生成的版本只复制指针，两个对象析构时 delete[] 同一块内存（见"类的基础"中的深拷贝与浅拷贝）。
+- **成员的声明顺序**：data_ 的初始化用到了 size_，所以 size_ 必须先声明，否则 new 的长度是垃圾值（见"对象的生命周期"）。
+- **被移动过的对象**：data_ 为空，`c_str()` 返回空串而不是空指针，析构时 `delete[] nullptr` 是安全的；重新赋值之后可以正常使用。
+
+#### 手写题四：线程安全的单例
+
+```cpp
+class Config {
+public:
+    static Config& instance() {
+        static Config inst;   // C++11 起局部静态变量的初始化是线程安全的，只执行一次
+        return inst;
+    }
+    Config(const Config&) = delete;
+    Config& operator=(const Config&) = delete;
+
+private:
+    Config() = default;
+};
+```
+
+**追问**：
+
+- **为什么是线程安全的**：C++11 规定，多个线程同时第一次执行到局部静态变量的定义时，只有一个线程做初始化，其他线程等它完成。
+  - g++ 用 `__cxa_guard_acquire` 实现，初始化完成之后的调用只多一次检查。
+  - 这种写法叫 Meyers 单例。
+- **饿汉与懒汉**：
+  - 饿汉：把实例定义成全局或类的静态对象，程序启动时就构造，没有线程问题。但不同 .cpp 中全局对象的初始化顺序不确定（static initialization order fiasco）：一个全局对象的构造函数用到另一个文件里的单例时，可能用到还没构造的对象。
+  - 懒汉：局部静态变量第一次使用时才构造，避开了这个问题。
+- **双重检查锁**：C++11 之前常见"先判空、加锁、再判空"的写法，在没有内存模型的年代是错的：另一个线程可能看到指针已经非空，但对象还没有构造完。
+  - 现在要这样写，指针要用 `std::atomic`，读用 acquire、写用 release；或者直接用 `std::call_once`。
+  - 有了线程安全的局部静态变量，一般用不着这样写。
+- **析构顺序**：局部静态对象在 main 返回后，按构造的逆序析构。如果另一个静态对象的析构函数还会用到这个单例，就可能访问已经析构的对象；这时可以故意 new 一个永不释放的实例。
+
+#### 手写题五：memmove（处理重叠区间）
+
+```cpp
+void* my_memmove(void* dst, const void* src, size_t n) {
+    auto* d = static_cast<unsigned char*>(dst);
+    auto* s = static_cast<const unsigned char*>(src);
+    if (d < s) {
+        for (size_t i = 0; i < n; ++i) d[i] = s[i];           // 目标在前：从前往后拷，不会覆盖还没读的源
+    } else if (d > s) {
+        for (size_t i = n; i > 0; --i) d[i - 1] = s[i - 1];   // 目标在后：从后往前拷
+    }
+    return dst;
+}
+```
+
+**追问**：
+
+- **memcpy 与 memmove 的区别**：
+  - memcpy 假设源和目标不重叠，重叠时行为未定义，实现可以按任意顺序、任意宽度拷贝。
+  - memmove 保证区间重叠时结果也正确。
+  - 上面的写法：目标在源前面时从前往后拷，目标在源后面时从后往前拷，这样不会在读取之前就覆盖掉还没拷贝的源数据。
+- **库里的实现怎么优化**：先逐字节拷到对齐边界，中间按 8 字节或 SIMD 寄存器的宽度整块拷贝，最后处理尾部；很大的拷贝还会用非临时存储指令绕过缓存。CUDA 里用 float4 做向量化拷贝也是同样的思路（8.3）。
+- **指针比较的细节**：严格来说，比较两个不属于同一个数组的指针，结果在标准里是未指定的。库实现可以依赖平台行为；自己写时，可以先转成 `uintptr_t` 再比较。
 
 ## 第 11 章 推理引擎对比：vLLM、SGLang、TensorRT-LLM、llama.cpp
 
