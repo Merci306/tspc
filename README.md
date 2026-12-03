@@ -69,6 +69,8 @@ python -m tspc examples/moe.mlir    # MoE FFN(8 专家取 2)
 pytest -q
 ```
 
+第一次接触可以先读 [`docs/mlp_walkthrough.md`](docs/mlp_walkthrough.md):拿 `examples/mlp.mlir` 从 MLIR 语法讲到切 tile、SRAM 摆放、逐拍时间线和改硬件参数的效果。
+
 已验证环境:xdsl 0.77 / numpy 2.5 / Python 3.13 / torch 2.9。`trace.json` 可以用 <https://ui.perfetto.dev> 打开,每颗芯片一个进程,每个功能单元一行。
 
 ## 目录
