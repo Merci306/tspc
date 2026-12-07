@@ -1,0 +1,16 @@
+# 能全进显存、sm_86 可跑的候选(按可信度排序)
+# 体积/总参均已经 HF safetensors.total 查证,详见 references/model-fit.md
+
+# ── 官方小模型,最可信 ──
+XiaomiMiMo/MiMo-7B-RL
+XiaomiMiMo/MiMo-7B-Base
+
+# ── INT4 现成权重,vLLM/SGLang 直接可用,且带视觉 ──
+QuantTrio/GLM-4.1V-9B-Thinking-AWQ
+88plug/Kimi-VL-A3B-Thinking-2506-W4A16
+
+# ── 唯一一个能全进显存的旗舰衍生(裁剪版,78.5GB -> 需 TP=4)──
+OsaurusAI/MiniMax-M3-Coder-Small
+
+# ── 已实测跑通,作为对照基线 ──
+cyankiwi/Qwen3.8-27B-AWQ-INT4
