@@ -75,7 +75,16 @@ def main():
     ap.add_argument("--cal", default=os.path.expanduser("~/dfl_cal.npz"))
     ap.add_argument("--rec", default=os.path.expanduser("~/dfl_rec.pkl"), help="目标模型校准结果的缓存")
     ap.add_argument("--out", default="dflash_chip.json")
+    ap.add_argument("--buckets", default="", help="动态验证分桶(如 4,8,16);留空表示固定验满整块 16")
+    ap.add_argument("--costs", default="", help="dflash_cycles.py 生成的周期 JSON,用于 best_bucket 动态选档")
+    ap.add_argument("--min-conf", type=float, default=None, help="可选:按置信度阈值截断(不设则用 best_bucket)")
+    ap.add_argument("--temp", type=float, default=1.0, help="drafter 置信度 softmax 温度")
     a = ap.parse_args()
+    buckets = tuple(int(x) for x in a.buckets.split(",") if x.strip()) or None
+    bucket_costs = None
+    if buckets and a.costs and os.path.exists(a.costs):
+        from dflash_cycles import bucket_step_costs
+        bucket_costs = bucket_step_costs(json.load(open(a.costs)), buckets)
     import torch
     if not a.cpu:
         from tspc import gpu_ref
@@ -125,19 +134,23 @@ def main():
     for i in range(a.prompts):
         prompt, ref = list(texts[f"eval{i}_prompt"]), list(texts[f"eval{i}_gen"])
         t0 = time.time()
-        r = spec_dflash(LM(main_, backend="ref"), DFlashDrafter(qd), prompt, a.n_new, sink=sink, eos=tok.eos_token_id)
+        r = spec_dflash(LM(main_, backend="ref", buckets=buckets), DFlashDrafter(qd), prompt, a.n_new,
+                        sink=sink, eos=tok.eos_token_id, bucket_costs=bucket_costs, min_conf=a.min_conf, temp=a.temp)
         n = min(len(r.tokens), len(ref))
         same = next((j for j in range(n) if r.tokens[j] != ref[j]), n)
-        res.append({"prompt": i, "tau": r.tau, "accepted": r.accepted, "tokens": [int(x) for x in r.tokens],
-                    "same_prefix_as_gpu": same, "gpu_len": len(ref)})
-        print(f"prompt {i}:τ = {r.tau:5.2f}  新 token {len(r.tokens):3d}  轮数 {r.rounds:3d}  "
+        res.append({"prompt": i, "tau": r.tau, "accepted": r.accepted, "buckets_used": r.buckets_used,
+                    "tokens": [int(x) for x in r.tokens], "same_prefix_as_gpu": same, "gpu_len": len(ref)})
+        binfo = ""
+        if buckets:
+            binfo = "  档位:" + "/".join(f"N{b}={r.buckets_used.count(b)}" for b in buckets)
+        print(f"prompt {i}:τ = {r.tau:5.2f}  新 token {len(r.tokens):3d}  轮数 {r.rounds:3d}{binfo}  "
               f"与 GPU bf16 贪心前 {same:3d} 个相同(GPU 共 {len(ref)} 个)  {time.time() - t0:.0f}s", flush=True)
         print("   ", repr(tok.decode(r.tokens[:60])), flush=True)
     taus = [x["tau"] for x in res]
     allacc = [n for x in res for n in x["accepted"]]
     print(f"平均 τ = {np.mean(taus):.2f}(按轮合计 {np.mean(allacc):.2f});每轮接受数分布:"
           f"{np.bincount(allacc, minlength=17)[1:].tolist()}")
-    json.dump({"resid": a.resid, "results": res}, open(a.out, "w"))
+    json.dump({"resid": a.resid, "buckets": list(buckets) if buckets else None, "results": res}, open(a.out, "w"))
 
 
 if __name__ == "__main__":

@@ -201,3 +201,45 @@ def test_target_multichip(mdl, chips, tp, feats):
     for k in ref:
         assert np.array_equal(out[k], ref[k]), k
     assert st.cycles == c.sched.makespan
+
+
+@pytest.mark.parametrize("backend", ["ref", "sim"])
+def test_spec_dflash_dynamic_buckets(mdl, backend):
+    """DFlash 动态验证分桶:结合 LM(buckets=...) 与 specdec.best_bucket 按 drafter 置信度选档,
+    只编译预设档位,且输出与逐 token 贪心完全一致。"""
+    St, Wt, qt, Sd, Wd, qd = mdl
+    prompt, n_new = [1, 7, 33, 2], 10 if backend == "ref" else 6
+    cache = {}
+    g = greedy(LM(qt, backend=backend, cache=cache), prompt, n_new)
+    target = LM(qt, backend=backend, cache=cache, buckets=(2, 4), check=backend == "sim")
+    dr = DFlashDrafter(qd, backend=backend)
+    # 1. 自动/成本驱动的 best_bucket 选档
+    costs = {2: 100.0, 4: 180.0} if backend == "ref" else None
+    r = spec_dflash(target, dr, prompt, n_new, bucket_costs=costs)
+    assert r.tokens == g.tokens
+    assert r.buckets_used and set(r.buckets_used) <= {2, 4}
+    assert len(r.buckets_used) == r.rounds
+    assert all(1 <= a <= b for a, b in zip(r.accepted, r.buckets_used))
+    assert dr.length == len(prompt) + sum(r.accepted) and target.length == dr.length
+    if backend == "sim":
+        assert r.target_cycles > 0 and r.draft_cycles > 0
+        # 除 prefill(长度 4 恰好命中档 4)外,缓存里只有档位 2 / 4 的验证程序(加 greedy 的 1)
+        target_ns = {k[2] for k in target.cache if k[0] == id(qt)}
+        assert target_ns <= {1, 2, 4}
+    # 2. 阈值截断(min_conf=0.99 强制截断到最小档位 2,输出仍逐 token 一致)
+    r_low = spec_dflash(LM(qt, backend="ref", buckets=(2, 4)), DFlashDrafter(qd), prompt, n_new,
+                        bucket_costs={2: 100.0, 4: 180.0}, min_conf=0.99)
+    assert r_low.tokens == g.tokens
+    assert all(b == 2 for b in r_low.buckets_used)
+    # 3. 验证 examples/dflash_cycles.py 的 N=4/8/16 一步代价构造与选档接口
+    import os
+    import sys
+    ex_dir = os.path.join(os.path.dirname(__file__), "..", "examples")
+    if ex_dir not in sys.path:
+        sys.path.insert(0, ex_dir)
+    from dflash_cycles import bucket_step_costs
+    from tspc.specdec import select_verify_bucket
+    step = bucket_step_costs({"blk16": 156, "target4": 580, "target8": 760, "target16": 1053, "ctx4": 8, "ctx8": 9, "ctx16": 10})
+    assert select_verify_bucket([0.1] * 15, step) == 4
+    assert select_verify_bucket([0.95] * 6 + [0.05] * 9, step) == 8
+    assert select_verify_bucket([0.97] * 15, step) == 16
