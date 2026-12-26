@@ -37,10 +37,14 @@ def attn_cycles(t: Target, NL: int, J: int, kvd: int = 0, shards: int = 1, out_v
     if shards > 1:
         return (attn_cycles(t, cdiv(NL, shards), J, kvd)
                 + t.c2c_latency + t.c2c_ser * (out_vecs + 4) + 120)
-    inst = math.ceil(t.vl / min(t.install_rows_per_cycle, t.streams_per_dir // t.mxm_planes_per_side))
+    r_eff = min(t.install_rows_per_cycle, t.streams_per_dir // t.mxm_planes_per_side)
+    inst = math.ceil(t.vl / r_eff)
+    nb = cdiv(NL, t.vl)
+    rem = NL - (nb - 1) * t.vl
+    av = (nb - 1) * max(inst, J) + max(math.ceil(rem / r_eff), J)
     qtiles = cdiv(J, t.vl)                     # query 超过 320 个时要多块 q 权重,K 要多流几遍
-    extra = cdiv(NL, t.vl) * J + inst if cdiv(kvd, t.vl) >= t.n_planes else 0
-    return 2 * NL * qtiles + cdiv(NL, t.vl) * max(inst, J) + 450 + extra
+    extra = nb * J + math.ceil(min(t.vl, NL) / r_eff) if cdiv(kvd, t.vl) >= t.n_planes else 0
+    return 2 * NL * qtiles + av + 420 + extra
 
 
 def best_attn_cycles(t: Target, NL: int, batch: int, heads: int, hd: int, kvd: int, tp: int) -> float:

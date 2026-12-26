@@ -163,6 +163,7 @@ pytest -q
 | `tspc/frontend_engram.py` | DeepSeek V4.1 的 Engram(n-gram 条件记忆):host 端词表压缩 + n-gram 哈希 + 查表、float 参考、FP8 量化、MLIR 生成、host 循环 |
 | `tspc/stack.py` | 层模板复用:分层 + 结构检查、模板编译、段级调度、盖章(地址按帧平移、换参数名与立即数) |
 | `tspc/zoo.py` | 模型库:解析 DeepSeek / Qwen 的 config.json 并在性能模型上估算 |
+| `tspc/fast_ir.py` | 轻量 ISA 表示(`FastOp` / `FastProgram`)、直出 `Binary` 与按需物化 xDSL `ProgramOp` |
 | `tspc/lowering.py` | Pass `tsp-lower`:多芯片切分、需求分析、SRAM 分配、结果投递、MoE 展开 |
 | `tspc/scheduler.py` | Pass `tsp-schedule`:时空调度(编译器核心) |
 | `tspc/sim.py` | 发射 + 事件驱动的多芯片功能/周期级模拟器 + Chrome trace |
@@ -887,6 +888,7 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 387 tok/s;8 → 65
 - [x] 层模板复用(借鉴 torch_tpu):一层编译、多层盖章,段级调度让相邻层重叠
 - [x] 层模板复用扩展:跨流水线 stage(边界模板)、混合层型(周期 P)、不展开指令表的大模型编译;多跳路由
 - [x] 编译器核心提速 3.7×(属性对象缓存、端口占满时跳转);持久化编译缓存;Chrome / Perfetto 时间线
+- [x] 轻量直出 ISA 路径(`tspc/fast_ir.py`,默认 `emit_ir=False` 不物化 xDSL ISA IR,仅 `--print-isa` 时物化)与跨 stage 边界提交裁剪:Llama-3-8B 编译 `367s → 70s`(内存 `15.5 → 2.5 GB`),Llama-2-70B `952s → 117s`(内存 `32 → 4.3 GB`),调度周期逐拍一致;`compile_many` 显式使用 `spawn` 兼容 Python 3.13 多线程环境
 - [x] 借鉴 torch_tpu:按 N 分桶 + 多进程并行编译;静态校验(只查时序的模拟);OpInfo 式对拍(63 个样例);HF 模型的 FX 规范化(torch.export + 子图模式识别)
 
 **算子与模型结构**
@@ -908,11 +910,11 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 387 tok/s;8 → 65
 - [x] 16 位激活(双 E4M3,IR 里写作 bf16):残差流、RMSNorm、矩阵乘输出(如 logits)
 
 **多芯片**
-- [x] C2C 链路建模;流水线并行 × 张量并行;跨 node;Megatron 式行切分(部分和一跳 all-reduce,残差流各芯片一份;部分和可用 16 位 / FP8 传输)
+- [x] C2C 链路建模;流水线并行 × 张量并行;跨 node;Megatron 式行切分(部分和一跳 all-reduce,残差流各芯片一份;部分和可用 16 位 / FP8 传输;支持 NVFP4 权重与 `fold_norm` / `requant_r` 融合)
 
 **推理流程、前端与分析工具**
 - [x] 投机解码(链式、树式)在模拟芯片上完整运行,输出与贪心解码逐 token 一致;含 GDN 的混合模型做链式投机解码(状态按接受长度回滚)
-- [x] DFlash 块扩散 drafter 上模拟芯片:Qwen3(逐 head q/k norm)+ 目标模型特征输出 + ctx / 块两段 drafter 程序 + host 循环;Qwen3-8B 上芯片数值 τ = 3.56、按周期 1.23×(见上文与 `docs/dflash_spec.md`)
+- [x] DFlash 块扩散 drafter 上模拟芯片:Qwen3(逐 head q/k norm)+ 目标模型特征输出 + ctx / 块两段 drafter 程序 + host 循环;Qwen3-8B 上芯片数值 τ = 3.56、按周期 1.23×(见上文与 `docs/dflash_spec.md`);支持按 drafter 置信度动态验证分桶(`specdec.select_verify_bucket` / `best_bucket` + `LM(buckets=...)`,Qwen3-8B lmax=512 16 位残差编译周期 `N=4/8/16`:596 / 746 / 1085 µs,盈亏平衡 τ* = 1.62 / 1.94 / 2.67)
 - [x] HuggingFace LLaMA 导入 + 校准量化;PyTorch 前端(torch.fx;换成 torch-mlir 时只需把 linalg 图接到 `tsp-lower` 前)
 - [x] 单 token 时间拆解(按指令类别 / 来源算子,含不展开指令表的大模型);8B 周期级编译与性能模型逐项对照;空闲按结束它的指令归类;关键路径(按刚性组回溯);硬件参数扫描(影子缓冲深度 × 装权重速率)
 - [x] 解析性能模型(与周期级模拟对拍,平均误差 5%);模型库(DeepSeek V3 ~ V4.1、Qwen3 ~ 3.8);投机解码代价模型(盈亏平衡 τ*)
@@ -925,7 +927,7 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 387 tok/s;8 → 65
 
 **注意力**
 - KV 维 ≤ 4 × 320。
-- 序列并行最多 8 段(合并时每拍最多 8 个 SXM 置换),只在一个 node 的直连芯片之间;编译器还没有实现“按 head 切”的注意力(性能模型里有)。
+- 序列并行最多 8 段(合并时每拍最多 8 个 SXM 置换),只在一个 node 的直连芯片之间。
 - 合并时各段输出和合并权重都是 8 位,比单芯片多一次量化(误差与不分段相当)。
 - 稀疏注意力:每个 token 选中的位置数受索引寄存器个数限制(假设 64 个;V3.2 每个 token 选 2048 个,需要把位置号写进 SRAM 再间接取行,目前只在性能模型里估算)。V4 的压缩器用深度卷积近似可学习池化。
 
@@ -937,7 +939,7 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 387 tok/s;8 → 65
 **编译器**
 - 层模板复用跨 stage 时要求按芯片平移后链路拓扑不变(全部在一个 node 内,或 tp 是 node 大小的整数倍);混合层型要求层数是周期 P 的整数倍。
 - MoE 专家张量并行时,x 要送到各芯片、float32 部分和要送回来(4 个字节平面),这两跳在专家小时占大头(见“MoE 专家张量并行”)。
-- 行切分(Megatron 式)暂不支持 bias 与 NVFP4 权重;只建议切 down(o_proj 的输入本来就在各芯片上,切了反而亏);部分和用 16 位 / FP8 传输时是一种新的数值语义(写在 IR 上),精度在 llama-160m 上处于统计噪声内,更大的模型还没验证。
+- 行切分(Megatron 式)暂不支持 bias(已支持 NVFP4 权重与 `fold_norm` / `requant_r`);只建议切 down(o_proj 的输入本来就在各芯片上,切了反而亏);部分和用 16 位 / FP8 传输时是一种新的数值语义(写在 IR 上),精度在 llama-160m 上处于统计噪声内,更大的模型还没验证。
 - 按 head 切暂不能与稀疏注意力同时用;它的输出 tile 在组外为 0,只能接按 head 组行切分(k_block)的矩阵乘。norm 融合(fold_norm)要求残差流是 8 位(不是 16 位),而且是新的数值语义。
 - 多操作数到达时间不一致时不会自动经 SRAM 中转(当前降级策略下尚未遇到)。
 - 性能模型没计入 RMSNorm、残差加、逐元素乘,层间等待也估少了:8B / 70B 上比周期级低约 8%(见“单 token 时间拆解”)。
@@ -951,9 +953,9 @@ Llama-2-70B(TP=8)在不同装权重速率 r 下:4 行/拍 → 387 tok/s;8 → 65
 
 ### 路线图(按优先级)
 
-1. **DFlash 的验证长度按轮可变。** 实测验证 16 个 token 要 2.27 个单 token decode,而 32% 的轮次一个草稿都没猜中。
-   - 按实测的接受分布粗算，只验前 7 个草稿时每轮仍出约 2.96 个 token(假设各轮接受数不变)。
-   - 先编译出 N=4/8 的验证周期，再试按 drafter 置信度选档(静态芯片按档预编译，host 选择)。
+1. **DFlash 的验证长度按轮可变。** 实测验证 16 个 token 要 2.31 个单 token decode,而 32% 的轮次一个草稿都没猜中。
+   - 已编译 Qwen3-8B(lmax=512,16 位残差)三档验证周期:`N=4` 596 µs(整轮 760 µs,τ* = 1.62)、`N=8` 746 µs(整轮 911 µs,τ* = 1.94)、`N=16` 1085 µs(整轮 1251 µs,τ* = 2.67);按实测接受分布算,固定 `N=8` 即可从 1.22× 升至 1.52×,理想动态选档上限 1.87×。
+   - 已实现基于 `specdec.select_verify_bucket` / `best_bucket` 与 `LM(buckets=...)` 的按轮置信度动态选档(`dflash_chip.py --buckets 4,8,16 --costs ...`);下一步在真实权重上实测校准温度与端到端加速比。
    - 同时看能否把 N=16 的固定开销降下来，例如只在需要的地方用 16 位残差。
 
 ## 参考资料
