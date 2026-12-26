@@ -26,9 +26,10 @@ CTX_BUCKETS = (1, 2, 4, 8, 16)
 VERIFY_BUCKETS = (4, 8, 16)
 
 
-def fake(S, lmax, resid="bf16"):
+def fake(S, lmax, resid="bf16", head_shards=1, attn_shards=1, o_fmt="", down_shards=0, down_fmt=""):
     return QuantLlama(S, lmax, weights=defaultdict(lambda: 0.01), act=defaultdict(lambda: 0.01), out_fmt="bf16",
-                      resid_fmt=resid)
+                      resid_fmt=resid, head_shards=head_shards, attn_shards=attn_shards, o_fmt=o_fmt,
+                      down_shards=down_shards, down_fmt=down_fmt)
 
 
 def _compile_one_cost(args):
@@ -39,13 +40,15 @@ def _compile_one_cost(args):
 
 
 def costs(t, lmax, resid="bf16", target_chips=288, drafter_chips=48, ctx_chips=8, tp=8,
-          verify_buckets=VERIFY_BUCKETS, workers: int = 1):
+          verify_buckets=VERIFY_BUCKETS, workers: int = 1, head_shards: int = 1, attn_shards: int = 1,
+          o_fmt: str = "", down_shards: int = 0, down_fmt: str = ""):
     """各段程序的周期数:{名字: 周期}。默认编译目标模型 N=1 以及验证档位 N=4/8/16。"""
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
 
     jobs = []
-    tgt = fake(ST, lmax, resid)
+    tgt = fake(ST, lmax, resid, head_shards=head_shards, attn_shards=attn_shards, o_fmt=o_fmt,
+               down_shards=down_shards, down_fmt=down_fmt)
     jobs.append(("target1", tgt.mlir(1), t, target_chips, tp, False, True))
     for n in verify_buckets:
         n = int(n)
@@ -54,7 +57,8 @@ def costs(t, lmax, resid="bf16", target_chips=288, drafter_chips=48, ctx_chips=8
         jobs.append((f"target{n}_lo", tgt.mlir(n), t, target_chips, tp, False, True))
         tgt.hidden_out = tuple(range(ST.n_layers))
         jobs.append((f"target{n}", tgt.mlir(n), t, target_chips, tp, False, True))
-    dr = fake(SD, lmax, resid)
+    dr = fake(SD, lmax, resid, head_shards=head_shards, attn_shards=attn_shards, o_fmt=o_fmt,
+              down_shards=down_shards, down_fmt=down_fmt)
     jobs.append(("blk16", dr.mlir(16), t, drafter_chips, tp, True, True))
     qd = QuantDFlash(SD, DFlashCfg(), dr, cw=defaultdict(lambda: 0.01), cact={"": defaultdict(lambda: 0.01)})
     for n in CTX_BUCKETS:
@@ -83,15 +87,24 @@ def main():
     ap.add_argument("--resid", default="bf16", choices=["act", "bf16"])
     ap.add_argument("--verify-buckets", default="4,8,16", help="要编译的验证档位,逗号分隔")
     ap.add_argument("--workers", type=int, default=1, help="多进程并行编译各档程序(spawn)")
+    ap.add_argument("--head-shards", type=int, default=1, help="注意力按 head 切组数(如 8)")
+    ap.add_argument("--attn-shards", type=int, default=1, help="注意力序列并行段数")
+    ap.add_argument("--o-fmt", default="", help="head_shards>1 时 o_proj 部分和格式: '' / e4m3x2 / e4m3")
+    ap.add_argument("--down-shards", type=int, default=0, help="FFN down 行切分段数(0 = 关闭)")
+    ap.add_argument("--down-fmt", default="", help="down 行切分部分和格式: '' / e4m3x2 / e4m3")
     a = ap.parse_args()
     vbuckets = tuple(int(x) for x in a.verify_buckets.split(",") if x.strip())
     t = Target()
     t0 = time.time()
-    cf = f"dflash_costs_{a.lmax}_{a.resid}.json"
+    tag = (f"_h{a.head_shards}" if a.head_shards > 1 else "") + (f"_s{a.attn_shards}" if a.attn_shards > 1 else "") + \
+          (f"_o{a.o_fmt}" if a.o_fmt else "") + (f"_d{a.down_shards}{a.down_fmt}" if a.down_shards else "")
+    cf = f"dflash_costs_{a.lmax}_{a.resid}{tag}.json"
     c = json.load(open(cf)) if os.path.exists(cf) else {}
     need_keys = {"target1", "blk16"} | {f"target{n}" for n in vbuckets} | {f"ctx{n}" for n in CTX_BUCKETS}
     if not need_keys <= set(c):
-        c.update(costs(t, a.lmax, a.resid, verify_buckets=vbuckets, workers=a.workers))
+        c.update(costs(t, a.lmax, a.resid, verify_buckets=vbuckets, workers=a.workers,
+                       head_shards=a.head_shards, attn_shards=a.attn_shards, o_fmt=a.o_fmt,
+                       down_shards=a.down_shards, down_fmt=a.down_fmt))
         json.dump(c, open(cf, "w"))
     us = {k: t.cycles_to_us(v) for k, v in c.items()}
     print(f"各段程序(上下文容量 {a.lmax},残差 {a.resid},编译 {time.time() - t0:.1f}s):"

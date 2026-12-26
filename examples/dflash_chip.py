@@ -79,6 +79,9 @@ def main():
     ap.add_argument("--costs", default="", help="dflash_cycles.py 生成的周期 JSON,用于 best_bucket 动态选档")
     ap.add_argument("--min-conf", type=float, default=None, help="可选:按置信度阈值截断(不设则用 best_bucket)")
     ap.add_argument("--temp", type=float, default=1.0, help="drafter 置信度 softmax 温度")
+    ap.add_argument("--bf16-from", type=int, default=-1, help="选择性 16 位残差:从第 K 层起用 bf16,之前保持 FP8(-1 = 关闭)")
+    ap.add_argument("--head-shards", type=int, default=1, help="注意力按 head 切组数")
+    ap.add_argument("--o-fmt", default="", help="head_shards>1 时 o_proj 部分和格式")
     a = ap.parse_args()
     buckets = tuple(int(x) for x in a.buckets.split(",") if x.strip()) or None
     bucket_costs = None
@@ -113,8 +116,15 @@ def main():
 
     base = quantize(St, Wt, None, lmax=a.lmax, out_fmt="bf16", resid_fmt=a.resid, rec=rec_all)
     base.hidden_out = tuple(cfg.layers)
+    if a.bf16_from >= 0:
+        base.resid_bf16_layers = tuple(range(a.bf16_from, St.n_layers))
+    if a.head_shards > 1:
+        base.head_shards = a.head_shards
+        base.o_fmt = a.o_fmt
     kv = [f"{n}{l}" for l in range(St.n_layers) for n in "kv"]
     sink, main_ = base, variant(base, rec=rec_dec, share=kv)
+    main_.resid_bf16_layers = base.resid_bf16_layers
+    main_.head_shards, main_.o_fmt = base.head_shards, base.o_fmt
 
     t0 = time.time()
     rec_b, rec_cm, rec_cs = {}, {}, {}

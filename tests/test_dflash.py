@@ -243,3 +243,40 @@ def test_spec_dflash_dynamic_buckets(mdl, backend):
     assert select_verify_bucket([0.1] * 15, step) == 4
     assert select_verify_bucket([0.95] * 6 + [0.05] * 9, step) == 8
     assert select_verify_bucket([0.97] * 15, step) == 16
+
+
+@pytest.mark.parametrize("o_fmt", ["", "e4m3"])
+def test_qwen3_head_shards_and_selective_bf16_byte_exact(o_fmt):
+    """Qwen3(qk_norm + RoPE)按 head 切(QKV/q_norm/k_norm/RoPE 全本地,含跨 320 tile 边界) + 选择性 16 位残差:
+    多芯片模拟与参考实现逐字节一致。"""
+    rng = np.random.default_rng(23)
+    d, h, kvh, hd, ff, vv = 480, 6, 2, 80, 640, 64
+    St = LlamaShape(2, d, h, kvh, hd, ff, vv, 1e-6, 1e4, qk_norm=True)
+    n_ = lambda o, i: rng.normal(0, 1 / math.sqrt(i), (o, i))    # noqa: E731
+    Wt = {"emb": rng.normal(0, 1, (vv, d)), "lm": n_(vv, d), "nf": 1 + 0.2 * rng.normal(size=d)}
+    for l in range(St.n_layers):
+        Wt[l] = {"n1": 1 + 0.2 * rng.normal(size=d), "n2": 1 + 0.2 * rng.normal(size=d),
+                 "q": n_(h * hd, d), "k": n_(kvh * hd, d), "v": n_(kvh * hd, d), "o": n_(d, h * hd),
+                 "qn": 1 + 0.3 * rng.normal(size=hd), "kn": 1 + 0.3 * rng.normal(size=hd),
+                 "g": n_(ff, d), "u": n_(ff, d), "d": n_(d, ff)}
+    rec, hid = {}, {}
+    float_forward(St, Wt, [1, 3, 5, 7, 9], rec, hid=hid)
+    rec["feat"] = float(max(np.abs(hid[1]).max(), np.abs(hid[2]).max()))
+    q = quantize(St, Wt, None, lmax=8, out_fmt="bf16", resid_fmt="act", rec=rec)
+    q.head_shards = 2
+    q.o_fmt = o_fmt
+    q.resid_bf16_layers = (1,)                    # 第 0 层 FP8 残差,第 1 层自动升 16 位 bf16
+    q.hidden_out = (0, 1)
+    N = 4
+    x = dict(q.step_inputs([2, 4, 6, 8], [3, 4, 5, 6]), **q.weights_for(St.n_layers))
+    x["mask"] = causal_mask(N, q.lmax)
+    for l in range(St.n_layers):
+        x[f"kcL{l}"] = encode(rng.normal(0, 30, (q.lmax, St.kvd)), "e4m3")
+        x[f"vcL{l}"] = encode(rng.normal(0, 30, (q.lmax, St.kvd)), "e4m3")
+    text = q.mlir(N)
+    c = compile_mlir(text, n_chips=2, tp=2, cache=False)
+    out, st = run(c, x)
+    ref = reference_all(text, x)
+    for k in ref:
+        assert np.array_equal(out[k], ref[k]), k
+    assert st.cycles == c.sched.makespan

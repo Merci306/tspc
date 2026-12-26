@@ -157,11 +157,20 @@ class QuantLlama:
     act_fmt: str = "e4m3"
     weight_fmt: str = "i8"                       # "i8"(逐通道 int8)或 "nvfp4"(E2M1 + 每 16 个一个 E4M3 块 scale)
     resid_fmt: str = "act"                       # 残差流的格式:"act"(与激活相同)或 "bf16"(16 位,双 E4M3)
+    resid_bf16_layers: tuple | None = None       # 选择性 16 位残差:非空时仅这些层用 16 位残差,其余层保持 act_fmt(如 (6..35))
     out_fmt: str = "act"                         # logits 的格式:"act" 或 "bf16"(FP8 logits 的前几名常被舍成同一个值,argmax 失真)
+    attn_shards: int = 1                         # 注意力序列并行段数(> 1 切位置到多芯片)
+    head_shards: int = 1                         # 注意力按 head 切组数(> 1 时 QKV 谁要谁算,o_proj 按 k_block 行切分)
+    o_fmt: str = ""                              # head_shards > 1 时 o_proj 行切分部分和格式:"" = float32;"e4m3x2" / "e4m3"
     down_shards: int = 0                         # > 0:FFN 的 down 按行切分(Megatron 式,k_shards)
     down_fmt: str = ""                           # 行切分部分和的传输格式:"" = float32;"e4m3x2" / "e4m3"
     fold_norm: bool = False                      # RMSNorm 融进后面的矩阵乘(权重已折进 W,r 在输出重量化时乘上)
     hidden_out: tuple = ()                       # 额外返回这些层的输出(FP8,scale = act["feat"];DFlash 的上下文特征)
+
+    def _layer_bf16(self, l: int) -> bool:
+        if self.resid_bf16_layers is not None:
+            return l in self.resid_bf16_layers
+        return self.resid_fmt == "bf16"
 
     @property
     def logits_fmt(self):
@@ -180,7 +189,7 @@ class QuantLlama:
 
     def step_inputs(self, tokens, positions):
         S = self.S
-        x = encode(self.emb[list(tokens)] / self.act["h0"], "e4m3x2" if self.resid_fmt == "bf16" else self.act_fmt)
+        x = encode(self.emb[list(tokens)] / self.act["h0"], "e4m3x2" if self._layer_bf16(0) else self.act_fmt)
         cq, sq = rope_tables(positions, S.heads, S.head_dim, S.theta)
         ck, sk = rope_tables(positions, S.kv_heads, S.head_dim, S.theta)
         return {"x": x, "cos": cq, "sin": sq, "cosk": ck, "sink": sk}
@@ -191,20 +200,27 @@ class QuantLlama:
         d, H, KVH, hd, F, Vv, kvd, Lm = S.d, S.heads, S.kv_heads, S.head_dim, S.ffn, S.vocab, S.kvd, self.lmax
         AT = ACT_TYPE[self.act_fmt][0]
         T = lambda n, e=AT: f"tensor<{N}x{n}x{e}>"            # noqa: E731   激活默认用 act_fmt
-        RT = "bf16" if self.resid_fmt == "bf16" else AT        # 残差流的元素类型
+        rt_of = lambda l: "bf16" if self._layer_bf16(l) else AT    # noqa: E731
+        RT0 = rt_of(0)
         body, cnt = ["  %c0 = arith.constant 0 : i32"], [0]
-        args = [f"%x: {T(d, RT)}", f"%mask: tensor<{N}x{Lm + N}xi8>", f"%cos: {T(H * hd, 'i8')}", f"%sin: {T(H * hd, 'i8')}",
+        args = [f"%x: {T(d, RT0)}", f"%mask: tensor<{N}x{Lm + N}xi8>", f"%cos: {T(H * hd, 'i8')}", f"%sin: {T(H * hd, 'i8')}",
                 f"%cosk: {T(kvd, 'i8')}", f"%sink: {T(kvd, 'i8')}"]
 
         def fresh(p):
             cnt[0] += 1
             return f"%{p}{cnt[0]}"
 
-        def lin(x, K, wname, Nn, OT=None, ks=0):
+        def lin(x, K, wname, Nn, OT=None, ks=0, kb=0, kf=None):
             e, z, acc, y = fresh("e"), fresh("z"), fresh("a"), fresh("y")
-            kp = ""                                               # 行切分(只用于 down)
+            kp = ""                                               # 行切分(down 或按 head 切时的 o_proj)
             if ks:
-                kp = f" <{{k_shards = {ks} : i64" + (f', k_fmt = "{self.down_fmt}"' if self.down_fmt else "") + "}>"
+                fmt_ = self.down_fmt if kf is None else kf
+                parts_ = [f"k_shards = {ks} : i64"]
+                if kb:
+                    parts_.append(f"k_block = {kb} : i64")
+                if fmt_:
+                    parts_.append(f'k_fmt = "{fmt_}"')
+                kp = f" <{{{', '.join(parts_)}}}>"
             YT = T(Nn, OT) if OT else T(Nn)                      # 输出类型(默认与激活相同)
             if self.weight_fmt == "nvfp4":
                 body.extend([
@@ -240,23 +256,23 @@ class QuantLlama:
             args.extend([f"%w{wname}: tensor<{K}x{Nn}xi8>", f"%s{wname}: tensor<{Nn}xf32>"])
             return y
 
-        def rms_r(x, s_in):
+        def rms_r(x, s_in, rt):
             r = fresh("rr")
             body.append(f'  {r} = "tsp.rms_r"({x}) <{{scale_in = {s_in:.10e} : f64, eps = {S.eps:.6e} : f64}}> : '
-                        f'({T(d, RT)}) -> tensor<{N}xf32>')
+                        f'({T(d, rt)}) -> tensor<{N}xf32>')
             return r
 
-        def norm(x, wname, s_in, s_out):
+        def norm(x, wname, s_in, s_out, rt):
             y = fresh("n")
             body.append(f'  {y} = "tsp.rmsnorm"({x}, %{wname}) <{{scale_in = {s_in:.10e} : f64, '
-                        f'scale_out = {s_out:.10e} : f64, eps = {S.eps:.6e} : f64}}> : ({T(d, RT)}, tensor<{d}xi8>) -> {T(d)}')
+                        f'scale_out = {s_out:.10e} : f64, eps = {S.eps:.6e} : f64}}> : ({T(d, rt)}, tensor<{d}xi8>) -> {T(d)}')
             args.append(f"%{wname}: tensor<{d}xi8>")
             return y
 
-        def add(x, y, sa, sb):
+        def add(x, y, sa, sb, rt_in, rt_out):
             z = fresh("r")
             body.append(f'  {z} = "tsp.add"({x}, {y}) <{{scale_a = {sa:.10e} : f64, scale_b = {sb:.10e} : f64}}> '
-                        f": ({T(d, RT)}, {T(d)}) -> {T(d, RT)}")
+                        f": ({T(d, rt_in)}, {T(d)}) -> {T(d, rt_out)}")
             return z
 
         def qkn(x, D, which, l, P):              # Qwen3:投影之后逐 head 的 RMSNorm(q_norm / k_norm)
@@ -275,17 +291,21 @@ class QuantLlama:
                         f"({T(D)}, {T(D, 'i8')}, {T(D, 'i8')}) -> {T(D)}")
             return y
 
-        h, kv_out, hid_out = "%x", [], []
+        sh_p = (f', seq_shards = {self.attn_shards} : i64' if self.attn_shards > 1 else '') + \
+               (f', head_shards = {self.head_shards} : i64' if self.head_shards > 1 else '')
+        h, rt_cur, kv_out, hid_out = "%x", RT0, [], []
         for l in range(L):
             P = f"L{l}"
             sh, sa_ = a[f"h{l}"], a[f"a{l}"]
-            if self.fold_norm:
-                r1 = rms_r(h, sh)
+            rt_next = rt_of(l + 1) if l + 1 < L else rt_cur
+            fold_l = self.fold_norm and rt_cur != "bf16"
+            if fold_l:
+                r1 = rms_r(h, sh, rt_cur)
                 q = rope(qkn(lin_r(h, d, f"q{P}", H * hd, r1), H * hd, "q", l, P), H * hd, "cos", "sin")
                 k = rope(qkn(lin_r(h, d, f"k{P}", kvd, r1), kvd, "k", l, P), kvd, "cosk", "sink")
                 v = lin_r(h, d, f"v{P}", kvd, r1)
             else:
-                an = norm(h, f"n1{P}", sh, sh * self.weights[f"n1{P}s"] / sa_)
+                an = norm(h, f"n1{P}", sh, sh * self.weights[f"n1{P}s"] / sa_, rt_cur)
                 q = rope(qkn(lin(an, d, f"q{P}", H * hd), H * hd, "q", l, P), H * hd, "cos", "sin")
                 k = rope(qkn(lin(an, d, f"k{P}", kvd), kvd, "k", l, P), kvd, "cosk", "sink")
                 v = lin(an, d, f"v{P}", kvd)
@@ -294,17 +314,22 @@ class QuantLlama:
             body.append(f'  {att} = "tsp.attention"({q}, %kc{P}, %vc{P}, {k}, {v}, %mask) <{{heads = {H} : i64, '
                         f'kv_heads = {KVH} : i64, head_dim = {hd} : i64, '
                         f'scale_qk = {a[f"q{l}"] * a[f"k{l}"] / math.sqrt(hd):.10e} : f64, '
-                        f'scale_out = {a[f"v{l}"] / (127.0 * a[f"att{l}"]):.10e} : f64}}> : '
+                        f'scale_out = {a[f"v{l}"] / (127.0 * a[f"att{l}"]):.10e} : f64{sh_p}}}> : '
                         f'({T(H * hd)}, {cache}, {cache}, {T(kvd)}, {T(kvd)}, '
                         f'tensor<{N}x{Lm + N}xi8>) -> {T(H * hd)}')
             args += [f"%kc{P}: {cache}", f"%vc{P}: {cache}"]
-            o = lin(att, H * hd, f"o{P}", d)
-            h = add(h, o, sh / a[f"hm{l}"], a[f"o{l}"] / a[f"hm{l}"])
-            if self.fold_norm:
-                r2 = rms_r(h, a[f"hm{l}"])
+            if self.head_shards > 1:
+                sp_ = max(1, self.attn_shards)
+                o = lin(att, H * hd, f"o{P}", d, ks=self.head_shards * sp_,
+                        kb=(H // self.head_shards) * hd // sp_, kf=self.o_fmt)
+            else:
+                o = lin(att, H * hd, f"o{P}", d)
+            h = add(h, o, sh / a[f"hm{l}"], a[f"o{l}"] / a[f"hm{l}"], rt_cur, rt_cur)
+            if fold_l:
+                r2 = rms_r(h, a[f"hm{l}"], rt_cur)
                 g, u = lin_r(h, d, f"g{P}", F, r2), lin_r(h, d, f"u{P}", F, r2)
             else:
-                m = norm(h, f"n2{P}", a[f"hm{l}"], a[f"hm{l}"] * self.weights[f"n2{P}s"] / a[f"m{l}"])
+                m = norm(h, f"n2{P}", a[f"hm{l}"], a[f"hm{l}"] * self.weights[f"n2{P}s"] / a[f"m{l}"], rt_cur)
                 g, u = lin(m, d, f"g{P}", F), lin(m, d, f"u{P}", F)
             silu = make_lut(lambda t: t / (1 + np.exp(-t)), a[f"g{l}"], a[f"sg{l}"], self.act_fmt, self.act_fmt)
             sg, gu = fresh("sg"), fresh("gu")
@@ -313,15 +338,16 @@ class QuantLlama:
                         f": ({T(F)}, {T(F)}) -> {T(F)}")
             dn = lin(gu, F, f"d{P}", d, ks=self.down_shards)
             hprev = h
-            h = add(h, dn, a[f"hm{l}"] / a[f"h{l + 1}"], a[f"dn{l}"] / a[f"h{l + 1}"])
+            h = add(h, dn, a[f"hm{l}"] / a[f"h{l + 1}"], a[f"dn{l}"] / a[f"h{l + 1}"], rt_cur, rt_next)
             kv_out += [(k, kvd), (v, kvd)]
             if l in self.hidden_out:               # 同一个残差加按特征的 scale 再写一份(FP8;DFlash 的上下文特征)
                 ft = fresh("ft")
                 body.append(f'  {ft} = "tsp.add"({hprev}, {dn}) <{{scale_a = {a[f"hm{l}"] / a["feat"]:.10e} : f64, '
-                            f'scale_b = {a[f"dn{l}"] / a["feat"]:.10e} : f64}}> : ({T(d, RT)}, {T(d)}) -> {T(d)}')
+                            f'scale_b = {a[f"dn{l}"] / a["feat"]:.10e} : f64}}> : ({T(d, rt_cur)}, {T(d)}) -> {T(d)}')
                 hid_out.append(ft)
+            rt_cur = rt_next
         sl = a[f"h{L}"]
-        f = norm(h, "nf", sl, sl * self.weights["nfs"] / a["f"])
+        f = norm(h, "nf", sl, sl * self.weights["nfs"] / a["f"], rt_cur)
         LT = "bf16" if self.out_fmt == "bf16" else None        # logits 的元素类型(None = 与激活相同)
         logits = lin(f, d, "lm", Vv, OT=LT)
         rets = [(logits, Vv)] + kv_out + [(x_, d) for x_ in hid_out]
