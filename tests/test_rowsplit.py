@@ -73,3 +73,58 @@ func.func @mlp(%x: tensor<1x640xf8E4M3FN>, %w: tensor<640x960xi8>, %s: tensor<96
         out, st = run(c, x)
         assert np.array_equal(out["out"], reference_all(text, x)["out"])
         assert st.cycles == c.sched.makespan
+
+
+@pytest.mark.parametrize("kf", ["", "e4m3x2", "e4m3"])
+def test_rowsplit_fold_norm_requant_r(kf):
+    """行切分 + fold_norm(tsp.rms_r + tsp.requant_r) + 残差加融合:标量与逐通道 scale 均逐字节对拍。"""
+    from tspc.numerics import encode
+    rng = np.random.default_rng(11)
+    kfmt = f', k_fmt = "{kf}"' if kf else ""
+    text = f"""
+func.func @f(%x: tensor<2x640xf8E4M3FN>, %w: tensor<640x640xi8>, %s: tensor<640xf32>) -> tensor<2x640xf8E4M3FN> {{
+  %c0 = arith.constant 0 : i32
+  %r = "tsp.rms_r"(%x) <{{scale_in = 5.0e-02 : f64, eps = 1.0e-05 : f64}}> : (tensor<2x640xf8E4M3FN>) -> tensor<2xf32>
+  %e = tensor.empty() : tensor<2x640xi32>
+  %z = linalg.fill ins(%c0 : i32) outs(%e : tensor<2x640xi32>) -> tensor<2x640xi32>
+  %a = linalg.matmul ins(%x, %w : tensor<2x640xf8E4M3FN>, tensor<640x640xi8>) outs(%z : tensor<2x640xi32>) -> tensor<2x640xi32>
+  %y = "tsp.requant_r"(%a, %r, %s) <{{k_shards = 2 : i64{kfmt}}}> : (tensor<2x640xi32>, tensor<2xf32>, tensor<640xf32>) -> tensor<2x640xf8E4M3FN>
+  %o = "tsp.add"(%x, %y) <{{scale_a = 0.5 : f64, scale_b = 0.5 : f64}}> : (tensor<2x640xf8E4M3FN>, tensor<2x640xf8E4M3FN>) -> tensor<2x640xf8E4M3FN>
+  func.return %o : tensor<2x640xf8E4M3FN>
+}}
+"""
+    x = {"x": encode(rng.normal(0, 30, (2, 640)), "e4m3"), "w": rng.integers(-127, 128, (640, 640), dtype=np.int8),
+         "s": (rng.uniform(0.5, 2, 640) * 3e-4).astype(np.float32)}
+    c = compile_mlir(text, n_chips=2, tp=2, cache=False)
+    out, st = run(c, x)
+    assert np.array_equal(out["out"], reference_all(text, x)["out"])
+    assert st.cycles == c.sched.makespan
+
+
+@pytest.mark.parametrize("kf", ["", "e4m3x2", "e4m3"])
+@pytest.mark.parametrize("fuse_add", [False, True])
+def test_rowsplit_bias_byte_exact(kf, fuse_add):
+    """行切分 + int32 bias(含 float32 / e4m3x2 / e4m3 部分和与残差加融合)逐字节对拍。"""
+    from tspc.numerics import encode
+    rng = np.random.default_rng(19)
+    kfmt = f', k_fmt = "{kf}"' if kf else ""
+    tail = ('  %o = "tsp.add"(%x, %y) <{scale_a = 0.5 : f64, scale_b = 0.5 : f64}> : '
+            '(tensor<2x640xf8E4M3FN>, tensor<2x640xf8E4M3FN>) -> tensor<2x640xf8E4M3FN>\n'
+            '  func.return %o : tensor<2x640xf8E4M3FN>') if fuse_add else '  func.return %y : tensor<2x640xf8E4M3FN>'
+    text = f"""
+func.func @f(%x: tensor<2x640xf8E4M3FN>, %w: tensor<640x640xi8>, %b: tensor<640xi32>) -> tensor<2x640xf8E4M3FN> {{
+  %c0 = arith.constant 0 : i32
+  %e = tensor.empty() : tensor<2x640xi32>
+  %z = linalg.fill ins(%c0 : i32) outs(%e : tensor<2x640xi32>) -> tensor<2x640xi32>
+  %a = linalg.matmul ins(%x, %w : tensor<2x640xf8E4M3FN>, tensor<640x640xi8>) outs(%z : tensor<2x640xi32>) -> tensor<2x640xi32>
+  %y = "tsp.requant"(%a, %b) <{{scale = 3.0e-04 : f64, k_shards = 2 : i64{kfmt}}}> : (tensor<2x640xi32>, tensor<640xi32>) -> tensor<2x640xf8E4M3FN>
+{tail}
+}}
+"""
+    x = {"x": encode(rng.normal(0, 30, (2, 640)), "e4m3"),
+         "w": rng.integers(-127, 128, (640, 640), dtype=np.int8),
+         "b": rng.integers(-20000, 20000, 640, dtype=np.int32)}
+    c = compile_mlir(text, n_chips=2, tp=2, cache=False)
+    out, st = run(c, x)
+    assert np.array_equal(out["out"], reference_all(text, x)["out"])
+    assert st.cycles == c.sched.makespan

@@ -37,12 +37,30 @@ def attn_cycles(t: Target, NL: int, J: int, kvd: int = 0, shards: int = 1, out_v
     if shards > 1:
         return (attn_cycles(t, cdiv(NL, shards), J, kvd)
                 + t.c2c_latency + t.c2c_ser * (out_vecs + 4) + 120)
-    inst = math.ceil(t.vl / min(t.install_rows_per_cycle, t.streams_per_dir // t.mxm_planes_per_side))
+    r_eff = min(t.install_rows_per_cycle, t.streams_per_dir // t.mxm_planes_per_side)
+    inst = math.ceil(t.vl / r_eff)
+    nb = cdiv(NL, t.vl)
+    rem = NL - (nb - 1) * t.vl
+    av = (nb - 1) * max(inst, J) + max(math.ceil(rem / r_eff), J)
     qtiles = cdiv(J, t.vl)                     # query 超过 320 个时要多块 q 权重,K 要多流几遍
-    extra = cdiv(NL, t.vl) * J + inst if cdiv(kvd, t.vl) >= t.n_planes else 0
-    return 2 * NL * qtiles + cdiv(NL, t.vl) * max(inst, J) + 450 + extra
+    extra = nb * J + math.ceil(min(t.vl, NL) / r_eff) if cdiv(kvd, t.vl) >= t.n_planes else 0
+    return 2 * NL * qtiles + av + 420 + extra
 
 
+def rmsnorm_cycles(t: Target, d: int, batch: int = 1) -> float:
+    """一层 RMSNorm 的解析周期估算:Phase 1(sqf -> 全 1 矩阵求和 -> rms) + Phase 2(rmsmul -> 写回)。"""
+    half = t.mem_slices_per_side / 2 + 2
+    full = t.mem_slices_per_side + 2
+    T = cdiv(d, t.vl)
+    p1 = t.lat_mem_read + half + t.lat_vxm + full + T * batch + t.lat_mxm + full + t.lat_vxm
+    p2 = t.lat_mem_read + half + t.lat_vxm + half + 1 + T * batch
+    return p1 + p2
+
+
+def elemwise_cycles(t: Target, width: int, batch: int = 1, tp: int = 1) -> float:
+    """单个逐元素阶段(残差加 / lut / mul)经 VXM 的解析周期估算。"""
+    half = t.mem_slices_per_side / 2 + 2
+    return t.lat_mem_read + half + t.lat_vxm + half + 1 + cdiv(cdiv(width, t.vl), max(1, tp)) * batch
 def best_attn_cycles(t: Target, NL: int, batch: int, heads: int, hd: int, kvd: int, tp: int) -> float:
     """tp 颗芯片上做一层注意力:位置切 S 段(S 整除 tp、S ≤ 8)× head 分 tp/S 组,取最快的。"""
     best = None
@@ -84,12 +102,15 @@ def chain_cycles(layers: list[Layer], t: Target, n_chips: int = 1, tp: int = 1,
             count[(c, p)] += KT
             out_tiles[c] += 1
         end = 0.0
-        if ly.fixed is not None:                 # 注意力核心:占用本 stage 所有 plane,串行
+        if ly.fixed is not None:                 # 注意力核心或固定开销段(如 RMSNorm / 逐元素算子)
             end = ready + ly.fixed
-            for c in chips:
-                for p in range(t.n_planes):
-                    plane_free[(c, p)] = end
-            bd["注意力核心"] += ly.fixed
+            if ly.name == "attn":
+                for c in chips:
+                    for p in range(t.n_planes):
+                        plane_free[(c, p)] = end
+                bd["注意力核心"] += ly.fixed
+            else:
+                bd["norm/逐元素"] += ly.fixed
             count = {k: 0 for k in count}
         for (c, p), n in count.items():
             if ly.fixed is not None:
@@ -100,16 +121,20 @@ def chain_cycles(layers: list[Layer], t: Target, n_chips: int = 1, tp: int = 1,
             plane_free[(c, p)] = last_act
             end = max(end, last_act + ly.B)
         compute = 0.0 if ly.fixed is not None else end - ready
-        ready = end + out_lat
+        step_out_lat = 0.0 if (ly.fixed is not None and ly.name != "attn") else out_lat
+        ready = end + step_out_lat
         nxt = stage_of(i + 1) if i + 1 < L else None
-        if nxt is not None and (tp > 1 or nxt != s):     # 最后一层的输出留在本芯片,由 host 取走
-            # 每颗芯片把自己的输出 tile 发给需要它的芯片;不同目的芯片走不同链路,并行
-            n_vec = max(out_tiles.values()) * ly.B
+        if nxt is not None and (ly.fixed is None or ly.name == "attn") and (tp > 1 or nxt != s):     # 最后一层的输出留在本芯片,由 host 取走
+            # 跨 node 边界时所有输出 tile 都要经过唯一一条 node 间链路(7 -> 8);同 node 内各芯片并行走各自链路
+            cross_node = nxt != s and (s * tp) // t.chips_per_node != (nxt * tp) // t.chips_per_node
+            n_vec = (NT if cross_node else max(out_tiles.values())) * ly.B
             span = (ly.fixed or 0) + max(count.values(), default=0) * Tt
-            ready += link_lat + max(0.0, n_vec * t.c2c_ser - span)
-            bd["链路"] += link_lat + max(0.0, n_vec * t.c2c_ser - span)
+            hops = 2 if cross_node else 1
+            extra_link = hops * link_lat + max(0.0, n_vec * t.c2c_ser - span)
+            ready += extra_link
+            bd["链路"] += extra_link
         bd["计算(装权重/matvec)"] += compute
-        bd["流水延迟(横穿芯片)"] += out_lat
+        bd["流水延迟(横穿芯片)"] += step_out_lat
     return int(round(ready))
 
 
@@ -187,17 +212,21 @@ LLAMA3_8B = DecoderConfig("Llama-3-8B", 32, 4096, 14336, 32, 8, 128, 128256)
 
 def decoder_layers(cfg: DecoderConfig, ctx: int, batch: int = 1, t: Target = Target(), tp: int = 1,
                    seq_parallel: bool = True):
-    """一个 transformer 层表示成串行的段:QKV -> 注意力核心 -> O -> gate+up -> down。
+    """一个 transformer 层表示成串行的段:RMSNorm -> QKV -> 注意力核心 -> O -> 残差加+RMSNorm -> gate+up -> SwiGLU -> down。
     注意力核心按 tsp.attention 的实现计时(attn_cycles,经周期级模拟拟合)。stage 内 tp 颗芯片可以按位置切 S 段
-    (序列并行,S ≤ 8)、再把 head 分成 tp/S 组,取最快的组合:位置切得越多 2·L 越小,但每颗芯片的 query 越多;
-    seq_parallel=False 时只按 head 切(两遍 softmax 的 2·L 不随 TP 减少)。
-    norm 的延迟忽略。batch = 同时处理的 token 数(投机解码验证 N 个候选时 batch = N)。"""
+    (序列并行,S ≤ 8)、再把 head 分成 tp/S 组,取最快的组合;同时计入两段 RMSNorm、残差加与 SwiGLU 逐元素延迟。"""
     kvd = cfg.kv_heads * cfg.head_dim
     attn = best_attn_cycles(t, ctx + batch, batch, cfg.heads, cfg.head_dim, kvd, tp if seq_parallel else 1)
-    return [Layer(cfg.d, cfg.d + 2 * kvd, batch, "QKV"),
+    norm_c = rmsnorm_cycles(t, cfg.d, batch)
+    ew_add = elemwise_cycles(t, cfg.d, batch, tp)
+    ew_swiglu = 2 * elemwise_cycles(t, cfg.ffn, batch, tp)
+    return [Layer(0, cfg.d, batch, "norm1", fixed=norm_c),
+            Layer(cfg.d, cfg.d + 2 * kvd, batch, "QKV"),
             Layer(0, cfg.heads * cfg.head_dim, batch, "attn", fixed=attn),
             Layer(cfg.d, cfg.d, batch, "O"),
+            Layer(0, cfg.d, batch, "add+norm2", fixed=ew_add + norm_c),
             Layer(cfg.d, 2 * cfg.ffn, batch, "gate+up"),
+            Layer(0, cfg.ffn, batch, "swiglu", fixed=ew_swiglu),
             Layer(cfg.ffn, cfg.d, batch, "down")]
 
 

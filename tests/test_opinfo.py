@@ -103,7 +103,7 @@ def cases():
 # 降级时明确报“不支持”的组合(改动支持范围时同步更新这张表)
 UNSUPPORTED = {
     "matmul/bf16->e4m3/320x320/1片", "matmul/bf16->e4m3/320x320/2片", "matmul/bf16->e4m3/500x700/1片",
-    "matmul/bf16->e4m3/500x700/2片", "lut/bf16", "layernorm/bf16->e4m3/320", "layernorm/bf16->e4m3/700",
+    "matmul/bf16->e4m3/500x700/2片", "lut/bf16",
     "mul/bf16+e4m3->bf16/320", "mul/bf16+e4m3->bf16/500", "mul/e4m3+bf16->e4m3/320", "mul/e4m3+bf16->e4m3/500",
 }
 

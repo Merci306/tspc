@@ -16,7 +16,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 import numpy as np
-from xdsl.dialects.builtin import DenseArrayBase
+from xdsl.dialects.builtin import DenseArrayBase, FloatAttr, IntegerAttr, StringAttr, UnitAttr
 
 from . import numerics as nm
 from .dialect import LinkType, OutputOp, PreloadOp
@@ -28,7 +28,7 @@ class Hazard(Exception):
     pass
 
 
-@dataclass
+@dataclass(slots=True)
 class Instr:
     cycle: int
     chip: int
@@ -56,7 +56,14 @@ def _iattr(op, name):
 
 
 def _pyval(v):
-    if isinstance(v, DenseArrayBase):
+    tv = type(v)
+    if tv is IntegerAttr or tv is FloatAttr:
+        return v.value.data
+    if tv is StringAttr:
+        return v.data
+    if tv is UnitAttr:
+        return True
+    if tv is DenseArrayBase:
         return list(v.get_values())
     if hasattr(v, "value"):
         return v.value.data
@@ -64,44 +71,61 @@ def _pyval(v):
 
 
 def _host(op):
-    return (chip_of(op), op.slice.data, op.addr.value.data, op.tensor.data,
-            tuple(a.value.data for a in op.index.data))
+    p = op.properties
+    ch = p.get("chip")
+    return (ch.value.data if ch is not None else 0, p["slice"].data, p["addr"].value.data, p["tensor"].data,
+            tuple(a.value.data for a in p["index"].data))
 
 
 def emit(prog) -> Binary:
     """把调度后的 tsp.program 变成扁平指令表(“二进制”)。"""
     vid = {}
     instrs, preloads, outputs = [], [], []
+    op_out_meta = {}          # op -> (dir, streams_tuple)
     for op in prog.body.block.ops:
-        if isinstance(op, PreloadOp):
-            byte = op.byte.value.data if op.byte is not None else None
-            xform = op.xform.data if op.xform is not None else None
-            preloads.append(_host(op) + (byte, xform))
+        tp = type(op)
+        if tp is PreloadOp:
+            p = op.properties
+            b = p.get("byte")
+            xf = p.get("xform")
+            preloads.append(_host(op) + (b.value.data if b is not None else None, xf.data if xf is not None else None))
             continue
-        if isinstance(op, OutputOp):
-            byte = op.byte.value.data if op.byte is not None else None
-            outputs.append(_host(op) + (tuple(a.value.data for a in op.shape.data), byte))
+        if tp is OutputOp:
+            p = op.properties
+            b = p.get("byte")
+            outputs.append(_host(op) + (tuple(a.value.data for a in p["shape"].data), b.value.data if b is not None else None))
             continue
-        if "cycle" not in op.attributes:
+        attrs = op.attributes
+        cyc_a = attrs.get("cycle")
+        if cyc_a is None:
             raise ValueError(f"{op.name} 没有 cycle 属性:先运行 tsp-schedule")
         ins, link_in = [], None
         for v in op.operands:
-            if isinstance(v.type, LinkType):
+            if type(v.type) is LinkType:
                 link_in = vid[v]
                 continue
             p = v.owner
-            ins.append((vid[v], _iattr(p, "dir"), [s.value.data for s in p.attributes["streams"].data]))
+            meta = op_out_meta.get(p)
+            if meta is None:
+                pa = p.attributes
+                meta = op_out_meta[p] = (pa["dir"].value.data, [s.value.data for s in pa["streams"].data])
+            ins.append((vid[v], meta[0], meta[1]))
         out, link_out = None, None
         if op.results:
             r = op.results[0]
-            vid[r] = len(vid)
-            if isinstance(r.type, LinkType):
-                link_out = vid[r]
+            rv = len(vid)
+            vid[r] = rv
+            if type(r.type) is LinkType:
+                link_out = rv
             else:
-                out = (vid[r], _iattr(op, "dir"), [s.value.data for s in op.attributes["streams"].data])
+                meta = op_out_meta.get(op)
+                if meta is None:
+                    meta = op_out_meta[op] = (attrs["dir"].value.data, [s.value.data for s in attrs["streams"].data])
+                out = (rv, meta[0], meta[1])
         args = {k: _pyval(v) for k, v in op.properties.items() if k != "chip"}
-        src = op.attributes.get("src")
-        instrs.append(Instr(_iattr(op, "cycle"), chip_of(op), unit_of(op), port_of(op), op.name,
+        src = attrs.get("src")
+        ch_a = op.properties.get("chip")
+        instrs.append(Instr(cyc_a.value.data, ch_a.value.data if ch_a is not None else 0, unit_of(op), port_of(op), op.name,
                             args, ins, out, link_in, link_out, src.value.data if src is not None else None))
     instrs.sort(key=lambda i: i.cycle)
     nk = prog.attributes.get("node_kinds")
@@ -131,7 +155,9 @@ class Simulator:
         self.dry_pend, self.dry_acc = defaultdict(set), defaultdict(set)
         V = t.vl
         self.sram = {}                                  # (chip, slice, addr) -> int8[V]
-        self.lanes = defaultdict(list)                  # (chip, d, s, k) -> [(pos, vid, data)]
+        self.lanes = {}                                 # (chip, d, s, k) -> [(pos, vid, data)]
+        self._expire = defaultdict(list)                # 最大可读周期 -> [(chip, d, s, k)],滑窗回收已移出芯片的对角线
+        self._width = t.width
         self.links = {}                                 # (chip, link, 到达周期) -> (vid, data)
         self.planes = defaultdict(lambda: {"active": np.zeros((V, V), np.int64),
                                            "shadow": np.zeros((V, V), np.int64), "acc": {}})
@@ -152,24 +178,46 @@ class Simulator:
     def _fetch(self, ch, x, pos, cycle, who):
         vid, d, streams = x
         data = None
+        lanes = self.lanes
+        k = pos - d * cycle
         for s in streams:
-            k = pos - d * cycle
-            cand = [e for e in self.lanes.get((ch, d, s, k), ()) if (e[0] < pos if d > 0 else e[0] > pos)]
-            if not cand:
+            entries = lanes.get((ch, d, s, k))
+            if not entries:
                 raise Hazard(f"{who} @ 第 {cycle} 拍 位置 {pos}: stream {s}(dir {d:+d})上没有数据,期望 v{vid}")
-            e = max(cand, key=lambda e: e[0]) if d > 0 else min(cand, key=lambda e: e[0])
-            if e[1] != vid:
-                raise Hazard(f"{who} @ 第 {cycle} 拍 位置 {pos}: stream {s} 上是 v{e[1]},期望 v{vid}(时序错位)")
-            data = e[2] if data is None else data
+            best = None
+            if d > 0:
+                for e in entries:
+                    if e[0] < pos and (best is None or e[0] > best[0]):
+                        best = e
+            else:
+                for e in entries:
+                    if e[0] > pos and (best is None or e[0] < best[0]):
+                        best = e
+            if best is None:
+                raise Hazard(f"{who} @ 第 {cycle} 拍 位置 {pos}: stream {s}(dir {d:+d})上没有数据,期望 v{vid}")
+            if best[1] != vid:
+                raise Hazard(f"{who} @ 第 {cycle} 拍 位置 {pos}: stream {s} 上是 v{best[1]},期望 v{vid}(时序错位)")
+            if data is None:
+                data = best[2]
         return data
 
     def _put(self, ch, out, pos, enter, data, who):
         vid, d, streams = out
+        lanes = self.lanes
+        k = pos - d * enter
+        exp_c = (self._width - 1 - k) if d > 0 else k
+        exp_list = self._expire[exp_c]
         for s in streams:
-            key = (ch, d, s, pos - d * enter)
-            if any(e[0] == pos for e in self.lanes[key]):
-                raise Hazard(f"{who} @ 第 {enter} 拍 位置 {pos}: stream {s} 同一时空点被写两次")
-            self.lanes[key].append((pos, vid, data))
+            key = (ch, d, s, k)
+            entries = lanes.get(key)
+            if entries is None:
+                lanes[key] = [(pos, vid, data)]
+                exp_list.append(key)
+            else:
+                for e in entries:
+                    if e[0] == pos:
+                        raise Hazard(f"{who} @ 第 {enter} 拍 位置 {pos}: stream {s} 同一时空点被写两次")
+                entries.append((pos, vid, data))
 
     def _dry(self, ch, ins, a, op, who):
         """只核对时序的执行:SRAM 读前已初始化、影子缓冲容量与激活的 tile、MXM 累加器先清零再累加、
@@ -214,28 +262,66 @@ class Simulator:
         cap = t.port_capacity()
         lat = {"tsp.read": t.lat_mem_read, "tsp.read_ind": t.lat_mem_read, "tsp.matvec_out": t.lat_mxm,
                "tsp.vxm": t.lat_vxm, "tsp.recv": t.lat_recv, "tsp.temit": t.lat_sxm, "tsp.perm": t.lat_sxm}
-        used = defaultdict(int)
+        used = {}                                       # cycle -> {(ch, unit, port): count}(滑窗回收,避免大程序爆内存)
         busy = defaultdict(int)
+        pos_cache = {}
         end = 0
         chips = set()
+        cur_cycle = 0
+        lanes = self.lanes
+        expire = self._expire
+        c2c_ser = t.c2c_ser
+        dry = self.dry
         for ins in binary.instrs:
+            cyc = ins.cycle
+            if cyc > cur_cycle:                         # 回收已过去的周期端口表与已移出芯片的 stream 对角线
+                if used or expire:
+                    for ec in range(cur_cycle, cyc):
+                        used.pop(ec, None)
+                        ks = expire.pop(ec, None)
+                        if ks is not None:
+                            for ky in ks:
+                                lanes.pop(ky, None)
+                cur_cycle = cyc
             ch = ins.chip
             chips.add(ch)
-            who = f"芯片{ch}:{ins.op}({ins.unit})"
-            dur = t.c2c_ser if ins.port in ("tx", "rx") else 1
-            inc = ins.args.get("alus", 1) if ins.op == "tsp.vxm" else 1
-            for dc in range(dur):
-                key = (ch, ins.unit, ins.port, ins.cycle + dc)
-                used[key] += inc
-                if used[key] > cap[ins.port]:
-                    raise Hazard(f"{who} @ 第 {ins.cycle + dc} 拍: 端口 {ins.port} 超出容量 {cap[ins.port]}")
-            busy[(ch, ins.unit, ins.port)] += dur
-            pos = t.unit_pos(ins.unit)
-            a = ins.args
-            opnd = [self._fetch(ch, x, pos, ins.cycle, who) for x in ins.ins]
-            result = None
+            pt = ins.port
             op = ins.op
-            if self.dry:
+            a = ins.args
+            dur = c2c_ser if (pt == "tx" or pt == "rx") else 1
+            inc = a.get("alus", 1) if op == "tsp.vxm" else 1
+            cp = cap[pt]
+            u_key = (ch, ins.unit, pt)
+            if dur == 1:
+                uc = used.get(cyc)
+                if uc is None:
+                    used[cyc] = {u_key: inc}
+                    nv = inc
+                else:
+                    nv = uc.get(u_key, 0) + inc
+                    uc[u_key] = nv
+                if nv > cp:
+                    raise Hazard(f"芯片{ch}:{op}({ins.unit}) @ 第 {cyc} 拍: 端口 {pt} 超出容量 {cp}")
+            else:
+                for dc in range(dur):
+                    cc = cyc + dc
+                    uc = used.get(cc)
+                    if uc is None:
+                        used[cc] = {u_key: inc}
+                        nv = inc
+                    else:
+                        nv = uc.get(u_key, 0) + inc
+                        uc[u_key] = nv
+                    if nv > cp:
+                        raise Hazard(f"芯片{ch}:{op}({ins.unit}) @ 第 {cc} 拍: 端口 {pt} 超出容量 {cp}")
+            busy[u_key] += dur
+            pos = pos_cache.get(ins.unit)
+            if pos is None:
+                pos = pos_cache[ins.unit] = t.unit_pos(ins.unit)
+            who = f"芯片{ch}:{op}({ins.unit})"
+            opnd = [self._fetch(ch, x, pos, cyc, who) for x in ins.ins]
+            result = None
+            if dry:
                 result = self._dry(ch, ins, a, op, who)
             elif op == "tsp.read" or op == "tsp.read_ind":
                 addr = a["addr"] if op == "tsp.read" else a["base"] + self.idx[(ch, a["reg"])] * a["stride"]
@@ -332,7 +418,7 @@ class Simulator:
         return SimStats(end, len(binary.instrs), len(chips), dict(busy))
 
     # 这些 VXM 运算的前几个操作数是码字(依次按 fa、fb 的格式);16 位格式占两个操作数(hi、lo)
-    _CODE_OPS = {"add2": 2, "mul2": 2, "rmsmul": 1, "sqf": 1, "gprod": 2, "gmul": 1}
+    _CODE_OPS = {"add2": 2, "mul2": 2, "rmsmul": 1, "lnmul": 1, "sqf": 1, "gprod": 2, "gmul": 1}
 
     def _vxm(self, ch, a, opnd, who, cycle):
         fn = a["fn"]
@@ -383,11 +469,22 @@ class Simulator:
             else:
                 acc = self.vacc[(ch, a["slot"])].astype(np.float64)
                 if fn == "koadd":
+                    if len(core) == 4:
+                        acc = acc + nm.int32_from_planes(core).astype(np.int64) * a["scale"]
                     h = nm.requant(acc, 1.0, relu, fa)
-                elif "pc" in a:
-                    h = nm.requant_pc(acc, nm.float32_from_planes(core[-4:]), relu, fa)
                 else:
-                    h = nm.requant(acc, a["scale"], relu, fa)
+                    scales, rest = (nm.float32_from_planes(core[-4:]), core[:-4]) if "pc" in a else (None, core)
+                    if len(rest) == 4:
+                        acc = acc + nm.int32_from_planes(rest).astype(np.int64)
+                    if "rslot" in a:
+                        st = self.attn.get((ch, a["rslot"]))
+                        if st is None or "r" not in st:
+                            raise Hazard(f"{who} @ 第 {cycle} 拍: rms_r 的 r(slot {a['rslot']})未就绪")
+                        acc = acc * np.asarray(st["r"], np.float32).astype(np.float64)
+                    if scales is not None:
+                        h = nm.requant_pc(acc, scales, relu, fa)
+                    else:
+                        h = nm.requant(acc, a["scale"], relu, fa)
             return nm.add2(h, r, sa, sb, fa, fb, fo) if first else nm.add2(r, h, sa, sb, fb, fa, fo)
         if fn in ("requant", "requant_relu", "requant_r", "requant_r_relu"):
             return self._requant(ch, a, opnd, fn.endswith("_relu"), fn in ("requant_r", "requant_r_relu"), fo, sh, who, cycle)
@@ -424,7 +521,14 @@ class Simulator:
             self.attn[(ch, a["slot"])] = {"sx": opnd[0].astype(np.int64)}
             return None
         if fn == "lnst":                             # LayerNorm 统计量:Σx²(两种做法同 RMSNorm)与 Σx
-            if "fa" in a:
+            if a.get("fa") == "e4m3x2":              # 16 位(双 E4M3):lnsx 先存 Σlo,lnst 收 Σx² 与 Σhi,合并精确 Σx
+                st = self.attn.get((ch, a["slot"]))
+                if st is None or "sx" not in st:
+                    raise Hazard(f"{who} @ 第 {cycle} 拍: LayerNorm 的 Σx_lo {a['slot']} 未就绪")
+                sq = opnd[0].astype(np.float64) * sh * nm.SQ_SCALE
+                sx = (opnd[1].astype(np.int64) * 16 + st["sx"]).astype(np.float64) * 2.0 ** -(nm.UNIT_SHIFT["e4m3"] + 4)
+                mu, r = nm.ln_stats(sx, sq, a["dim"], a["scale"], a["scale_b"], exact=False)
+            elif "fa" in a:
                 sq = opnd[0].astype(np.float64) * sh * nm.SQ_SCALE
                 sx = opnd[1].astype(np.float64) * 2.0 ** -nm.UNIT_SHIFT[a["fa"]]
                 mu, r = nm.ln_stats(sx, sq, a["dim"], a["scale"], a["scale_b"], exact=False)
@@ -482,9 +586,14 @@ class Simulator:
             return nm.index_key(self.vacc[(ch, a["slot"])], opnd[0])
         if fn == "sum":
             return np.clip(np.sum([np.asarray(v, np.int16) for v in opnd], axis=0), -128, 127).astype(np.int8)
-        if fn == "kstore":                           # 行切分(低精度部分和):精确部分和 × scale,编码成 fb 格式,解码值存进 slot
+        if fn == "kstore":                           # 行切分(低精度部分和):精确部分和 × scale(可选 × r),编码成 fb 格式,解码值存进 slot
             sc = nm.float32_from_planes(opnd[1:5]).astype(np.float64) if "pc" in a else a["scale"]
             v = np.asarray(opnd[0]).astype(np.int64).astype(np.float64) * sh * sc
+            if "rslot" in a:
+                st = self.attn.get((ch, a["rslot"]))
+                if st is None or "r" not in st:
+                    raise Hazard(f"{who} @ 第 {cycle} 拍: rms_r 的 r(slot {a['rslot']})未就绪")
+                v = v * np.asarray(st["r"], np.float32).astype(np.float64)
             self.vacc[(ch, a["slot"])] = nm.decode(nm.encode(v / a["fs"][0], fb), fb).astype(np.float32)   # 先除以余量 H
             return None
         if fn == "kplane":                           # 低精度部分和的第 dim 个字节平面(e4m3x2:0 = hi,1 = lo)
@@ -502,7 +611,10 @@ class Simulator:
                 self.vacc[key] = (self.vacc[key] + val).astype(np.float32)
             return None
         if fn in ("kout", "kout_relu"):
-            return nm.requant(self.vacc[(ch, a["slot"])].astype(np.float64), 1.0, fn == "kout_relu", fo)
+            acc = self.vacc[(ch, a["slot"])].astype(np.float64)
+            if len(opnd) == 4:
+                acc = acc + nm.int32_from_planes(opnd).astype(np.int64) * a["scale"]
+            return nm.requant(acc, 1.0, fn == "kout_relu", fo)
         if fn == "fstore":                           # 行切分:本段部分和(MXM 整数单位)舍入成 float32 存进累加器 slot
             self.vacc[(ch, a["slot"])] = (np.asarray(opnd[0]).astype(np.int64).astype(np.float64) * sh).astype(np.float32)
             return None
@@ -515,10 +627,18 @@ class Simulator:
             else:
                 self.vacc[key] = (self.vacc[key] + val).astype(np.float32)
             return None
-        if fn in ("prq", "prq_relu"):                # 行切分:各段加完之后重量化(可带逐通道 scale 的 4 个字节平面)
+        if fn in ("prq", "prq_relu"):                # 行切分:各段加完之后重量化(可带 bias / 逐通道 scale 的 4 个字节平面与 fold_norm 的 rslot)
             acc = self.vacc[(ch, a["slot"])].astype(np.float64)
-            if "pc" in a:
-                return nm.requant_pc(acc, nm.float32_from_planes(opnd[-4:]), fn == "prq_relu", fo)
+            scales, rest = (nm.float32_from_planes(opnd[-4:]), opnd[:-4]) if "pc" in a else (None, opnd)
+            if len(rest) == 4:
+                acc = acc + nm.int32_from_planes(rest).astype(np.int64)
+            if "rslot" in a:
+                st = self.attn.get((ch, a["rslot"]))
+                if st is None or "r" not in st:
+                    raise Hazard(f"{who} @ 第 {cycle} 拍: rms_r 的 r(slot {a['rslot']})未就绪")
+                acc = acc * np.asarray(st["r"], np.float32).astype(np.float64)
+            if scales is not None:
+                return nm.requant_pc(acc, scales, fn == "prq_relu", fo)
             return nm.requant(acc, a["scale"], fn == "prq_relu", fo)
         if fn == "accp":                             # 累加器 slot(float32)的第 dim 个字节平面(专家张量并行的部分和)
             key = (ch, a["slot"])

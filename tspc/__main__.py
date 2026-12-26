@@ -35,7 +35,7 @@ def main():
     text = open(a.mlir, encoding="utf-8").read()
     t = parse_overrides(a.set)
     t0 = time.time()
-    c = compile_mlir(text, t, a.chips, a.tp)
+    c = compile_mlir(text, t, a.chips, a.tp, emit_ir=bool(a.print_isa))
     t1 = time.time()
     print(f"[编译] {c.sched.summary(t)}  (编译耗时 {t1 - t0:.2f}s)")
     print(f"[SRAM] 占用 {c.sram_bytes / 1e6:.2f} MB / {t.sram_bytes / 1e6:.1f} MB")

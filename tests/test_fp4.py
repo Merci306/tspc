@@ -86,3 +86,88 @@ def test_nvfp4_llama_layers_reused():
     for k in ref:
         assert np.array_equal(out[k], ref[k]), k
     assert st.cycles == c.sched.makespan
+
+
+def _nvfp4_row_mlir(B, K, N, ks, kf="", fold_norm=False, residual=False):
+    X, Y, I = f"tensor<{B}x{K}x{E}>", f"tensor<{B}x{N}x{E}>", f"tensor<{B}x{N}xi32>"
+    kp = f'k_shards = {ks} : i64' + (f', k_fmt = "{kf}"' if kf else "")
+    args = [f"%x: {X}", f"%wq: tensor<{K // 2}x{N}xi8>", f"%ws: tensor<{K // 16}x{N}x{E}>", f"%s: tensor<{N}xf32>"]
+    body = []
+    if fold_norm:
+        body.append(f'  %r = "tsp.rms_r"(%x) <{{scale_in = 5.0e-02 : f64, eps = 1.0e-05 : f64}}> : ({X}) -> tensor<{B}xf32>')
+    body.append(f'  %a = "tsp.matmul_nvfp4"(%x, %wq, %ws) : ({X}, tensor<{K // 2}x{N}xi8>, tensor<{K // 16}x{N}x{E}>) -> {I}')
+    if fold_norm:
+        body.append(f'  %y = "tsp.requant_r"(%a, %r, %s) <{{{kp}}}> : ({I}, tensor<{B}xf32>, tensor<{N}xf32>) -> {Y}')
+    else:
+        body.append(f'  %y = "tsp.requant_pc"(%a, %s) <{{{kp}}}> : ({I}, tensor<{N}xf32>) -> {Y}')
+    out_v = "%y"
+    if residual:
+        assert K == N
+        body.append(f'  %z = "tsp.add"(%x, %y) <{{scale_a = 0.5 : f64, scale_b = 0.5 : f64}}> : ({X}, {Y}) -> {Y}')
+        out_v = "%z"
+    body.append(f"  func.return {out_v} : {Y}")
+    return f"func.func @m({', '.join(args)}) -> {Y} {{\n" + "\n".join(body) + "\n}\n"
+
+
+def test_nvfp4_rowsplit_byte_exact():
+    """NVFP4 权重 + Megatron 行切分(k_shards):float32 / e4m3x2 / e4m3 三种部分和传输格式全部逐字节对拍。"""
+    rng = np.random.default_rng(7)
+    B, K, N = 2, 1280, 640
+    w = rng.normal(0, 1 / np.sqrt(K), (K, N))
+    wq, ws, g = nvfp4_encode(w)
+    x = encode(rng.normal(0, 30, (B, K)), "e4m3")
+    s = (rng.uniform(0.5, 2.0, N) * g * 2e-2).astype(np.float32)
+    inputs = {"x": x, "wq": wq, "ws": ws, "s": s}
+    for ks, kf in ((2, ""), (4, "e4m3x2"), (2, "e4m3")):
+        text = _nvfp4_row_mlir(B, K, N, ks, kf=kf)
+        c = compile_mlir(text, n_chips=ks, tp=ks, cache=False)
+        out, st = run(c, inputs)
+        ref = reference_all(text, inputs)["out"]
+        assert np.array_equal(out["out"], ref), (ks, kf)
+        assert st.cycles == c.sched.makespan
+
+
+def test_nvfp4_rowsplit_with_fold_norm_and_residual():
+    """NVFP4 + 行切分(k_shards) + fold_norm(requant_r) + 融合残差加:float32 与 e4m3x2 部分和均逐字节对拍。"""
+    rng = np.random.default_rng(9)
+    B, D = 2, 640
+    w = rng.normal(0, 1 / np.sqrt(D), (D, D))
+    wq, ws, g = nvfp4_encode(w)
+    x = encode(rng.normal(0, 30, (B, D)), "e4m3")
+    s = (rng.uniform(0.5, 2.0, D) * g * 2e-2).astype(np.float32)
+    inputs = {"x": x, "wq": wq, "ws": ws, "s": s}
+    for kf in ("", "e4m3x2"):
+        text = _nvfp4_row_mlir(B, D, D, ks=2, kf=kf, fold_norm=True, residual=True)
+        c = compile_mlir(text, n_chips=2, tp=2, cache=False)
+        out, st = run(c, inputs)
+        ref = reference_all(text, inputs)["out"]
+        assert np.array_equal(out["out"], ref), kf
+        assert st.cycles == c.sched.makespan
+
+
+def test_nvfp4_llama_fold_norm_and_down_shards():
+    """HF LLaMA 前端:NVFP4 权重 + fold_norm + down 行切分(k_shards + e4m3x2) + 多芯片层模板复用逐字节对拍。"""
+    from test_stack import _tiny_llama
+    S, W, rng = _tiny_llama(L=4, seed=2)
+    qm = quantize(S, W, rng.integers(0, S.vocab, 24), lmax=32, weight_fmt="nvfp4", fold_norm=True)
+    qm.down_shards = 2
+    qm.down_fmt = "e4m3x2"
+    N = 2
+    text = qm.mlir(N)
+    assert "tsp.matmul_nvfp4" in text and "tsp.requant_r" in text and "k_shards = 2" in text
+    inputs = dict(qm.weights_for(S.n_layers))
+    inputs.update(qm.step_inputs([5, 9], [3, 4]))
+    m = np.zeros((N, qm.lmax + N), np.int8)
+    m[:, :3] = 1
+    m[:, qm.lmax:] = causal_mask(N, 0)
+    inputs["mask"] = m
+    for l in range(S.n_layers):
+        inputs[f"kcL{l}"] = encode(rng.normal(0, 30, (qm.lmax, S.kvd)), "e4m3")
+        inputs[f"vcL{l}"] = encode(rng.normal(0, 30, (qm.lmax, S.kvd)), "e4m3")
+    c = compile_mlir(text, n_chips=4, tp=2, reuse_layers=True, cache=False)
+    assert c.info is not None and c.info["stages"] == 2
+    out, st = run(c, inputs)
+    ref = reference_all(text, inputs)
+    for k in ref:
+        assert np.array_equal(out[k], ref[k]), k
+    assert st.cycles == c.sched.makespan

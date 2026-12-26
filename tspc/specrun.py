@@ -13,6 +13,7 @@ import numpy as np
 from .driver import compile_mlir, reference_all, run
 from .models import LMConfig, lm_text
 from .numerics import decode
+from .specdec import draft_confidence, select_verify_bucket
 from .target import Target
 
 
@@ -208,6 +209,7 @@ class RunResult:
     draft_cycles: int
     rounds: int
     accepted: list = field(default_factory=list)       # 每轮生成的 token 数(含 bonus)
+    buckets_used: list = field(default_factory=list)   # 每轮选用的验证长度档位(动态分桶时记录)
 
     @property
     def cycles(self):
@@ -355,6 +357,7 @@ class DFlashDrafter:
         self.blk.reset()
         self.cycles = 0
         self.log = []                                  # [(程序, N)]:按程序统计调用次数(周期数另算)
+        self.last_probs = []                           # 最近一轮草稿各位置的置信度 p_i = max softmax(logits_i)
 
     @property
     def length(self):
@@ -384,25 +387,45 @@ class DFlashDrafter:
         self.blk.length += n
         self.log.append(("ctx" + var, n))
 
-    def draft(self, anchor, start):
-        """锚点 token(位置 start)+ mask 组成一块,块内双向注意力;返回 block-1 个草稿 token。"""
+    def draft(self, anchor, start, return_probs: bool = False, temp: float = 1.0):
+        """锚点 token(位置 start)+ mask 组成一块,块内双向注意力;返回 block-1 个草稿 token。
+        return_probs=True 时额外返回每个草稿位置的置信度 p_i(用于按置信度动态选择验证档位)。"""
         B, mk = self.qd.cfg.block, self.qd.cfg.mask_id
         lg, _ = self.blk.forward([anchor] + [mk] * (B - 1), [list(range(B))] * B,
                                  positions=list(range(start, start + B)))
         self.cycles += self.blk.cycles
         self.blk.cycles = 0
         self.log.append(("blk", B))
-        return [argmax(r) for r in lg[1:]]
+        scale = float(self.qd.blk.act.get("logits", 1.0)) if isinstance(getattr(self.qd.blk, "act", None), dict) else 1.0
+        probs = draft_confidence(lg[1:] * scale, temp=temp)
+        self.last_probs = probs
+        toks = [argmax(r) for r in lg[1:]]
+        return (toks, probs) if return_probs else toks
 
 
-def spec_dflash(target: LM, drafter: DFlashDrafter, prompt, n_new, sink=None, eos=None) -> RunResult:
+def spec_dflash(target: LM, drafter: DFlashDrafter, prompt, n_new, sink=None, eos=None,
+                bucket_costs: dict | None = None, min_conf: float | None = None, temp: float = 1.0) -> RunResult:
     """DFlash:drafter 一次前向起草 block-1 个 token,目标模型一次验证整块(锚点 + 草稿,因果),按前缀接受。
     目标模型的程序要带 hidden_out(返回各特征层的输出);被接受的行的特征交给 drafter 的 ctx 程序。
-    sink:首 token(attention sink,激活比其余 token 大两三个数量级)单独用的目标模型变体,与 drafter 的 "s" 档配对。"""
+    sink:首 token(attention sink,激活比其余 token 大两三个数量级)单独用的目标模型变体,与 drafter 的 "s" 档配对。
+    动态验证分桶:当 target.buckets 非空或显式给出 bucket_costs 时,每轮按 drafter 置信度结合
+    specdec.select_verify_bucket / best_bucket 选择验证档位 n_ver(如 N=4/8/16),只验证前 n_ver 个 token
+    ([last] + d[:n_ver-1]),输出仍与逐 token 贪心完全一致。"""
     target.reset()
     drafter.reset()
     B = drafter.qd.cfg.block
     feats = lambda: np.concatenate(target.extra, axis=1)          # noqa: E731
+    costs = None
+    if bucket_costs is not None:
+        costs = {int(k): float(v) for k, v in bucket_costs.items() if 1 <= int(k) <= B}
+    elif target.buckets:
+        bks = [b for b in target.buckets if 1 <= b <= B]
+        if bks:
+            if target.backend == "sim":
+                d_cyc = drafter.blk.program(B)[1].sched.makespan
+                costs = {b: float(d_cyc + target.program(b)[1].sched.makespan) for b in bks}
+            else:
+                costs = {b: 1.0 + 0.08 * b for b in bks}
     rest = list(prompt)
     if sink is not None:
         main = target.use(sink)
@@ -417,21 +440,24 @@ def spec_dflash(target: LM, drafter: DFlashDrafter, prompt, n_new, sink=None, eo
     drafter.ctx(feats(), range(base, base + n))
     drafter.cycles, drafter.log = 0, []                           # prefill 不计
     last, start = argmax(lg[-1]), len(prompt)
-    out, acc = [last], []
+    out, acc, used_buckets = [last], [], []
     while len(out) < n_new and not (eos is not None and eos in out):
-        d = drafter.draft(last, start)
-        lg, kv = target.forward([last] + d, [list(range(i + 1)) for i in range(B)])
+        d, probs = drafter.draft(last, start, return_probs=True, temp=temp)
+        n_ver = select_verify_bucket(probs, costs, min_conf=min_conf) if costs else B
+        d_ver = d[:n_ver - 1]
+        lg, kv = target.forward([last] + d_ver, [list(range(i + 1)) for i in range(n_ver)])
         preds = [argmax(r) for r in lg]
         n = 0
-        while n < B - 1 and preds[n] == d[n]:
+        while n < n_ver - 1 and preds[n] == d_ver[n]:
             n += 1
-        new = d[:n] + [preds[n]]
+        new = d_ver[:n] + [preds[n]]
         target.append(kv, range(n + 1))
         drafter.ctx(feats()[:n + 1], range(start, start + n + 1))
         start += n + 1
         out += new
         acc.append(len(new))
+        used_buckets.append(n_ver)
         last = new[-1]
     if eos is not None and eos in out:
         out = out[:out.index(eos) + 1]
-    return RunResult(out[:n_new], target.cycles, drafter.cycles, len(acc), acc)
+    return RunResult(out[:n_new], target.cycles, drafter.cycles, len(acc), acc, buckets_used=used_buckets)

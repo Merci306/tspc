@@ -17,7 +17,7 @@ from xdsl.dialects.builtin import (
     ArrayAttr, DenseArrayBase, Float64Type, FloatAttr, IntegerAttr, StringAttr, TensorType,
     UnitAttr, VectorType, i8, i32, i64,
 )
-from xdsl.ir import Block, Dialect, ParametrizedAttribute, Region, TypeAttribute
+from xdsl.ir import Block, Dialect, Operation, ParametrizedAttribute, Region, TypeAttribute
 from xdsl.irdl import (
     IRDLOperation, irdl_attr_definition, irdl_op_definition, operand_def, opt_prop_def,
     prop_def, region_def, result_def, traits_def, var_operand_def, opt_result_def, opt_operand_def,
@@ -203,6 +203,9 @@ class RequantROp(IRDLOperation):
     res = result_def(TensorType)
     scale = opt_prop_def(FloatAttr)
     relu = opt_prop_def(UnitAttr)
+    k_shards = opt_prop_def(IntegerAttr)
+    k_fmt = opt_prop_def(StringAttr)
+    k_block = opt_prop_def(IntegerAttr)
 
 
 @irdl_op_definition
@@ -286,6 +289,7 @@ class SparseAttentionOp(IRDLOperation):
     head_dim = prop_def(IntegerAttr)
     scale_qk = prop_def(FloatAttr)
     scale_out = prop_def(FloatAttr)
+    head_shards = opt_prop_def(IntegerAttr)          # 按 head 切到 stage 内多颗芯片(MQA 共享单 KV head)
 
 
 @irdl_op_definition
@@ -403,15 +407,35 @@ class ProgramOp(IRDLOperation):
 
 
 class _HostIO(IRDLOperation):
+    __hash__ = object.__hash__
+    __eq__ = object.__eq__
     slice = prop_def(StringAttr)
     addr = prop_def(IntegerAttr)
     tensor = prop_def(StringAttr)
     index = prop_def(ArrayAttr)          # 前面几维的下标 + 最后一维的 tile 号
     chip = opt_prop_def(IntegerAttr)
 
+    def __post_init__(self):
+        pass
+
     def __init__(self, slice_: str, addr: int, tensor: str, index, chip: int = 0, **extra):
-        super().__init__(properties=_props(chip, slice=slice_, addr=addr, tensor=tensor,
-                                           index=_ints(tuple(index)), **extra))
+        p = {"slice": _s(slice_), "addr": _i(addr), "tensor": _s(tensor), "index": _ints(tuple(index))}
+        if chip:
+            p["chip"] = _i(chip)
+        for k, v in extra.items():
+            if v is None or v is False:
+                continue
+            if v is True:
+                p[k] = _UNIT
+            elif type(v) is str:
+                p[k] = _s(v)
+            elif type(v) is int:
+                p[k] = _i(v)
+            elif type(v) is float:
+                p[k] = _f(v)
+            else:
+                p[k] = v
+        Operation.__init__(self, properties=p)
 
 
 @irdl_op_definition
@@ -432,7 +456,12 @@ class OutputOp(_HostIO):
 
 
 class _Isa(IRDLOperation):
+    __hash__ = object.__hash__
+    __eq__ = object.__eq__
     chip = opt_prop_def(IntegerAttr)
+
+    def __post_init__(self):
+        pass
 
 
 @irdl_op_definition
@@ -444,7 +473,10 @@ class ReadOp(_Isa):
     res = result_def(VectorType)
 
     def __init__(self, slice_, addr, vl=320, chip=0):
-        super().__init__(properties=_props(chip, slice=slice_, addr=addr), result_types=[vec(i8, vl)])
+        p = {"slice": _s(slice_), "addr": _i(addr)}
+        if chip:
+            p["chip"] = _i(chip)
+        Operation.__init__(self, result_types=(vec(i8, vl),), properties=p)
 
 
 @irdl_op_definition
@@ -459,8 +491,10 @@ class ReadIndOp(_Isa):
     res = result_def(VectorType)
 
     def __init__(self, slice_, base, stride, reg, vl=320, chip=0):
-        super().__init__(properties=_props(chip, slice=slice_, base=base, stride=stride, reg=reg),
-                         result_types=[vec(i8, vl)])
+        p = {"slice": _s(slice_), "base": _i(base), "stride": _i(stride), "reg": _i(reg)}
+        if chip:
+            p["chip"] = _i(chip)
+        Operation.__init__(self, result_types=(vec(i8, vl),), properties=p)
 
 
 @irdl_op_definition
@@ -473,7 +507,12 @@ class WriteOp(_Isa):
     byte = opt_prop_def(IntegerAttr)
 
     def __init__(self, val, slice_, addr, chip=0, byte=None):
-        super().__init__(operands=[val], properties=_props(chip, slice=slice_, addr=addr, byte=byte))
+        p = {"slice": _s(slice_), "addr": _i(addr)}
+        if chip:
+            p["chip"] = _i(chip)
+        if byte is not None:
+            p["byte"] = _i(byte)
+        Operation.__init__(self, operands=(val,), properties=p)
 
 
 @irdl_op_definition
@@ -487,8 +526,12 @@ class InstallOp(_Isa):
     tile = opt_prop_def(IntegerAttr)     # 影子缓冲多于 1 个时:这一行属于本 plane 的第几个 tile(按程序顺序)
 
     def __init__(self, val, plane, row, chip=0, fmt=None):
-        super().__init__(operands=[val], properties=_props(chip, plane=plane, row=row,
-                                                           fmt=None if fmt in (None, "i8") else fmt))
+        p = {"plane": _i(plane), "row": _i(row)}
+        if chip:
+            p["chip"] = _i(chip)
+        if fmt is not None and fmt != "i8":
+            p["fmt"] = _s(fmt)
+        Operation.__init__(self, operands=(val,), properties=p)
 
 
 @irdl_op_definition
@@ -503,7 +546,10 @@ class Install4Op(_Isa):
     tile = opt_prop_def(IntegerAttr)
 
     def __init__(self, val, scale, plane, row, chip=0):
-        super().__init__(operands=[val, scale], properties=_props(chip, plane=plane, row=row))
+        p = {"plane": _i(plane), "row": _i(row)}
+        if chip:
+            p["chip"] = _i(chip)
+        Operation.__init__(self, operands=(val, scale), properties=p)
 
 
 @irdl_op_definition
@@ -515,7 +561,10 @@ class ActivateOp(_Isa):
     tile = opt_prop_def(IntegerAttr)
 
     def __init__(self, plane, chip=0):
-        super().__init__(properties=_props(chip, plane=plane))
+        p = {"plane": _i(plane)}
+        if chip:
+            p["chip"] = _i(chip)
+        Operation.__init__(self, properties=p)
 
 
 @irdl_op_definition
@@ -529,8 +578,14 @@ class MatvecOp(_Isa):
     fmt = opt_prop_def(StringAttr)       # 输入向量码字的格式(省略 = i8)
 
     def __init__(self, x, plane, slot, first, chip=0, fmt=None):
-        super().__init__(operands=[x], properties=_props(chip, plane=plane, slot=slot, first=first,
-                                                         fmt=None if fmt in (None, "i8") else fmt))
+        p = {"plane": _i(plane), "slot": _i(slot)}
+        if first:
+            p["first"] = _UNIT
+        if chip:
+            p["chip"] = _i(chip)
+        if fmt is not None and fmt != "i8":
+            p["fmt"] = _s(fmt)
+        Operation.__init__(self, operands=(x,), properties=p)
 
 
 @irdl_op_definition
@@ -545,9 +600,14 @@ class MatvecOutOp(_Isa):
     res = result_def(VectorType)
 
     def __init__(self, x, plane, slot, first, vl=320, chip=0, fmt=None):
-        super().__init__(operands=[x], properties=_props(chip, plane=plane, slot=slot, first=first,
-                                                         fmt=None if fmt in (None, "i8") else fmt),
-                         result_types=[vec(i32, vl)])
+        p = {"plane": _i(plane), "slot": _i(slot)}
+        if first:
+            p["first"] = _UNIT
+        if chip:
+            p["chip"] = _i(chip)
+        if fmt is not None and fmt != "i8":
+            p["fmt"] = _s(fmt)
+        Operation.__init__(self, operands=(x,), result_types=(vec(i32, vl),), properties=p)
 
 
 @irdl_op_definition
@@ -578,6 +638,7 @@ class VxmOp(_Isa):
     scale_b = opt_prop_def(FloatAttr)
     table = opt_prop_def(DenseArrayBase)
     slot = opt_prop_def(IntegerAttr)
+    rslot = opt_prop_def(IntegerAttr)    # 行切分 + fold_norm:只读 rms_r 存下的 r(与累加器 slot 分开)
     reg = opt_prop_def(IntegerAttr)
     first = opt_prop_def(UnitAttr)
     nparts = opt_prop_def(IntegerAttr)
@@ -595,8 +656,9 @@ class VxmOp(_Isa):
     res = opt_result_def(VectorType)
 
     def __init__(self, ins, fn, result_type=None, chip=0, **kw):
-        super().__init__(operands=[list(ins)], properties=_props(chip, fn=fn, **kw),
-                         result_types=[[result_type] if result_type is not None else []])
+        Operation.__init__(self, operands=tuple(ins),
+                           result_types=(result_type,) if result_type is not None else (),
+                           properties=_props(chip, fn=fn, **kw))
 
 
 @irdl_op_definition
@@ -614,9 +676,9 @@ class RouteOp(_Isa):
     merge = opt_prop_def(UnitAttr)       # 与 idx[reg0..] 里已有的 k 个(位置, 键)合并后再取 top-k(流式 top-k,跨 tile)
 
     def __init__(self, logits, k, n_experts, scale, reg0, chip=0, slot=None, off=None, merge=False):
-        super().__init__(operands=[logits],
-                         properties=_props(chip, k=k, n_experts=n_experts, scale=scale, reg0=reg0, slot=slot,
-                                           off=off or None, merge=merge))
+        Operation.__init__(self, operands=(logits,),
+                           properties=_props(chip, k=k, n_experts=n_experts, scale=scale, reg0=reg0, slot=slot,
+                                             off=off or None, merge=merge))
 
 
 @irdl_op_definition
@@ -631,8 +693,14 @@ class TLoadOp(_Isa):
     first = opt_prop_def(UnitAttr)
 
     def __init__(self, ins, unit, row, perm=None, first=False, chip=0):
-        super().__init__(operands=[list(ins)],
-                         properties=_props(chip, unit=unit, row=row, perm=perm, first=first))
+        p = {"unit": _s(unit), "row": _i(row)}
+        if perm is not None:
+            p["perm"] = perm
+        if first:
+            p["first"] = _UNIT
+        if chip:
+            p["chip"] = _i(chip)
+        Operation.__init__(self, operands=tuple(ins), properties=p)
 
 
 @irdl_op_definition
@@ -644,7 +712,10 @@ class TEmitOp(_Isa):
     res = result_def(VectorType)
 
     def __init__(self, unit, col, vl=320, chip=0):
-        super().__init__(properties=_props(chip, unit=unit, col=col), result_types=[vec(i8, vl)])
+        p = {"unit": _s(unit), "col": _i(col)}
+        if chip:
+            p["chip"] = _i(chip)
+        Operation.__init__(self, result_types=(vec(i8, vl),), properties=p)
 
 
 @irdl_op_definition
@@ -657,8 +728,10 @@ class PermOp(_Isa):
     res = result_def(VectorType)
 
     def __init__(self, ins, unit, perm, vl=320, chip=0):
-        super().__init__(operands=[list(ins)], properties=_props(chip, unit=unit, perm=perm),
-                         result_types=[vec(i8, vl)])
+        p = {"unit": _s(unit), "perm": perm}
+        if chip:
+            p["chip"] = _i(chip)
+        Operation.__init__(self, operands=tuple(ins), result_types=(vec(i8, vl),), properties=p)
 
 
 @irdl_op_definition
@@ -670,7 +743,10 @@ class SendOp(_Isa):
     res = result_def(LinkType)
 
     def __init__(self, val, link, chip=0):
-        super().__init__(operands=[val], properties=_props(chip, link=link), result_types=[LinkType()])
+        p = {"link": _i(link)}
+        if chip:
+            p["chip"] = _i(chip)
+        Operation.__init__(self, operands=(val,), result_types=(LinkType(),), properties=p)
 
 
 @irdl_op_definition
@@ -682,7 +758,10 @@ class RecvOp(_Isa):
     res = result_def(VectorType)
 
     def __init__(self, msg, link, vl=320, chip=0):
-        super().__init__(operands=[msg], properties=_props(chip, link=link), result_types=[vec(i8, vl)])
+        p = {"link": _i(link)}
+        if chip:
+            p["chip"] = _i(chip)
+        Operation.__init__(self, operands=(msg,), result_types=(vec(i8, vl),), properties=p)
 
 
 ISA_OPS = (ReadOp, ReadIndOp, WriteOp, InstallOp, Install4Op, ActivateOp, MatvecOp, MatvecOutOp, VxmOp,

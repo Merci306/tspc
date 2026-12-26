@@ -94,6 +94,156 @@ def idle_gaps(binary, makespan=None, ser: int = 20) -> dict:
 
 
 
+def breakdown_fast(fp, makespan=None, ser: int = 20) -> dict:
+    """直接基于已调度的 FastProgram 做时间拆解(位掩码按拍累计,不构造 Binary / Instr,与 breakdown() 逐拍等价)。"""
+    from .fast_ir import OP_INSTALL, OP_INSTALL_TILE, OP_NAMES, OP_READ, OP_READ_IND, OP_RECV, OP_SEND
+
+    ops = fp.ops
+    end = makespan if makespan is not None else (fp.makespan if fp.makespan >= 0 else max((op.cycle + 1 for op in ops), default=0))
+    unit_mask = [0] * end
+    op_mask = [0] * end
+    nodes = fp.node_kinds or []
+    n_nodes = len(nodes)
+
+    u_idx, u_names = {}, []
+    cat_bits = []
+    for nm in OP_NAMES:
+        cat = UNIT_CAT.get(nm, nm)
+        bi = u_idx.get(cat)
+        if bi is None:
+            bi = len(u_names)
+            u_idx[cat] = bi
+            u_names.append(cat)
+        cat_bits.append(1 << bi)
+    cat_bits = tuple(cat_bits)
+
+    o_idx, o_names = {}, []
+    node_bits = []
+    for k in nodes:
+        nm = OP_NAME.get(k, k)
+        bi = o_idx.get(nm)
+        if bi is None:
+            bi = len(o_names)
+            o_idx[nm] = bi
+            o_names.append(nm)
+        node_bits.append(1 << bi)
+    other_bit = 1 << len(o_names)
+    o_names.append("other")
+
+    cb_inst = cat_bits[OP_INSTALL]
+    for op in ops:
+        k = op.kind
+        ob = node_bits[op.src] if 0 <= op.src < n_nodes else other_bit
+        if k == OP_INSTALL_TILE:
+            _, _, rd_cycs, inst_cycs, _ = op.extra
+            for c0 in rd_cycs:
+                if c0 < end:
+                    unit_mask[c0] |= cb_inst
+                    op_mask[c0] |= ob
+            for c0 in inst_cycs:
+                if c0 < end:
+                    unit_mask[c0] |= cb_inst
+                    op_mask[c0] |= ob
+            continue
+        cb = cat_bits[k]
+        if (k == OP_READ or k == OP_READ_IND) and op.user0 is not None:
+            if op.users is None:
+                cb = cat_bits[op.user0.kind]
+            else:
+                cb = cat_bits[min(op.users, key=lambda u: u.cycle).kind]
+        c0 = op.cycle
+        if k == OP_SEND or k == OP_RECV:
+            c1 = c0 + ser
+            if c1 > end:
+                c1 = end
+            for c in range(c0, c1):
+                unit_mask[c] |= cb
+                op_mask[c] |= ob
+        elif c0 < end:
+            unit_mask[c0] |= cb
+            op_mask[c0] |= ob
+
+    res = {}
+    for key, masks, names in (("unit", unit_mask, u_names), ("op", op_mask, o_names)):
+        acc = defaultdict(float)
+        # 按掩码值先聚合拍数,避免逐拍拆位
+        counts = defaultdict(int)
+        for m in masks:
+            counts[m] += 1
+        for m, cnt in counts.items():
+            if m == 0:
+                acc[WAIT] += cnt
+                continue
+            w = cnt / m.bit_count()
+            mm = m
+            while mm:
+                lsb = mm & -mm
+                acc[names[lsb.bit_length() - 1]] += w
+                mm ^= lsb
+        res[key] = dict(sorted(acc.items(), key=lambda kv: -kv[1]))
+    res["total"] = end
+    return res
+
+
+def idle_gaps_fast(fp, makespan=None, ser: int = 20) -> dict:
+    """直接基于已调度的 FastProgram 统计空闲段归类(与 idle_gaps() 等价,无需构造 Instr)。"""
+    from .fast_ir import OP_INSTALL_TILE, OP_NAMES, OP_RECV, OP_SEND
+
+    ops = fp.ops
+    end = makespan if makespan is not None else (fp.makespan if fp.makespan >= 0 else max((op.cycle + 1 for op in ops), default=0))
+    busy = bytearray(end)
+    first_op = [None] * end
+    recv_op = [None] * end
+    nodes = fp.node_kinds or []
+    n_nodes = len(nodes)
+    cats = tuple(UNIT_CAT.get(nm, nm) for nm in OP_NAMES)
+    op_names = [OP_NAME.get(k, k) for k in nodes]
+    for op in ops:
+        k = op.kind
+        if k == OP_INSTALL_TILE:
+            _, _, rd_cycs, inst_cycs, _ = op.extra
+            for c0 in rd_cycs:
+                if c0 < end:
+                    busy[c0] = 1
+                    if first_op[c0] is None:
+                        first_op[c0] = op
+            for c0 in inst_cycs:
+                if c0 < end:
+                    busy[c0] = 1
+                    if first_op[c0] is None:
+                        first_op[c0] = op
+            continue
+        c0 = op.cycle
+        dur = ser if (k == OP_SEND or k == OP_RECV) else 1
+        c1 = c0 + dur
+        if c1 > end:
+            c1 = end
+        for c in range(c0, c1):
+            busy[c] = 1
+        if c0 < end:
+            if first_op[c0] is None:
+                first_op[c0] = op
+            if k == OP_RECV and recv_op[c0] is None:
+                recv_op[c0] = op
+    acc = defaultdict(int)
+    c = 0
+    while c < end:
+        if busy[c]:
+            c += 1
+            continue
+        s = c
+        while c < end and not busy[c]:
+            c += 1
+        if c >= end or first_op[c] is None:
+            acc["程序结尾"] += c - s
+            continue
+        pick = recv_op[c] if recv_op[c] is not None else first_op[c]
+        cat = "链路到达(recv)" if pick.kind == OP_RECV else cats[pick.kind]
+        name = op_names[pick.src] if pick.src < n_nodes else "other"
+        acc[f"{cat} / {name}"] += c - s
+    return dict(sorted(acc.items(), key=lambda kv: -kv[1]))
+
+
 def critical_path(binary) -> dict:
     """关键路径(按刚性组):经 stream 传递的值必须在到达那一拍被消费,所以以 stream 或链路连起来的指令是一个刚性组,
     整组一起平移。组的起点由组外约束决定:SRAM 写后读、MXM plane 的 install → activate → matvec 次序、
@@ -154,6 +304,8 @@ def critical_path(binary) -> dict:
                 cands.append((macc[(ch, a["plane"], a["slot"])], "macc", 1))
         if ins.op == "tsp.vxm" and a.get("fn") in _VACC_FNS and (ch, a.get("slot")) in slot_last:
             cands.append((slot_last[(ch, a["slot"])], "slot", 1))
+        if ins.op == "tsp.vxm" and "rslot" in a and (ch, a["rslot"]) in slot_last:
+            cands.append((slot_last[(ch, a["rslot"])], "slot", 1))
         if ins.op == "tsp.read_ind" and (ch, a["reg"]) in reg_route:
             cands.append((reg_route[(ch, a["reg"])], "reg", 1))
         if ins.op == "tsp.route":

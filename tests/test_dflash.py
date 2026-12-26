@@ -201,3 +201,82 @@ def test_target_multichip(mdl, chips, tp, feats):
     for k in ref:
         assert np.array_equal(out[k], ref[k]), k
     assert st.cycles == c.sched.makespan
+
+
+@pytest.mark.parametrize("backend", ["ref", "sim"])
+def test_spec_dflash_dynamic_buckets(mdl, backend):
+    """DFlash 动态验证分桶:结合 LM(buckets=...) 与 specdec.best_bucket 按 drafter 置信度选档,
+    只编译预设档位,且输出与逐 token 贪心完全一致。"""
+    St, Wt, qt, Sd, Wd, qd = mdl
+    prompt, n_new = [1, 7, 33, 2], 10 if backend == "ref" else 6
+    cache = {}
+    g = greedy(LM(qt, backend=backend, cache=cache), prompt, n_new)
+    target = LM(qt, backend=backend, cache=cache, buckets=(2, 4), check=backend == "sim")
+    dr = DFlashDrafter(qd, backend=backend)
+    # 1. 自动/成本驱动的 best_bucket 选档
+    costs = {2: 100.0, 4: 180.0} if backend == "ref" else None
+    r = spec_dflash(target, dr, prompt, n_new, bucket_costs=costs)
+    assert r.tokens == g.tokens
+    assert r.buckets_used and set(r.buckets_used) <= {2, 4}
+    assert len(r.buckets_used) == r.rounds
+    assert all(1 <= a <= b for a, b in zip(r.accepted, r.buckets_used))
+    assert dr.length == len(prompt) + sum(r.accepted) and target.length == dr.length
+    if backend == "sim":
+        assert r.target_cycles > 0 and r.draft_cycles > 0
+        # 除 prefill(长度 4 恰好命中档 4)外,缓存里只有档位 2 / 4 的验证程序(加 greedy 的 1)
+        target_ns = {k[2] for k in target.cache if k[0] == id(qt)}
+        assert target_ns <= {1, 2, 4}
+    # 2. 阈值截断(min_conf=0.99 强制截断到最小档位 2,输出仍逐 token 一致)
+    r_low = spec_dflash(LM(qt, backend="ref", buckets=(2, 4)), DFlashDrafter(qd), prompt, n_new,
+                        bucket_costs={2: 100.0, 4: 180.0}, min_conf=0.99)
+    assert r_low.tokens == g.tokens
+    assert all(b == 2 for b in r_low.buckets_used)
+    # 3. 验证 examples/dflash_cycles.py 的 N=4/8/16 一步代价构造与选档接口
+    import os
+    import sys
+    ex_dir = os.path.join(os.path.dirname(__file__), "..", "examples")
+    if ex_dir not in sys.path:
+        sys.path.insert(0, ex_dir)
+    from dflash_cycles import bucket_step_costs
+    from tspc.specdec import select_verify_bucket
+    step = bucket_step_costs({"blk16": 156, "target4": 580, "target8": 760, "target16": 1053, "ctx4": 8, "ctx8": 9, "ctx16": 10})
+    assert select_verify_bucket([0.1] * 15, step) == 4
+    assert select_verify_bucket([0.95] * 6 + [0.05] * 9, step) == 8
+    assert select_verify_bucket([0.97] * 15, step) == 16
+
+
+@pytest.mark.parametrize("o_fmt", ["", "e4m3"])
+def test_qwen3_head_shards_and_selective_bf16_byte_exact(o_fmt):
+    """Qwen3(qk_norm + RoPE)按 head 切(QKV/q_norm/k_norm/RoPE 全本地,含跨 320 tile 边界) + 选择性 16 位残差:
+    多芯片模拟与参考实现逐字节一致。"""
+    rng = np.random.default_rng(23)
+    d, h, kvh, hd, ff, vv = 480, 6, 2, 80, 640, 64
+    St = LlamaShape(2, d, h, kvh, hd, ff, vv, 1e-6, 1e4, qk_norm=True)
+    n_ = lambda o, i: rng.normal(0, 1 / math.sqrt(i), (o, i))    # noqa: E731
+    Wt = {"emb": rng.normal(0, 1, (vv, d)), "lm": n_(vv, d), "nf": 1 + 0.2 * rng.normal(size=d)}
+    for l in range(St.n_layers):
+        Wt[l] = {"n1": 1 + 0.2 * rng.normal(size=d), "n2": 1 + 0.2 * rng.normal(size=d),
+                 "q": n_(h * hd, d), "k": n_(kvh * hd, d), "v": n_(kvh * hd, d), "o": n_(d, h * hd),
+                 "qn": 1 + 0.3 * rng.normal(size=hd), "kn": 1 + 0.3 * rng.normal(size=hd),
+                 "g": n_(ff, d), "u": n_(ff, d), "d": n_(d, ff)}
+    rec, hid = {}, {}
+    float_forward(St, Wt, [1, 3, 5, 7, 9], rec, hid=hid)
+    rec["feat"] = float(max(np.abs(hid[1]).max(), np.abs(hid[2]).max()))
+    q = quantize(St, Wt, None, lmax=8, out_fmt="bf16", resid_fmt="act", rec=rec)
+    q.head_shards = 2
+    q.o_fmt = o_fmt
+    q.resid_bf16_layers = (1,)                    # 第 0 层 FP8 残差,第 1 层自动升 16 位 bf16
+    q.hidden_out = (0, 1)
+    N = 4
+    x = dict(q.step_inputs([2, 4, 6, 8], [3, 4, 5, 6]), **q.weights_for(St.n_layers))
+    x["mask"] = causal_mask(N, q.lmax)
+    for l in range(St.n_layers):
+        x[f"kcL{l}"] = encode(rng.normal(0, 30, (q.lmax, St.kvd)), "e4m3")
+        x[f"vcL{l}"] = encode(rng.normal(0, 30, (q.lmax, St.kvd)), "e4m3")
+    text = q.mlir(N)
+    c = compile_mlir(text, n_chips=2, tp=2, cache=False)
+    out, st = run(c, x)
+    ref = reference_all(text, x)
+    for k in ref:
+        assert np.array_equal(out[k], ref[k]), k
+    assert st.cycles == c.sched.makespan

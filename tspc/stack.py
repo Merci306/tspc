@@ -20,9 +20,10 @@ from dataclasses import dataclass
 
 from xdsl.ir import BlockArgument
 
+from .fast_ir import emit_fast
 from .lowering import Segment, _Lowerer, collect_nodes, mm_w, mm_x, weight_operands
-from .scheduler import _VACC_FNS, ScheduleStats, schedule_program
-from .sim import Binary, Instr, _pyval, emit
+from .scheduler import _VACC_FNS, ScheduleStats, schedule_fast
+from .sim import Binary, Instr, _pyval
 from .target import Target
 
 _PL = re.compile(r"^(.*)L(\d+)$")
@@ -103,7 +104,7 @@ class NotStackable(Exception):
 
 def node_values(n):
     if n.kind == "matmul":
-        return [mm_x(n.mm)] + mm_w(n.mm) + [v for v in (n.bias, n.scales) if v is not None]
+        return [mm_x(n.mm)] + mm_w(n.mm) + [v for v in (n.bias, n.scales, getattr(n, "rr", None)) if v is not None]
     return list(n.op.operands)
 
 
@@ -296,6 +297,8 @@ def profile(binary: Binary, t: Target, iface=frozenset()) -> Profile:
         elif op == "tsp.vxm":
             if a["fn"] in _VACC_FNS and "slot" in a:
                 ev(("vslot", ch, a["slot"]), c)
+            if "rslot" in a:
+                ev(("vslot", ch, a["rslot"]), c)
             if a["fn"] == "gacc":
                 ev(("reg", ch, a["reg"]), c)
         elif op == "tsp.route":
@@ -330,6 +333,102 @@ def profile(binary: Binary, t: Target, iface=frozenset()) -> Profile:
     return Profile(plist, tracks, first, last, end)
 
 
+def profile_fast(fp, t: Target, iface=frozenset()) -> Profile:
+    """直接从已调度的 FastProgram 统计资源画像(无需构造 Binary / Instr,与 profile() 完全等价)。"""
+    from .fast_ir import (
+        OP_ACTIVATE, OP_INSTALL, OP_INSTALL4, OP_MATVEC, OP_MATVEC_OUT, OP_PORTS, OP_READ, OP_READ_IND,
+        OP_RECV, OP_ROUTE, OP_SEND, OP_TEMIT, OP_TLOAD, OP_VXM, OP_WRITE,
+    )
+    lat = (
+        t.lat_mem_read, t.lat_mem_read, 0, 0, 0, 0,
+        0, t.lat_mxm, t.lat_vxm, 0, 0, t.lat_sxm, t.lat_sxm, 0, t.lat_recv,
+    )
+    ports = defaultdict(int)
+    first, last = {}, {}
+    tracks = []
+    pos_cache = {}
+    end = 0
+    c2c_ser = t.c2c_ser
+    n_idx_regs = t.n_idx_regs
+    op_ports = OP_PORTS
+
+    def ev(key, c):
+        f_ = first.get(key)
+        if f_ is None or c < f_:
+            first[key] = c
+        if c > last.get(key, -1):
+            last[key] = c
+
+    def pos_of(u):
+        p = pos_cache.get(u)
+        if p is None:
+            p = pos_cache[u] = t.unit_pos(u)
+        return p
+
+    for op in fp.ops:
+        c = op.cycle
+        ch = op.chip
+        k = op.kind
+        u = op.unit
+        pt = op_ports[k]
+        dur = c2c_ser if (k == OP_SEND or k == OP_RECV) else 1
+        inc = op.extra.get("alus", 1) if k == OP_VXM else 1
+        if dur == 1:
+            ports[((ch, u, pt), c)] += inc
+        else:
+            for dc in range(dur):
+                ports[((ch, u, pt), c + dc)] += inc
+        if k == OP_INSTALL or k == OP_INSTALL4:
+            ev(("inst", ch, op.a0), c)
+        elif k == OP_ACTIVATE:
+            ev(("act", ch, op.a0), c)
+        elif k == OP_MATVEC or k == OP_MATVEC_OUT:
+            ev(("mv", ch, op.a0), c)
+            ev(("macc", ch, op.a0, op.a1), c)
+        elif k == OP_VXM:
+            if op.a0 in _VACC_FNS and op.a1 >= 0:
+                ev(("vslot", ch, op.a1), c)
+            if op.a2 >= 0:
+                ev(("vslot", ch, op.a2), c)
+            if op.a0 == "gacc":
+                ev(("reg", ch, op.extra["reg"]), c)
+        elif k == OP_ROUTE:
+            r0, kk = op.a0, op.a1
+            for j in range(kk):
+                ev(("reg", ch, (r0 + j) % n_idx_regs), c)
+            if op.a2 >= 0:
+                ev(("vslot", ch, op.a2), c)
+        elif k == OP_READ_IND:
+            ev(("reg", ch, op.a1), c)
+        elif k == OP_TLOAD or k == OP_TEMIT:
+            ev(("tr", ch, op.a0), c)
+        elif (k == OP_READ or k == OP_WRITE) and iface and (ch, op.a0, op.a1) in iface:
+            ev(("rd" if k == OP_READ else "wr", ch, op.a0, op.a1), c)
+        if op.width > 0:
+            p = pos_of(u)
+            d = op.dir
+            enter = c + lat[k]
+            if op.users is None:
+                far = pos_of(op.user0.unit)
+            elif d > 0:
+                far = max(pos_of(uu.unit) for uu in op.users)
+            else:
+                far = min(pos_of(uu.unit) for uu in op.users)
+            lo, hi = (p + 1, far) if d > 0 else (far, p - 1)
+            k_diag = p - d * enter
+            t_hi = enter + hi - lo + 1
+            for s in op.streams:
+                tracks.append((ch, d, s, k_diag, lo, hi, enter, t_hi))
+            done = enter + 1
+        else:
+            done = c + dur
+        if done > end:
+            end = done
+    tracks.sort(key=lambda x: x[6])
+    plist = sorted(((k3, c, n) for (k3, c), n in ports.items()), key=lambda x: x[1])
+    return Profile(plist, tracks, first, last, end)
+
+
 # ============================ 5. 段级调度 ============================
 class Image:
     """已放置的各段的资源占用(绝对周期)。段可以带芯片偏移 dc 与地址偏移 off((模板芯片, slice) -> 偏移)放置,
@@ -337,9 +436,12 @@ class Image:
 
     def __init__(self, t: Target):
         self.cap = t.port_capacity()
-        self.slots = {}
+        self._n_streams = t.streams_per_dir
+        self._max_span = t.width + 2
+        self.slots = defaultdict(dict)         # (chip, unit, port) -> {cycle: count}
+        self.full = defaultdict(dict)          # (chip, unit, port) -> {full_cycle: next_cycle}
         self.port_end = -1
-        self.streams = defaultdict(list)
+        self.streams = {}                      # (chip, d) -> {k: list[list[(lo, hi)] | None]}
         self.track_end = -1
         self.last = {}
         self.makespan = 0
@@ -361,24 +463,65 @@ class Image:
                     lb = max(lb, la - f + 1)
         return lb
 
+    @staticmethod
+    def _skip_full(full_d, x):
+        j = full_d.get(x)
+        if j is None:
+            return x
+        path = [x]
+        x = j
+        while True:
+            j = full_d.get(x)
+            if j is None:
+                break
+            path.append(x)
+            x = j
+        for k in path:
+            full_d[k] = x
+        return x
+
     def _port_bump(self, prof, d, dc):
         bump = d
+        slots = self.slots
+        full = self.full
+        cap_map = self.cap
+        pend = self.port_end
+        skip = self._skip_full
         for key3, c, n in prof.ports:
-            if d + c > self.port_end:
+            x0 = d + c
+            if x0 > pend:
                 break
             k3 = (key3[0] + dc, key3[1], key3[2])
-            x, cap = d + c, self.cap[key3[2]]
-            while self.slots.get((k3, x), 0) + n > cap:
-                x += 1
-            if x != d + c:
-                bump = max(bump, x - c)
+            sd = slots.get(k3)
+            if sd is None:
+                continue
+            cap = cap_map[key3[2]]
+            fd = full[k3]
+            x = skip(fd, x0)
+            while sd.get(x, 0) + n > cap:
+                x = skip(fd, x + 1)
+            if x != x0:
+                b = x - c
+                if b > bump:
+                    bump = b
         return bump
 
     def _stream_conflict(self, prof, d, dc):
+        streams = self.streams
+        tend = self.track_end
         for ch, dd, s, k, lo, hi, t0, _ in prof.tracks:
-            if d + t0 > self.track_end:
+            if d + t0 > tend:
                 break
-            for a, b in self.streams.get((ch + dc, dd, s, k - dd * d), ()):
+            by_k = streams.get((ch + dc, dd))
+            if by_k is None:
+                continue
+            dk = by_k.get(k - dd * d)
+            if dk is None:
+                continue
+            ivs = dk[s]
+            if ivs is None:
+                continue
+            for a, b in ivs:
                 if not (hi < a or lo > b):
                     return True
         return False
@@ -394,26 +537,91 @@ class Image:
             else:
                 return d
 
-    def commit(self, prof, d, dc=0, off=None):
-        for key3, c, n in prof.ports:
-            k = ((key3[0] + dc, key3[1], key3[2]), c + d)
-            self.slots[k] = self.slots.get(k, 0) + n
-        if prof.ports:
-            self.port_end = max(self.port_end, d + prof.ports[-1][1])
-        for ch, dd, s, k, lo, hi, _, t1 in prof.tracks:
-            self.streams[(ch + dc, dd, s, k - dd * d)].append((lo, hi))
-            self.track_end = max(self.track_end, d + t1)
+    def commit(self, prof, d, dc=0, off=None, next_prof=None, next_off=None):
+        """提交已放置的段。给出同一 stage 下一段的 next_prof 时,先更新依赖时间 self.last,算出下一段的最早
+        可能起点 min_abs = lower_bound(next_prof),严格跳过绝对周期 < min_abs 的端口与 stream 轨迹(数学等价,
+        每 stage 多层时可跳过 90%+ 绝不可能冲突的历史轨迹)。"""
+        from bisect import bisect_left
+        from operator import itemgetter
+
         for key, c in prof.last.items():
             k = self._key(key, dc, off)
             if c + d > self.last.get(k, -1):
                 self.last[k] = c + d
-        self.makespan = max(self.makespan, d + prof.makespan)
+        ms = d + prof.makespan
+        if ms > self.makespan:
+            self.makespan = ms
+        min_abs = self.lower_bound(next_prof, dc, next_off) if next_prof is not None else 0
+
+        slots = self.slots
+        full = self.full
+        cap_map = self.cap
+        k_cache = {}
+        ports = prof.ports
+        p_start = bisect_left(ports, min_abs - d, key=itemgetter(1)) if min_abs > d else 0
+        for i in range(p_start, len(ports)):
+            key3, c, n = ports[i]
+            ent = k_cache.get(key3)
+            if ent is None:
+                k3 = (key3[0] + dc, key3[1], key3[2])
+                ent = k_cache[key3] = (slots[k3], full[k3], cap_map[key3[2]])
+            sd, fd, cp = ent
+            cc = c + d
+            v = sd.get(cc, 0) + n
+            sd[cc] = v
+            if v >= cp:
+                fd[cc] = cc + 1
+        if ports:
+            pe = d + ports[-1][1]
+            if pe > self.port_end:
+                self.port_end = pe
+
+        streams = self.streams
+        n_s = self._n_streams
+        t_end = self.track_end
+        cd_cache = {}
+        tracks = prof.tracks
+        t_start = bisect_left(tracks, min_abs - d - self._max_span, key=itemgetter(6)) if min_abs > d + self._max_span else 0
+        for i in range(t_start, len(tracks)):
+            ch, dd, s, k, lo, hi, _, t1 = tracks[i]
+            dt1 = d + t1
+            if dt1 <= min_abs:
+                continue
+            cd_key = (ch, dd)
+            by_k = cd_cache.get(cd_key)
+            if by_k is None:
+                cd_abs = (ch + dc, dd)
+                by_k = streams.get(cd_abs)
+                if by_k is None:
+                    by_k = streams[cd_abs] = {}
+                cd_cache[cd_key] = by_k
+            kk = k - dd * d
+            dk = by_k.get(kk)
+            if dk is None:
+                arr = [None] * n_s
+                arr[s] = [(lo, hi)]
+                by_k[kk] = arr
+            else:
+                ivs = dk[s]
+                if ivs is None:
+                    dk[s] = [(lo, hi)]
+                else:
+                    ivs.append((lo, hi))
+            if dt1 > t_end:
+                t_end = dt1
+        self.track_end = t_end
 
     def drop_chips(self, chips):
         """这些芯片以后不会再被用到(前面的流水线 stage 已经排完):丢掉它们的端口与 stream 占用,省内存。"""
         chips = set(chips)
-        self.slots = {k: v for k, v in self.slots.items() if k[0][0] not in chips}
-        self.streams = defaultdict(list, {k: v for k, v in self.streams.items() if k[0] not in chips})
+        for k3 in [k for k in self.slots if k[0] in chips]:
+            del self.slots[k3]
+            self.full.pop(k3, None)
+        for cd in [k for k in self.streams if k[0] in chips]:
+            del self.streams[cd]
+        self.port_end = max((max(sd) for sd in self.slots.values() if sd), default=-1)
+        if not self.streams:
+            self.track_end = -1
 
 
 # ============================ 主流程 ============================
@@ -511,18 +719,29 @@ def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: 
         hl.run(f, Segment(ops={n.op for n in p.head}, outputs=p.h_outputs, needs_only=True))
         head_needs = {p.h_inputs[v]: dict(hl.acts[v].needs) for v in p.h_inputs}
 
+    from .breakdown import breakdown_fast, idle_gaps_fast
+
     # 3. 内部模板 = 第 0 层(芯片 0..tp-1)
-    tl = _Lowerer(target, tp, tp)
+    tl = _Lowerer(target, tp, tp, record_preloads=materialize)
     tl.tag_src = True
-    prog_t = tl.run(f, Segment(ops=ops0, outputs=p.t_outputs, carry=p.carry, extra_needs=head_needs))
+    fp_t = tl.run(f, Segment(ops=ops0, outputs=p.t_outputs, carry=p.carry, extra_needs=head_needs))
     U = {k: n for k, n in tl.alloc.next.items() if n}               # 帧大小
-    sched_t = schedule_program(prog_t, target)
-    bin_t = emit(prog_t)
+    iface = set()
+    for tv in list(p.carry) + list(p.carry.values()) + list(p.h_inputs.values()):
+        for key, (s, a) in tl.acts[tv].loc.items():
+            iface.add((key[0], s, a))
+    sched_t, prof_t = schedule_fast(fp_t, target, return_profile=True, iface=frozenset(iface))
+    n_t = fp_t.n_instr
+    t_bd = breakdown_fast(fp_t, prof_t.makespan, target.c2c_ser)
+    t_gaps = idle_gaps_fast(fp_t, prof_t.makespan, target.c2c_ser)
+    bin_t = emit_fast(fp_t) if materialize else None
+    del fp_t
+    tl.ops, tl._writes = [], []
     t_tmpl = time.time() - t0
     xin = {x: dict(tl.acts[x].loc) for x in p.carry.values()}       # 入口在帧内的位置
 
     # 边界模板:同样一层,入口钉在内部模板的入口位置,出口送到芯片 +tp 的第 0 帧入口
-    bin_b, sched_b, Ub = None, None, {}
+    bin_b, sched_b, prof_b, prof_b_remote, Ub, n_b = None, None, None, None, {}, 0
     if stages > 1:
         pins_b, extra_b, base_b = {}, {}, {}
         for out_v, in_v in p.carry.items():
@@ -534,13 +753,25 @@ def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: 
             extra_b[out_v] = dict(need)
             for (c, sd, b, tt), (s, a) in xin[in_v].items():
                 base_b[(c, s)] = max(base_b.get((c, s), 0), a + 1)
-        bl = _Lowerer(target, 2 * tp, tp)
+        bl = _Lowerer(target, 2 * tp, tp, record_preloads=materialize)
         bl.tag_src = True
-        prog_b = bl.run(f, Segment(ops=ops0, outputs=p.t_outputs, pins=pins_b, extra_needs=extra_b, base=base_b,
-                                   chips=list(range(tp))))
+        fp_b = bl.run(f, Segment(ops=ops0, outputs=p.t_outputs, pins=pins_b, extra_needs=extra_b, base=base_b,
+                                 chips=list(range(tp))))
         Ub = {k: n for k, n in bl.alloc.next.items() if n and k[0] < tp}
-        sched_b = schedule_program(prog_b, target)
-        bin_b = emit(prog_b)
+        ib = {(key[0], s, a) for in_v in p.carry.values() for key, (s, a) in xin[in_v].items()}
+        ib |= {(key[0] + tp, s, a) for in_v in p.carry.values() for key, (s, a) in xin[in_v].items()}
+        sched_b, prof_b = schedule_fast(fp_b, target, return_profile=True, iface=frozenset(ib))
+        n_b = fp_b.n_instr
+        # 边界层之后即切换 stage,本 stage 的芯片马上就会被 drop_chips 丢掉;仅保留发往下一 stage(ch >= tp)的画像
+        prof_b_remote = Profile(
+            [e for e in prof_b.ports if e[0][0] >= tp],
+            [e for e in prof_b.tracks if e[0] >= tp],
+            {k: v for k, v in prof_b.first.items() if k[1] >= tp},
+            {k: v for k, v in prof_b.last.items() if k[1] >= tp},
+            prof_b.makespan,
+        )
+        bin_b = emit_fast(fp_b) if materialize else None
+        del fp_b, bl
 
     # 各份拷贝:(层号, stage, 类型, 帧号)
     copies = []
@@ -564,14 +795,18 @@ def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: 
             pins[hv] = {key: (s, a + (nl - 1) * U.get((key[0], s), 0)) for key, (s, a) in tl.acts[tv].loc.items()}
         for key, (s, a) in pins[hv].items():
             top_h[(key[0], s)] = max(top_h.get((key[0], s), 0), a + 1)
-    bin_h, sched_h = None, None
+    bin_h, sched_h, prof_h, h_bd, n_h = None, None, None, None, 0
     if p.head:
-        hl = _Lowerer(target, tp, tp)
-        prog_h = hl.run(f, Segment(ops={n.op for n in p.head}, outputs=p.h_outputs, pins=pins, base=dict(top_h)))
-        sched_h = schedule_program(prog_h, target)
-        bin_h = emit(prog_h)
+        hl = _Lowerer(target, tp, tp, record_preloads=materialize)
+        fp_h = hl.run(f, Segment(ops={n.op for n in p.head}, outputs=p.h_outputs, pins=pins, base=dict(top_h)))
+        hif = frozenset((key[0], s, a) for locs in pins.values() for key, (s, a) in locs.items())
+        sched_h, prof_h = schedule_fast(fp_h, target, return_profile=True, iface=hif)
+        n_h = fp_h.n_instr
+        h_bd = breakdown_fast(fp_h, prof_h.makespan, target.c2c_ser)
+        bin_h = emit_fast(fp_h) if materialize else None
         for cs, n in hl.alloc.next.items():
             top_h[cs] = max(top_h.get(cs, 0), n)
+        del fp_h, hl
 
     # SRAM:每个 stage 的帧 + 边界帧(+ 最后一个 stage 的 head)
     top = {}
@@ -589,39 +824,42 @@ def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: 
         if n > target.mem_words:
             raise NotStackable(f"芯片 {c} 的 slice {s} 放不下(需要 {n} 个地址)")
 
-    # 接口地址(模板芯片、帧内地址):层入口、层出口、head 读的末层值;边界模板还有对面芯片上的入口
-    iface = set()
-    for tv in list(p.carry) + list(p.carry.values()) + list(p.h_inputs.values()):
-        for key, (s, a) in tl.acts[tv].loc.items():
-            iface.add((key[0], s, a))
-    prof_t = profile(bin_t, target, frozenset(iface))
-    prof_b = None
-    if bin_b is not None:
-        ib = {(key[0], s, a) for in_v in p.carry.values() for key, (s, a) in xin[in_v].items()}
-        ib |= {(key[0] + tp, s, a) for in_v in p.carry.values() for key, (s, a) in xin[in_v].items()}
-        prof_b = profile(bin_b, target, frozenset(ib))
-
     # 5. 段级调度(各 stage 依次;一个 stage 排完就丢掉它的端口占用以省内存)
     img, offs = Image(target), []
     cur = 0
-    for (l, s, kind, k) in copies:
+    n_copies = len(copies)
+    for ci, (l, s, kind, k) in enumerate(copies):
         if s != cur:
             img.drop_chips(range(cur * tp, s * tp))
             cur = s
         pr = prof_b if kind == "b" else prof_t
         off = off_of(kind, k)
         d = img.place(pr, s * tp, off)
-        img.commit(pr, d, s * tp, off)
+        next_stage = copies[ci + 1][1] if ci + 1 < n_copies else ((stages - 1) if prof_h is not None else -1)
+        if next_stage != s:
+            if kind == "b":
+                img.commit(prof_b_remote, d, s * tp, off)
+            else:
+                img.makespan = max(img.makespan, d + pr.makespan)
+        else:
+            if p.carry:
+                if ci + 1 < n_copies:
+                    _, _, nk, nkf = copies[ci + 1]
+                    npr, noff = (prof_b if nk == "b" else prof_t), off_of(nk, nkf)
+                else:
+                    npr, noff = prof_h, None
+                img.commit(pr, d, s * tp, off, next_prof=npr, next_off=noff)
+            else:
+                img.commit(pr, d, s * tp, off)
         offs.append(d)
     dh = None
-    if bin_h is not None:
-        hif = frozenset((key[0], s, a) for locs in pins.values() for key, (s, a) in locs.items())
-        prof_h = profile(bin_h, target, hif)
+    if prof_h is not None:
+        if cur != stages - 1:
+            img.drop_chips(range(cur * tp, (stages - 1) * tp))
         dh = img.place(prof_h, (stages - 1) * tp)
-        img.commit(prof_h, dh, (stages - 1) * tp)
+        img.makespan = max(img.makespan, dh + prof_h.makespan)
 
-    n_t, n_b = len(bin_t.instrs), len(bin_b.instrs) if bin_b else 0
-    n_instr = sum(n_b if kind == "b" else n_t for (_, _, kind, _) in copies) + (len(bin_h.instrs) if bin_h else 0)
+    n_instr = sum(n_b if kind == "b" else n_t for (_, _, kind, _) in copies) + n_h
     busy = defaultdict(int)
     for (l, s, kind, k) in copies:
         for (c, u, pt), v in (sched_b if kind == "b" else sched_t).busy.items():
@@ -633,12 +871,10 @@ def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: 
     stats = ScheduleStats(img.makespan, n_instr, n_groups + (sched_h.n_groups if sched_h else 0), dict(busy))
     info = {"layers": L, "period": p.period, "stages": stages, "offsets": offs, "head_offset": dh,
             "layer_cycles": prof_t.makespan, "template_instr": n_t, "boundary_instr": n_b,
-            "head_instr": len(bin_h.instrs) if bin_h else 0, "template_s": t_tmpl, "total_s": time.time() - t0}
-    from .breakdown import breakdown, idle_gaps
-    info["template_breakdown"] = breakdown(bin_t, prof_t.makespan, target.c2c_ser)
-    info["template_gaps"] = idle_gaps(bin_t, prof_t.makespan, target.c2c_ser)
-    if bin_h is not None:
-        info["head_breakdown"] = breakdown(bin_h, prof_h.makespan, target.c2c_ser)
+            "head_instr": n_h, "template_s": t_tmpl, "total_s": time.time() - t0,
+            "template_breakdown": t_bd, "template_gaps": t_gaps}
+    if h_bd is not None:
+        info["head_breakdown"] = h_bd
     if not materialize:
         info["total_s"] = time.time() - t0
         return Compiled(target, None, None, stats, None, n_chips, sum(top.values()) * V, info=info)

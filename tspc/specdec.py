@@ -116,3 +116,48 @@ def verify_curve(cfg: DecoderConfig, t: Target = Target(), tp: int = 8, lps: int
 def best_bucket(costs: dict, tau_by_n: dict) -> int:
     """DSpark 式调度:给定每档验证长度的一步耗时和(由置信度估计的)期望接受数,选 τ/耗时 最大的那档。"""
     return max(costs, key=lambda n: tau_by_n[n] / costs[n])
+
+
+def draft_confidence(logits, temp: float = 1.0) -> list[float]:
+    """由 drafter 各草稿位置的真实尺度 logits 估计每位置的接受置信度 p_i = max softmax(logits_i / temp)。"""
+    import numpy as np
+    z = np.asarray(logits, np.float64)
+    if z.size == 0:
+        return []
+    if z.ndim == 1:
+        z = z[None, :]
+    if temp != 1.0:
+        z = z / float(temp)
+    z = z - z.max(axis=-1, keepdims=True)
+    e = np.exp(z)
+    return (1.0 / e.sum(axis=-1)).tolist()
+
+
+def expected_tau(probs, n: int) -> float:
+    """验证长度 n(1 个锚点 + n-1 个草稿)的期望产出 token 数:E[τ(n)] = 1 + Σ_{k=1}^{n-1} Π_{j=0}^{k-1} p_j。"""
+    tau, prod = 1.0, 1.0
+    for p in probs[:max(0, int(n) - 1)]:
+        prod *= max(0.0, min(1.0, float(p)))
+        tau += prod
+    return tau
+
+
+def expected_tau_by_bucket(probs, buckets) -> dict[int, float]:
+    """按候选验证档位给出期望产出 token 数 {n: E[τ(n)]}。"""
+    return {int(n): expected_tau(probs, int(n)) for n in buckets}
+
+
+def select_verify_bucket(probs, costs: dict, min_conf: float | None = None) -> int:
+    """DFlash / DSpark 动态验证选档:
+    - min_conf 为 None:用各位置置信度 probs 估计各档期望产出 E[τ(n)],交给 best_bucket(costs, tau_by_n) 选 τ/耗时 最大的一档;
+    - 给定 min_conf 时:按首个低于 min_conf 的位置截断草稿前缀,再向上落入 costs 里的最小档位。"""
+    c_map = {int(k): float(v) for k, v in costs.items()}
+    buckets = sorted(c_map)
+    if min_conf is not None:
+        keep = 1
+        for p in probs:
+            if p < min_conf:
+                break
+            keep += 1
+        return next((b for b in buckets if b >= keep), buckets[-1])
+    return best_bucket(c_map, expected_tau_by_bucket(probs, buckets))
