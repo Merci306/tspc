@@ -174,12 +174,20 @@ def kshard_rows(K: int, S: int, s: int, tile: int = 320, block: int = 0) -> list
     return [k for k in range(K) if (k // tile) % S == s]
 
 
+def _weight_units(w, fw: str) -> np.ndarray:
+    """权重码字 -> 整数单位:支持普通 8 位权重或 NVFP4 的 (wq, ws) 元组。"""
+    if fw == "nvfp4":
+        return nvfp4_units(w[0], w[1])
+    return units(w, fw)
+
+
 def matmul_kshards(x, fx: str, w, fw: str, S: int, tile: int = 320, block: int = 0) -> np.ndarray:
     """行切分(Megatron 式)矩阵乘的累加值:K 按 tile 行一块,第 kt 块归第 kt % S 段;每段的精确部分和
-    舍入成 float32,再按段的顺序用 float32 相加。返回 float64 数组(值是那个 float32 和)。"""
-    xu, wu = units(x, fx), units(w, fw)
+    舍入成 float32,再按段的顺序用 float32 相加。返回 float64 数组(值是那个 float32 和)。
+    支持普通 8 位权重及 NVFP4 权重(fw="nvfp4", w=(wq, ws))。"""
+    xu, wu = units(x, fx), _weight_units(w, fw)
     sh = 2.0 ** -(UNIT_SHIFT[fx] + UNIT_SHIFT[fw])
-    K = wu.shape[0]
+    K = xu.shape[1]
     total = None
     for s in range(S):
         rows = kshard_rows(K, S, s, tile, block)
@@ -199,20 +207,24 @@ def kshard_headroom(S: int) -> float:
 
 
 def kshard_out(x, fx: str, w, fw: str, S: int, scale, relu: bool, fo: str, pf: str, tile: int = 320,
-               block: int = 0) -> np.ndarray:
-    """行切分、部分和用低精度传输:每段 v_s = 精确部分和 × scale(scale 是标量或逐通道向量),编码成 pf
-    (先除以 H = kshard_headroom(S) 防饱和;e4m3x2 两个字节平面 / e4m3 一个),解码后乘回 H、按段的顺序用 float32 相加,
-    最后 relu、编码成输出格式。"""
-    xu, wu = units(x, fx), units(w, fw)
+               block: int = 0, r=None) -> np.ndarray:
+    """行切分、部分和用低精度传输:每段 v_s = 精确部分和 × scale(scale 是标量或逐通道向量,给了 r 时再乘 r[b]),
+    编码成 pf(先除以 H = kshard_headroom(S) 防饱和;e4m3x2 两个字节平面 / e4m3 一个),解码后乘回 H、
+    按段的顺序用 float32 相加,最后 relu、编码成输出格式。支持普通 8 位与 NVFP4 权重。"""
+    xu, wu = units(x, fx), _weight_units(w, fw)
     sh = 2.0 ** -(UNIT_SHIFT[fx] + UNIT_SHIFT[fw])
     sc = np.asarray(scale, np.float32).astype(np.float64) if np.ndim(scale) else float(scale)
+    rv = np.asarray(r, np.float32).astype(np.float64)[:, None] if r is not None else None
     H = kshard_headroom(S)
+    K = xu.shape[1]
     total = None
     for s in range(S):
-        rows = kshard_rows(wu.shape[0], S, s, tile, block)
+        rows = kshard_rows(K, S, s, tile, block)
         if not rows:
             continue
         v = (xu[:, rows] @ wu[rows]).astype(np.float64) * sh * sc
+        if rv is not None:
+            v = v * rv
         part = (decode(encode(v / H, pf), pf) * H).astype(np.float32)
         total = part if total is None else (total + part).astype(np.float32)
     return requant(total.astype(np.float64), 1.0, relu, fo)

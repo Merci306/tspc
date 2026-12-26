@@ -48,3 +48,25 @@ def test_buckets_and_parallel_compile():
     r = spec_chain(tgt, LM(m, n_layers=1, buckets=(1, 2, 4, 8)), [1, 2, 3], 8, k=2)      # 验证 3 个 -> 补到 4
     assert r.tokens == ref.tokens
     assert {k[2] for k in tgt.cache} == {1, 2, 4, 8}
+
+
+def test_compile_many_spawn_no_fork_warning():
+    """多线程进程下调用 compile_many 不触发 Python 3.13 的 fork DeprecationWarning。"""
+    import threading
+    import warnings
+    from tspc.driver import compile_many
+    from tspc.models import lm_text
+
+    stop = threading.Event()
+    t = threading.Thread(target=stop.wait)
+    t.start()
+    try:
+        cfg = LMConfig(n_layers=1)
+        texts = [lm_text(cfg, 1), lm_text(cfg, 2)]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            res = compile_many(texts, workers=2)
+        assert len(res) == 2 and all(c.sched.makespan > 0 for c in res)
+    finally:
+        stop.set()
+        t.join()

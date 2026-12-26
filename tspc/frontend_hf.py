@@ -210,7 +210,7 @@ class QuantLlama:
                 body.extend([
                     f'  {acc} = "tsp.matmul_nvfp4"({x}, %wq{wname}, %ws{wname}) : ({T(K)}, tensor<{K // 2}x{Nn}xi8>, '
                     f'tensor<{K // 16}x{Nn}xf8E4M3FN>) -> {T(Nn, "i32")}',
-                    f'  {y} = "tsp.requant_pc"({acc}, %s{wname}) : ({T(Nn, "i32")}, tensor<{Nn}xf32>) -> {YT}'])
+                    f'  {y} = "tsp.requant_pc"({acc}, %s{wname}){kp} : ({T(Nn, "i32")}, tensor<{Nn}xf32>) -> {YT}'])
                 args.extend([f"%wq{wname}: tensor<{K // 2}x{Nn}xi8>", f"%ws{wname}: tensor<{K // 16}x{Nn}xf8E4M3FN>",
                              f"%s{wname}: tensor<{Nn}xf32>"])
                 return y
@@ -224,6 +224,14 @@ class QuantLlama:
 
         def lin_r(x, K, wname, Nn, r):            # norm 融进矩阵乘:直接吃残差流,输出时乘 r 与逐通道 scale
             e, z, acc, y = fresh("e"), fresh("z"), fresh("a"), fresh("y")
+            if self.weight_fmt == "nvfp4":
+                body.extend([
+                    f'  {acc} = "tsp.matmul_nvfp4"({x}, %wq{wname}, %ws{wname}) : ({T(K)}, tensor<{K // 2}x{Nn}xi8>, '
+                    f'tensor<{K // 16}x{Nn}xf8E4M3FN>) -> {T(Nn, "i32")}',
+                    f'  {y} = "tsp.requant_r"({acc}, {r}, %s{wname}) : ({T(Nn, "i32")}, tensor<{N}xf32>, tensor<{Nn}xf32>) -> {T(Nn)}'])
+                args.extend([f"%wq{wname}: tensor<{K // 2}x{Nn}xi8>", f"%ws{wname}: tensor<{K // 16}x{Nn}xf8E4M3FN>",
+                             f"%s{wname}: tensor<{Nn}xf32>"])
+                return y
             body.extend([
                 f"  {e} = tensor.empty() : {T(Nn, 'i32')}",
                 f"  {z} = linalg.fill ins(%c0 : i32) outs({e} : {T(Nn, 'i32')}) -> {T(Nn, 'i32')}",

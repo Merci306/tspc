@@ -81,3 +81,37 @@ def test_binary_is_tied_to_hardware():
     c = compile_mlir(text)
     with pytest.raises(Hazard):
         run(c, random_inputs(text), hw=Target().with_(lat_mxm=25))
+
+
+def test_fast_ir_matches_xdsl_pass_pipeline():
+    """轻量 FastOp 直出路径与完整 xDSL IR 路径(LowerToISA + ScheduleISA + emit)及 emit_ir=True 逐拍逐字节完全一致。"""
+    from tspc.dialect import ProgramOp
+    from tspc.driver import make_context, parse
+    from tspc.lowering import LowerToISA
+    from tspc.scheduler import ScheduleISA, schedule_program
+    from tspc.sim import emit
+
+    text = mlp(2, [640, 960, 320])
+    t = Target()
+    fast = compile_mlir(text, t, n_chips=2, tp=2, reuse_layers=False, cache=False, emit_ir=False)
+    assert fast.module is None and fast.program is None
+    with_ir = compile_mlir(text, t, n_chips=2, tp=2, reuse_layers=False, cache=False, emit_ir=True)
+    assert with_ir.module is not None and with_ir.program is not None
+    assert "tsp.program" in with_ir.isa_text(20)
+
+    ctx = make_context()
+    mod = parse(text)
+    LowerToISA(t, 2, 2).apply(ctx, mod)
+    prog = next(o for o in mod.ops if isinstance(o, ProgramOp))
+    xdsl_sched = schedule_program(prog, t)
+    xdsl_bin = emit(prog)
+
+    assert fast.sched.makespan == with_ir.sched.makespan == xdsl_sched.makespan
+    assert fast.sched.n_instr == with_ir.sched.n_instr == xdsl_sched.n_instr
+    assert fast.sched.n_groups == with_ir.sched.n_groups == xdsl_sched.n_groups
+    assert fast.sched.busy == with_ir.sched.busy == xdsl_sched.busy
+    assert len(fast.binary.instrs) == len(xdsl_bin.instrs)
+    x = random_inputs(text, seed=42)
+    o1, s1 = run(fast, x)
+    o2, s2 = run(with_ir, x)
+    assert np.array_equal(o1["out"], o2["out"]) and s1.cycles == s2.cycles == xdsl_sched.makespan
