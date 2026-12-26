@@ -96,10 +96,10 @@ def idle_gaps(binary, makespan=None, ser: int = 20) -> dict:
 
 def breakdown_fast(fp, makespan=None, ser: int = 20) -> dict:
     """直接基于已调度的 FastProgram 做时间拆解(位掩码按拍累计,不构造 Binary / Instr,与 breakdown() 逐拍等价)。"""
-    from .fast_ir import OP_NAMES, OP_READ, OP_READ_IND, OP_RECV, OP_SEND
+    from .fast_ir import OP_INSTALL, OP_INSTALL_TILE, OP_NAMES, OP_READ, OP_READ_IND, OP_RECV, OP_SEND
 
     ops = fp.ops
-    end = makespan if makespan is not None else max((op.cycle + 1 for op in ops), default=0)
+    end = makespan if makespan is not None else (fp.makespan if fp.makespan >= 0 else max((op.cycle + 1 for op in ops), default=0))
     unit_mask = [0] * end
     op_mask = [0] * end
     nodes = fp.node_kinds or []
@@ -130,15 +130,27 @@ def breakdown_fast(fp, makespan=None, ser: int = 20) -> dict:
     other_bit = 1 << len(o_names)
     o_names.append("other")
 
+    cb_inst = cat_bits[OP_INSTALL]
     for op in ops:
         k = op.kind
+        ob = node_bits[op.src] if 0 <= op.src < n_nodes else other_bit
+        if k == OP_INSTALL_TILE:
+            _, _, rd_cycs, inst_cycs, _ = op.extra
+            for c0 in rd_cycs:
+                if c0 < end:
+                    unit_mask[c0] |= cb_inst
+                    op_mask[c0] |= ob
+            for c0 in inst_cycs:
+                if c0 < end:
+                    unit_mask[c0] |= cb_inst
+                    op_mask[c0] |= ob
+            continue
         cb = cat_bits[k]
         if (k == OP_READ or k == OP_READ_IND) and op.user0 is not None:
             if op.users is None:
                 cb = cat_bits[op.user0.kind]
             else:
                 cb = cat_bits[min(op.users, key=lambda u: u.cycle).kind]
-        ob = node_bits[op.src] if op.src < n_nodes else other_bit
         c0 = op.cycle
         if k == OP_SEND or k == OP_RECV:
             c1 = c0 + ser
@@ -175,10 +187,10 @@ def breakdown_fast(fp, makespan=None, ser: int = 20) -> dict:
 
 def idle_gaps_fast(fp, makespan=None, ser: int = 20) -> dict:
     """直接基于已调度的 FastProgram 统计空闲段归类(与 idle_gaps() 等价,无需构造 Instr)。"""
-    from .fast_ir import OP_NAMES, OP_RECV, OP_SEND
+    from .fast_ir import OP_INSTALL_TILE, OP_NAMES, OP_RECV, OP_SEND
 
     ops = fp.ops
-    end = makespan if makespan is not None else max((op.cycle + 1 for op in ops), default=0)
+    end = makespan if makespan is not None else (fp.makespan if fp.makespan >= 0 else max((op.cycle + 1 for op in ops), default=0))
     busy = bytearray(end)
     first_op = [None] * end
     recv_op = [None] * end
@@ -188,6 +200,19 @@ def idle_gaps_fast(fp, makespan=None, ser: int = 20) -> dict:
     op_names = [OP_NAME.get(k, k) for k in nodes]
     for op in ops:
         k = op.kind
+        if k == OP_INSTALL_TILE:
+            _, _, rd_cycs, inst_cycs, _ = op.extra
+            for c0 in rd_cycs:
+                if c0 < end:
+                    busy[c0] = 1
+                    if first_op[c0] is None:
+                        first_op[c0] = op
+            for c0 in inst_cycs:
+                if c0 < end:
+                    busy[c0] = 1
+                    if first_op[c0] is None:
+                        first_op[c0] = op
+            continue
         c0 = op.cycle
         dur = ser if (k == OP_SEND or k == OP_RECV) else 1
         c1 = c0 + dur

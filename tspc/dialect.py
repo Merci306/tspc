@@ -289,6 +289,7 @@ class SparseAttentionOp(IRDLOperation):
     head_dim = prop_def(IntegerAttr)
     scale_qk = prop_def(FloatAttr)
     scale_out = prop_def(FloatAttr)
+    head_shards = opt_prop_def(IntegerAttr)          # 按 head 切到 stage 内多颗芯片(MQA 共享单 KV head)
 
 
 @irdl_op_definition

@@ -74,11 +74,14 @@ def head_chips(n, G):
 
 
 def head_group_cols(op, g, G):
-    """第 g 组 head 用到的列:(q 列区间, kv 列区间)。"""
+    """第 g 组 head 用到的列:(q 列区间, kv 列区间)。MQA(kv_heads=1,含稀疏注意力)各组共用同一份 KV。"""
     H, hd = op.heads.value.data, op.head_dim.value.data
     KVH = kv_ops(op)[4]
-    Hg, grp = H // G, H // KVH
+    Hg = H // G
     h0 = g * Hg
+    if KVH == 1:
+        return (h0 * hd, (h0 + Hg) * hd), (0, hd)
+    grp = H // KVH
     return (h0 * hd, (h0 + Hg) * hd), ((h0 // grp) * hd, ((h0 + Hg - 1) // grp + 1) * hd)
 
 
@@ -188,8 +191,8 @@ def lower_attention(L, n):
         QG = [(j0, min(J, j0 + V)) for j0 in range(0, J, V)]
         if sparse:
             QG = [(b * Hg, (b + 1) * Hg) for b in range(B)]
-        # 这组 head 用到的 kv 列(整组 kv head)落在哪几个 kv 分块里;每个分块占一个 MXM plane
-        kc0, kc1 = (h0 // grp) * hd, ((h0 + Hg - 1) // grp + 1) * hd
+        # 这组 head 用到的 kv 列(整组 kv head;MQA 时各组共享单 KV head)落在哪几个 kv 分块里;每个分块占一个 MXM plane
+        kc0, kc1 = (0, hd) if KVH == 1 else ((h0 // grp) * hd, ((h0 + Hg - 1) // grp + 1) * hd)
         kts = [kt for kt in range(KT) if kt * V < kc1 and (kt + 1) * V > kc0]
         NLc = len(plist)
         NB = cdiv(NLc, V)
@@ -401,10 +404,8 @@ def lower_attention(L, n):
         _sp_group_impl(L, n, core, out, B, H, hd, NL, V, t, fo, chips_s, hs, reps, extern, lane_ok, sparse)
 
     G = head_shards(op)
-    if G > 1 and sparse:
-        raise AttentionLoweringError("按 head 切暂不能与稀疏注意力同时用")
     Hg = H // G
-    if G > 1 and (H % G or Hg % grp):
+    if G > 1 and (H % G or (KVH > 1 and Hg % grp)):
         raise AttentionLoweringError(f"按 head 切成 {G} 组:每组必须是整组 kv head(heads={H}, kv_heads={KVH})")
     if G > 1 and S == 1:                              # 只按 head 切:第 g 组 head 在 chips[g] 上对全部位置做注意力
         hchips = head_chips(n, G)

@@ -142,3 +142,40 @@ def test_indexer_tiled_positions():
             spans.update(int(s) // 320 for s in sel)
         cycles.add(st.cycles)
     assert len(spans) >= 2 and len(cycles) == 1                      # 选中的位置来自不同 tile
+
+
+def test_sparse_attention_head_shards_byte_exact():
+    """稀疏注意力(MQA)按 head 切到多颗芯片 + o_proj 按 head 组行切分(k_block):与参考逐字节一致。"""
+    d, H, hd, nh, di, S, k, W, G = 320, 8, 80, 4, 64, 40, 8, 16, 2
+    B, NL = 2, k + W + 2
+    T = lambda *s, e=E: f"tensor<{'x'.join(map(str, s))}x{e}>"     # noqa: E731
+    kb = (H // G) * hd
+    body = [
+        "  %c0 = arith.constant 0 : i32",
+        f"  %eq = tensor.empty() : {T(B, H * hd, e='i32')}",
+        f"  %zq = linalg.fill ins(%c0 : i32) outs(%eq : {T(B, H * hd, e='i32')}) -> {T(B, H * hd, e='i32')}",
+        f"  %aq = linalg.matmul ins(%x, %wq : {T(B, d)}, {T(d, H * hd, e='i8')}) outs(%zq : {T(B, H * hd, e='i32')}) -> {T(B, H * hd, e='i32')}",
+        f'  %q = "tsp.requant"(%aq) <{{scale = 1.0e-2 : f64}}> : ({T(B, H * hd, e="i32")}) -> {T(B, H * hd)}',
+        f'  %sel = "tsp.topk_index"(%qi, %kit, %valid) <{{heads = {nh} : i64, dim = {di} : i64, k = {k} : i64, scale = 1.0e-4 : f64, head_w = array<f64: {", ".join(map(str, HW))}>}}> : ({T(B, nh * di)}, {T(di, S)}, {T(1, S, e="i8")}) -> {T(B, k, e="i32")}',
+        f'  %att = "tsp.sparse_attention"(%q, %win, %kn, %mask, %ck, %sel) <{{heads = {H} : i64, head_dim = {hd} : i64, scale_qk = 2.0e-5 : f64, scale_out = 2.0e-3 : f64, head_shards = {G} : i64}}> : ({T(B, H * hd)}, {T(W, hd)}, {T(B, hd)}, {T(B, NL, e="i8")}, {T(S, hd)}, {T(B, k, e="i32")}) -> {T(B, H * hd)}',
+        f"  %eo = tensor.empty() : {T(B, d, e='i32')}",
+        f"  %zo = linalg.fill ins(%c0 : i32) outs(%eo : {T(B, d, e='i32')}) -> {T(B, d, e='i32')}",
+        f"  %ao = linalg.matmul ins(%att, %wo : {T(B, H * hd)}, {T(H * hd, d, e='i8')}) outs(%zo : {T(B, d, e='i32')}) -> {T(B, d, e='i32')}",
+        f'  %o = "tsp.requant"(%ao) <{{scale = 1.0e-2 : f64, k_shards = {G} : i64, k_block = {kb} : i64}}> : ({T(B, d, e="i32")}) -> {T(B, d)}',
+        f"  func.return %o : {T(B, d)}",
+    ]
+    args = [f"%x: {T(B, d)}", f"%wq: {T(d, H * hd, e='i8')}", f"%wo: {T(H * hd, d, e='i8')}",
+            f"%qi: {T(B, nh * di)}", f"%kit: {T(di, S)}", f"%valid: {T(1, S, e='i8')}",
+            f"%win: {T(W, hd)}", f"%kn: {T(B, hd)}", f"%mask: {T(B, NL, e='i8')}", f"%ck: {T(S, hd)}"]
+    text = f"func.func @sattn_hs({', '.join(args)}) -> {T(B, d)} {{\n" + "\n".join(body) + "\n}\n"
+    rng = np.random.default_rng(13)
+    f8 = lambda *s: encode(rng.normal(0, 80, s), "e4m3")         # noqa: E731
+    w8 = lambda *s: rng.integers(-127, 128, s, dtype=np.int8)    # noqa: E731
+    valid = np.zeros((1, S), np.int8)
+    valid[0, :30] = 1
+    x = {"x": f8(B, d), "wq": w8(d, H * hd), "wo": w8(H * hd, d), "qi": f8(B, nh * di), "kit": f8(di, S),
+         "valid": valid, "win": f8(W, hd), "kn": f8(B, hd), "mask": np.ones((B, NL), np.int8), "ck": f8(S, hd)}
+    c = compile_mlir(text, n_chips=G, tp=G, cache=False)
+    out, st = run(c, x)
+    assert np.array_equal(out["out"], reference_all(text, x)["out"])
+    assert st.cycles == c.sched.makespan

@@ -305,13 +305,12 @@ def reference_all(text: str, inputs: dict, env_out: dict | None = None) -> dict:
             x, fx, w, fw = _kshard_mm(o.inp.owner, env, F)
             sc = env[o.scales] if getattr(o, "scales", None) is not None else o.scale.value.data
             rv = env[o.r] if isinstance(o, RequantROp) else None
+            bv = env[o.bias] if getattr(o, "bias", None) is not None else None
             env[o.res] = nm.kshard_out(x, fx, w, fw, o.k_shards.value.data, sc, o.relu is not None,
-                                       F(o.res), o.k_fmt.data, block=_kblock(o), r=rv)
+                                       F(o.res), o.k_fmt.data, block=_kblock(o), r=rv, bias=bv)
         elif isinstance(o, RequantOp):
             acc = _kshard_acc(o, env, F) if o.k_shards is not None else env[o.inp]
             if o.bias is not None:
-                if o.k_shards is not None:
-                    raise ValueError("行切分(k_shards)暂不支持 bias")
                 acc = acc + env[o.bias].astype(np.int64)
             env[o.res] = nm.requant(acc, o.scale.value.data, o.relu is not None, F(o.res))
         elif isinstance(o, AddOp):

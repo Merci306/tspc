@@ -62,3 +62,28 @@ def test_layernorm_int8_variance_exact():
     y = decode(out["out"], "e4m3") * s_y
     yf = float_ln(x.astype(np.float64), 1.0, 0.0, 1e-5)
     assert np.abs(y - yf).max() < 0.07 * np.abs(yf).max()          # 只剩 FP8 输出的舍入
+
+
+@pytest.mark.parametrize("fo", [E, "bf16"])
+def test_layernorm_16bit_input_byte_exact(fo):
+    """LayerNorm 16 位(双 E4M3 / bf16)输入(及 8 位 / 16 位输出):Σlo 先存 lnsx 再与 Σhi 合并,与参考逐字节一致。"""
+    B, D = 3, 500
+    rng = np.random.default_rng(7)
+    xf = rng.normal(0, 1, (B, D)) * np.array([[1.0], [4.0], [0.3]]) + np.array([[0.5], [-1.5], [0.2]])
+    wf, bf = 1 + 0.3 * rng.normal(size=D), 0.2 * rng.normal(size=D)
+    s_x, s_w, s_b, s_y = 1 / 32, np.abs(wf).max() / 127, np.abs(bf).max() / 127, 1 / 16
+    x = encode(xf / s_x, "e4m3x2")
+    w = np.clip(np.rint(wf / s_w), -127, 127).astype(np.int8)
+    b = np.clip(np.rint(bf / s_b), -127, 127).astype(np.int8)
+    text = ln_text(B, D, "bf16", fo, s_x, s_x * s_w / s_y, s_b / s_y)
+    inputs = {"x": x, "w": w, "b": b}
+    c = compile_mlir(text, cache=False)
+    out, st = run(c, inputs)
+    ref = reference_all(text, inputs)
+    assert np.array_equal(out["out"], ref["out"])
+    assert st.cycles == c.sched.makespan
+    fo_nm = "e4m3x2" if fo == "bf16" else "e4m3"
+    y = decode(out["out"], fo_nm) * s_y
+    yf = float_ln(decode(x, "e4m3x2") * s_x, w * s_w, b * s_b, 1e-5)
+    cos = [float(np.dot(p, q) / np.linalg.norm(p) / np.linalg.norm(q)) for p, q in zip(y, yf)]
+    assert min(cos) > 0.998, cos

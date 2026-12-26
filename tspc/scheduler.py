@@ -406,7 +406,8 @@ class _Scheduler:
         return tracks
 
     def _free_streams(self, ch, d, k, lo, hi, width, taken):
-        dk = self.streams.get((ch, d, k))
+        by_k = self.streams.get((ch, d))
+        dk = by_k.get(k) if by_k is not None else None
         if dk is None and not taken:
             return self._s_single[0] if width == 1 else tuple(range(width))
         n_s = self._n_streams
@@ -747,7 +748,7 @@ class _FastScheduler:
         self.t = t
         self.cap = t.port_capacity()
         self._pstate = {}                    # (chip, unit, port) -> [slots_d, full_d, cap, busy, min_free]
-        self.streams = {}                    # (chip, d, k) -> list[list[(lo, hi)] | None] (长 streams_per_dir)
+        self.streams = {}                    # (chip, d) -> {k: list[list[(lo, hi)] | None]} (长 streams_per_dir)
         self.plane = {}                      # (chip, plane) -> [act_l, inst_l, mv_l, act_f, inst_f, mv_f]
         self.acts = defaultdict(list)
         self.mem_w = {}                      # (chip, slice, addr) -> last_write
@@ -829,7 +830,8 @@ class _FastScheduler:
         return c
 
     def _free_streams(self, ch, d, k, lo, hi, width, taken):
-        dk = self.streams.get((ch, d, k))
+        by_k = self.streams.get((ch, d))
+        dk = by_k.get(k) if by_k is not None else None
         if dk is None and not taken:
             return self._s_single[0] if width == 1 else tuple(range(width))
         n_s = self._n_streams
@@ -1119,6 +1121,195 @@ class _FastScheduler:
         if end > self.makespan:
             self.makespan = end
 
+    def _schedule_install_tile(self, op):
+        """批量调度整块权重 tile(OP_INSTALL_TILE:最多 320 组连续 Read -> Install):
+        将端口/平面/流表字典与每 slice 几何参数提到循环外,零对象分配、纯整数流键查表,结果与逐行调度逐拍一致。"""
+        ch, pl, n_r, t_id = op.chip, op.a0, op.a1, op.a2
+        rows_loc, f_norm, _, _, _ = op.extra
+        if n_r == 0:
+            op.cycle = 0
+            op.extra = (rows_loc, f_norm, [], [], [])
+            return
+        u1 = op.unit
+        p1 = self._unit_pos(u1)
+        enter = self._lat[0]
+        pstate = self._pstate
+        k1 = (ch, u1, "install")
+        ps1 = pstate.get(k1)
+        if ps1 is None:
+            ps1 = pstate[k1] = [{}, {}, self.cap["install"], 0, 0]
+        s1, f1, cap1 = ps1[0], ps1[1], ps1[2]
+        mf1 = ps1[4]
+        pk = (ch, pl)
+        if t_id >= 0:
+            j = t_id - self._shadow_depth
+            lb1_base = self.acts[pk][j] + 1 if j >= 0 else 0
+        else:
+            pst = self.plane.get(pk)
+            lb1_base = pst[0] + 1 if pst is not None else 0
+        mem_w = self.mem_w
+        has_mw = bool(mem_w)
+        tracked = self._tracked
+        iface = self._iface
+        mem_r = self.mem_r
+        skip = self._skip_full
+        n_s = self._n_streams
+        cap_rd = self.cap["rd"]
+        pair_geom = self._pair_geom
+        streams = self.streams
+        sl_info = {}
+        rd_cycs = [0] * n_r
+        inst_cycs = [0] * n_r
+        row_st = [0] * n_r
+        min_rd = _INF
+        max_rd = -1
+        min_in = _INF
+        max_in = -1
+        d_last = 0
+        for r in range(n_r):
+            u0, addr = rows_loc[r]
+            info = sl_info.get(u0)
+            if info is None:
+                gkey = (u0, u1)
+                geom = pair_geom.get(gkey)
+                if geom is None:
+                    p0 = self._unit_pos(u0)
+                    if p0 == p1:
+                        raise ScheduleError(f"tsp.read 与消费者 tsp.install 在同一位置,stream 无法传递")
+                    if p1 > p0:
+                        geom = (1, p0 + 1, p1, enter + p1 - p0, p0, enter)
+                    else:
+                        geom = (-1, p1, p0 - 1, enter + p0 - p1, p0, enter)
+                    pair_geom[gkey] = geom
+                d_, lo_, hi_, rel1_, p0_, _ = geom
+                k0 = (ch, u0, "rd")
+                ps0_ = pstate.get(k0)
+                if ps0_ is None:
+                    ps0_ = pstate[k0] = [{}, {}, cap_rd, 0, 0]
+                st_chd = streams.get((ch, d_))
+                if st_chd is None:
+                    st_chd = streams[(ch, d_)] = {}
+                info = (d_, lo_, hi_, rel1_, p0_, ps0_, ps0_[0], ps0_[1], ps0_[2], st_chd)
+                sl_info[u0] = info
+            d, lo, hi, rel1, p0, ps0, s0, f0, cap0, st_chd = info
+            d_last = d
+            if has_mw:
+                mw = mem_w.get((ch, u0, addr))
+                lb0 = mw + 1 if mw is not None else 0
+            else:
+                lb0 = 0
+            lb1 = lb1_base - rel1
+            t = lb0 if lb0 > lb1 else lb1
+            mf0 = ps0[4]
+            if t < mf0:
+                t = mf0
+            m1 = mf1 - rel1
+            if t < m1:
+                t = m1
+            limit = t + 200000
+            while True:
+                c0 = f0.get(t, t)
+                if c0 in f0:
+                    c0 = f0[t] = skip(f0, c0)
+                t1 = t + rel1
+                c1 = f1.get(t1, t1)
+                if c1 in f1:
+                    c1 = f1[t1] = skip(f1, c1)
+                b1 = c1 - rel1
+                bump = c0 if c0 > b1 else b1
+                if bump != t:
+                    t = bump
+                    if t > limit:
+                        raise ScheduleError("20 万拍内找不到可行位置(组首指令 tsp.read)")
+                    continue
+                k = p0 - d * (t + enter)
+                dk = st_chd.get(k)
+                if dk is None:
+                    s_id = 0
+                    break
+                s_id = -1
+                for s_i in range(n_s):
+                    ivs = dk[s_i]
+                    if ivs is None:
+                        s_id = s_i
+                        break
+                    for a, b in ivs:
+                        if not (hi < a or lo > b):
+                            break
+                    else:
+                        s_id = s_i
+                        break
+                if s_id >= 0:
+                    break
+                t += 1
+                if t > limit:
+                    raise ScheduleError("20 万拍内找不到可行位置(组首指令 tsp.read)")
+            v0 = s0.get(t, 0) + 1
+            s0[t] = v0
+            ps0[3] += 1
+            if v0 >= cap0:
+                f0[t] = t + 1
+                if t == mf0:
+                    mf = t + 1
+                    while s0.get(mf, 0) >= cap0:
+                        mf += 1
+                    ps0[4] = mf
+            t1 = t + rel1
+            v1 = s1.get(t1, 0) + 1
+            s1[t1] = v1
+            if v1 >= cap1:
+                f1[t1] = t1 + 1
+                if t1 == mf1:
+                    mf = t1 + 1
+                    while s1.get(mf, 0) >= cap1:
+                        mf += 1
+                    mf1 = mf
+            if dk is None:
+                arr = [None] * n_s
+                arr[s_id] = [(lo, hi)]
+                st_chd[k] = arr
+            else:
+                ivs = dk[s_id]
+                if ivs is None:
+                    dk[s_id] = [(lo, hi)]
+                else:
+                    ivs.append((lo, hi))
+            if tracked is None or (ch, u0, addr) in tracked:
+                mk = (ch, u0, addr)
+                if t > mem_r.get(mk, -1):
+                    mem_r[mk] = t
+                if iface is not None and mk in iface:
+                    self._ev(("rd", ch, u0, addr), t)
+            rd_cycs[r] = t
+            inst_cycs[r] = t1
+            row_st[r] = s_id
+            if t < min_rd:
+                min_rd = t
+            if t > max_rd:
+                max_rd = t
+            if t1 < min_in:
+                min_in = t1
+            if t1 > max_in:
+                max_in = t1
+        ps1[3] += n_r
+        ps1[4] = mf1
+        pst = self.plane.get(pk)
+        if pst is None:
+            self.plane[pk] = [-1, max_in, -1, _INF, min_in, _INF]
+        else:
+            if max_in > pst[1]:
+                pst[1] = max_in
+            if min_in < pst[4]:
+                pst[4] = min_in
+        end0 = max_rd + enter + 1
+        end1 = max_in + 1
+        end = end0 if end0 > end1 else end1
+        if end > self.makespan:
+            self.makespan = end
+        op.cycle = min_rd
+        op.dir = d_last
+        op.extra = (rows_loc, f_norm, rd_cycs, inst_cycs, row_st)
+
     def _schedule_read_install(self, op0, op1):
         """极热路径:ReadOp -> InstallOp(占 8B / 70B 全部刚性组 95% 以上)。"""
         u0, u1 = op0.unit, op1.unit
@@ -1168,7 +1359,9 @@ class _FastScheduler:
             t = m1
         limit = t + 200000
         skip = self._skip_full
-        streams = self.streams
+        st_chd = self.streams.get((ch, d))
+        if st_chd is None:
+            st_chd = self.streams[(ch, d)] = {}
         n_s = self._n_streams
         single = self._s_single
         while True:
@@ -1187,7 +1380,7 @@ class _FastScheduler:
                     raise ScheduleError(f"20 万拍内找不到可行位置(组首指令 {op0.name})")
                 continue
             k = p0 - d * (t + enter)
-            dk = streams.get((ch, d, k))
+            dk = st_chd.get(k)
             if dk is None:
                 ss = single[0]
                 break
@@ -1229,13 +1422,11 @@ class _FastScheduler:
                 while s1.get(mf, 0) >= cap1:
                     mf += 1
                 ps1[4] = mf
-        cdk = (ch, d, k)
-        dk = streams.get(cdk)
         s_id = ss[0]
         if dk is None:
             arr = [None] * n_s
             arr[s_id] = [(lo, hi)]
-            streams[cdk] = arr
+            st_chd[k] = arr
         else:
             ivs = dk[s_id]
             if ivs is None:
@@ -1301,7 +1492,9 @@ class _FastScheduler:
             t = m1
         limit = t + 200000
         skip = self._skip_full
-        streams = self.streams
+        st_chd = self.streams.get((ch0, d))
+        if st_chd is None:
+            st_chd = self.streams[(ch0, d)] = {}
         n_s = self._n_streams
         single = self._s_single
         while True:
@@ -1324,7 +1517,7 @@ class _FastScheduler:
                     raise ScheduleError(f"20 万拍内找不到可行位置(组首指令 {op0.name})")
                 continue
             k = p0 - d * (t + enter)
-            dk = streams.get((ch0, d, k))
+            dk = st_chd.get(k)
             if dk is None:
                 ss = single[0] if w == 1 else tuple(range(w))
                 break
@@ -1369,13 +1562,12 @@ class _FastScheduler:
                 while s1.get(mf, 0) >= cap1:
                     mf += 1
                 ps1[4] = mf
-        cdk = (ch0, d, k)
-        dk = streams.get(cdk)
+        dk = st_chd.get(k)
         if dk is None:
             arr = [None] * n_s
             for s in ss:
                 arr[s] = [(lo, hi)]
-            streams[cdk] = arr
+            st_chd[k] = arr
         else:
             for s in ss:
                 ivs = dk[s]
@@ -1542,13 +1734,15 @@ class _FastScheduler:
         streams = self.streams
         n_s = self._n_streams
         for op, (ch, d, k, lo, hi, ss) in assign.items():
-            cdk = (ch, d, k)
-            dk = streams.get(cdk)
+            st_chd = streams.get((ch, d))
+            if st_chd is None:
+                st_chd = streams[(ch, d)] = {}
+            dk = st_chd.get(k)
             if dk is None:
                 arr = [None] * n_s
                 for s in ss:
                     arr[s] = [(lo, hi)]
-                streams[cdk] = arr
+                st_chd[k] = arr
             else:
                 for s in ss:
                     ivs = dk[s]
@@ -1569,25 +1763,28 @@ class _FastScheduler:
 
     def extract_profile(self):
         """直接从调度器内部预约表导出 Profile(免去对百万条指令的二次遍历)。"""
+        from operator import itemgetter
         from .stack import Profile
         ports = [(k3, c, n) for k3, ps in self._pstate.items() for c, n in ps[0].items()]
-        ports.sort(key=lambda x: x[1])
+        ports.sort(key=itemgetter(1))
         tracks = []
         t_append = tracks.append
-        for (ch, d, k), dk in self.streams.items():
+        for (ch, d), by_k in self.streams.items():
             if d > 0:
-                for s_id, ivs in enumerate(dk):
-                    if ivs is not None:
-                        for lo, hi in ivs:
-                            enter = lo - 1 - k
-                            t_append((ch, 1, s_id, k, lo, hi, enter, enter + hi - lo + 1))
+                for k, dk in by_k.items():
+                    for s_id, ivs in enumerate(dk):
+                        if ivs is not None:
+                            for lo, hi in ivs:
+                                enter = lo - 1 - k
+                                t_append((ch, 1, s_id, k, lo, hi, enter, enter + hi - lo + 1))
             else:
-                for s_id, ivs in enumerate(dk):
-                    if ivs is not None:
-                        for lo, hi in ivs:
-                            enter = k - hi - 1
-                            t_append((ch, -1, s_id, k, lo, hi, enter, enter + hi - lo + 1))
-        tracks.sort(key=lambda x: x[6])
+                for k, dk in by_k.items():
+                    for s_id, ivs in enumerate(dk):
+                        if ivs is not None:
+                            for lo, hi in ivs:
+                                enter = k - hi - 1
+                                t_append((ch, -1, s_id, k, lo, hi, enter, enter + hi - lo + 1))
+        tracks.sort(key=itemgetter(6))
         first = dict(self._first)
         last = dict(self._last)
         for (ch, pl), st in self.plane.items():
@@ -1609,7 +1806,7 @@ class _FastScheduler:
 def schedule_fast(fp, t: Target, return_profile: bool = False, iface=frozenset()):
     """流式划分刚性组并调度 FastProgram(无 Union-Find 字典、无 xDSL IR),逐拍结果与 schedule_program 完全一致。
     return_profile=True 时同时直接从调度器预约表导出 Profile,省去层模板的二次遍历。"""
-    from .fast_ir import FLAG_RES, OP_INSTALL, OP_READ, OP_RECV, OP_SEND
+    from .fast_ir import FLAG_RES, OP_INSTALL, OP_INSTALL_TILE, OP_READ, OP_RECV, OP_SEND
 
     ops = fp.ops
     n = len(ops)
@@ -1618,13 +1815,21 @@ def schedule_fast(fp, t: Target, return_profile: bool = False, iface=frozenset()
     visited = bytearray(n)
     s = _FastScheduler(t, fp.written_addrs, track_profile=return_profile, iface=iface)
     n_groups = 0
+    n_instr = 0
     for idx, op in enumerate(ops):
         if visited[idx]:
             continue
         visited[idx] = 1
+        if op.kind == OP_INSTALL_TILE:
+            n_r = op.a1
+            n_groups += n_r
+            n_instr += 2 * n_r
+            s._schedule_install_tile(op)
+            continue
         n_groups += 1
         if not op.ins:
             if not (op.flags & FLAG_RES):
+                n_instr += 1
                 s._schedule_single(op)
                 continue
             if op.users is None and op.user0 is not None:
@@ -1632,6 +1837,7 @@ def schedule_fast(fp, t: Target, return_profile: bool = False, iface=frozenset()
                 if (len(u.ins) == 1 and not (u.flags & FLAG_RES)
                         and op.kind != OP_SEND and u.kind != OP_SEND and u.kind != OP_RECV):
                     visited[u.vid] = 1
+                    n_instr += 2
                     if op.kind == OP_READ and u.kind == OP_INSTALL:
                         s._schedule_read_install(op, u)
                     else:
@@ -1660,10 +1866,12 @@ def schedule_fast(fp, t: Target, return_profile: bool = False, iface=frozenset()
                     comp.append(cur.user0)
         if len(comp) > 1:
             comp.sort(key=_op_vid)
+        n_instr += len(comp)
         s.schedule_group(comp)
     fp.makespan = s.makespan
+    fp.n_instr = n_instr
     busy = {k3: ps[3] for k3, ps in s._pstate.items() if ps[3]}
-    stats = ScheduleStats(s.makespan, n, n_groups, busy)
+    stats = ScheduleStats(s.makespan, n_instr, n_groups, busy)
     if return_profile:
         return stats, s.extract_profile()
     return stats

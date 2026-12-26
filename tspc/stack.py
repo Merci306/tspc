@@ -436,10 +436,12 @@ class Image:
 
     def __init__(self, t: Target):
         self.cap = t.port_capacity()
+        self._n_streams = t.streams_per_dir
+        self._max_span = t.width + 2
         self.slots = defaultdict(dict)         # (chip, unit, port) -> {cycle: count}
         self.full = defaultdict(dict)          # (chip, unit, port) -> {full_cycle: next_cycle}
         self.port_end = -1
-        self.streams = {}                      # (chip, d, k) -> {s: [(lo, hi)]}
+        self.streams = {}                      # (chip, d) -> {k: list[list[(lo, hi)] | None]}
         self.track_end = -1
         self.last = {}
         self.makespan = 0
@@ -510,10 +512,13 @@ class Image:
         for ch, dd, s, k, lo, hi, t0, _ in prof.tracks:
             if d + t0 > tend:
                 break
-            dk = streams.get((ch + dc, dd, k - dd * d))
+            by_k = streams.get((ch + dc, dd))
+            if by_k is None:
+                continue
+            dk = by_k.get(k - dd * d)
             if dk is None:
                 continue
-            ivs = dk.get(s)
+            ivs = dk[s]
             if ivs is None:
                 continue
             for a, b in ivs:
@@ -532,38 +537,79 @@ class Image:
             else:
                 return d
 
-    def commit(self, prof, d, dc=0, off=None):
-        slots = self.slots
-        full = self.full
-        cap_map = self.cap
-        for key3, c, n in prof.ports:
-            k3 = (key3[0] + dc, key3[1], key3[2])
-            cc = c + d
-            sd = slots[k3]
-            v = sd.get(cc, 0) + n
-            sd[cc] = v
-            if v >= cap_map[key3[2]]:
-                full[k3][cc] = cc + 1
-        if prof.ports:
-            self.port_end = max(self.port_end, d + prof.ports[-1][1])
-        streams = self.streams
-        for ch, dd, s, k, lo, hi, _, t1 in prof.tracks:
-            cdk = (ch + dc, dd, k - dd * d)
-            dk = streams.get(cdk)
-            if dk is None:
-                streams[cdk] = {s: [(lo, hi)]}
-            else:
-                ivs = dk.get(s)
-                if ivs is None:
-                    dk[s] = [(lo, hi)]
-                else:
-                    ivs.append((lo, hi))
-            self.track_end = max(self.track_end, d + t1)
+    def commit(self, prof, d, dc=0, off=None, next_prof=None, next_off=None):
+        """提交已放置的段。给出同一 stage 下一段的 next_prof 时,先更新依赖时间 self.last,算出下一段的最早
+        可能起点 min_abs = lower_bound(next_prof),严格跳过绝对周期 < min_abs 的端口与 stream 轨迹(数学等价,
+        每 stage 多层时可跳过 90%+ 绝不可能冲突的历史轨迹)。"""
+        from bisect import bisect_left
+        from operator import itemgetter
+
         for key, c in prof.last.items():
             k = self._key(key, dc, off)
             if c + d > self.last.get(k, -1):
                 self.last[k] = c + d
-        self.makespan = max(self.makespan, d + prof.makespan)
+        ms = d + prof.makespan
+        if ms > self.makespan:
+            self.makespan = ms
+        min_abs = self.lower_bound(next_prof, dc, next_off) if next_prof is not None else 0
+
+        slots = self.slots
+        full = self.full
+        cap_map = self.cap
+        k_cache = {}
+        ports = prof.ports
+        p_start = bisect_left(ports, min_abs - d, key=itemgetter(1)) if min_abs > d else 0
+        for i in range(p_start, len(ports)):
+            key3, c, n = ports[i]
+            ent = k_cache.get(key3)
+            if ent is None:
+                k3 = (key3[0] + dc, key3[1], key3[2])
+                ent = k_cache[key3] = (slots[k3], full[k3], cap_map[key3[2]])
+            sd, fd, cp = ent
+            cc = c + d
+            v = sd.get(cc, 0) + n
+            sd[cc] = v
+            if v >= cp:
+                fd[cc] = cc + 1
+        if ports:
+            pe = d + ports[-1][1]
+            if pe > self.port_end:
+                self.port_end = pe
+
+        streams = self.streams
+        n_s = self._n_streams
+        t_end = self.track_end
+        cd_cache = {}
+        tracks = prof.tracks
+        t_start = bisect_left(tracks, min_abs - d - self._max_span, key=itemgetter(6)) if min_abs > d + self._max_span else 0
+        for i in range(t_start, len(tracks)):
+            ch, dd, s, k, lo, hi, _, t1 = tracks[i]
+            dt1 = d + t1
+            if dt1 <= min_abs:
+                continue
+            cd_key = (ch, dd)
+            by_k = cd_cache.get(cd_key)
+            if by_k is None:
+                cd_abs = (ch + dc, dd)
+                by_k = streams.get(cd_abs)
+                if by_k is None:
+                    by_k = streams[cd_abs] = {}
+                cd_cache[cd_key] = by_k
+            kk = k - dd * d
+            dk = by_k.get(kk)
+            if dk is None:
+                arr = [None] * n_s
+                arr[s] = [(lo, hi)]
+                by_k[kk] = arr
+            else:
+                ivs = dk[s]
+                if ivs is None:
+                    dk[s] = [(lo, hi)]
+                else:
+                    ivs.append((lo, hi))
+            if dt1 > t_end:
+                t_end = dt1
+        self.track_end = t_end
 
     def drop_chips(self, chips):
         """这些芯片以后不会再被用到(前面的流水线 stage 已经排完):丢掉它们的端口与 stream 占用,省内存。"""
@@ -571,8 +617,8 @@ class Image:
         for k3 in [k for k in self.slots if k[0] in chips]:
             del self.slots[k3]
             self.full.pop(k3, None)
-        for cdk in [k for k in self.streams if k[0] in chips]:
-            del self.streams[cdk]
+        for cd in [k for k in self.streams if k[0] in chips]:
+            del self.streams[cd]
         self.port_end = max((max(sd) for sd in self.slots.values() if sd), default=-1)
         if not self.streams:
             self.track_end = -1
@@ -685,7 +731,7 @@ def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: 
         for key, (s, a) in tl.acts[tv].loc.items():
             iface.add((key[0], s, a))
     sched_t, prof_t = schedule_fast(fp_t, target, return_profile=True, iface=frozenset(iface))
-    n_t = len(fp_t.ops)
+    n_t = fp_t.n_instr
     t_bd = breakdown_fast(fp_t, prof_t.makespan, target.c2c_ser)
     t_gaps = idle_gaps_fast(fp_t, prof_t.makespan, target.c2c_ser)
     bin_t = emit_fast(fp_t) if materialize else None
@@ -715,7 +761,7 @@ def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: 
         ib = {(key[0], s, a) for in_v in p.carry.values() for key, (s, a) in xin[in_v].items()}
         ib |= {(key[0] + tp, s, a) for in_v in p.carry.values() for key, (s, a) in xin[in_v].items()}
         sched_b, prof_b = schedule_fast(fp_b, target, return_profile=True, iface=frozenset(ib))
-        n_b = len(fp_b.ops)
+        n_b = fp_b.n_instr
         # 边界层之后即切换 stage,本 stage 的芯片马上就会被 drop_chips 丢掉;仅保留发往下一 stage(ch >= tp)的画像
         prof_b_remote = Profile(
             [e for e in prof_b.ports if e[0][0] >= tp],
@@ -755,7 +801,7 @@ def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: 
         fp_h = hl.run(f, Segment(ops={n.op for n in p.head}, outputs=p.h_outputs, pins=pins, base=dict(top_h)))
         hif = frozenset((key[0], s, a) for locs in pins.values() for key, (s, a) in locs.items())
         sched_h, prof_h = schedule_fast(fp_h, target, return_profile=True, iface=hif)
-        n_h = len(fp_h.ops)
+        n_h = fp_h.n_instr
         h_bd = breakdown_fast(fp_h, prof_h.makespan, target.c2c_ser)
         bin_h = emit_fast(fp_h) if materialize else None
         for cs, n in hl.alloc.next.items():
@@ -796,7 +842,15 @@ def compile_stacked(text: str, target: Target = Target(), n_chips: int = 1, tp: 
             else:
                 img.makespan = max(img.makespan, d + pr.makespan)
         else:
-            img.commit(pr, d, s * tp, off)
+            if p.carry:
+                if ci + 1 < n_copies:
+                    _, _, nk, nkf = copies[ci + 1]
+                    npr, noff = (prof_b if nk == "b" else prof_t), off_of(nk, nkf)
+                else:
+                    npr, noff = prof_h, None
+                img.commit(pr, d, s * tp, off, next_prof=npr, next_off=noff)
+            else:
+                img.commit(pr, d, s * tp, off)
         offs.append(d)
     dh = None
     if prof_h is not None:

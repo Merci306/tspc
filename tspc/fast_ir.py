@@ -28,17 +28,18 @@ OP_TEMIT = 11
 OP_PERM = 12
 OP_SEND = 13
 OP_RECV = 14
+OP_INSTALL_TILE = 15
 
 OP_NAMES = (
     "tsp.read", "tsp.read_ind", "tsp.write", "tsp.install", "tsp.install4", "tsp.activate",
     "tsp.matvec", "tsp.matvec_out", "tsp.vxm", "tsp.route", "tsp.tload", "tsp.temit", "tsp.perm",
-    "tsp.send", "tsp.recv",
+    "tsp.send", "tsp.recv", "tsp.install",
 )
 
 OP_PORTS = (
     "rd", "rd", "wr", "install", "install", "activate",
     "mv", "mv", "alu", "alu", "tload", "temit", "perm",
-    "tx", "rx",
+    "tx", "rx", "install",
 )
 
 MXM_NAMES = tuple(f"MXM{i}" for i in range(64))
@@ -186,20 +187,41 @@ class FastProgram:
     n_chips: int
     makespan: int = -1
     written_addrs: frozenset | None = None
+    n_instr: int = 0
 
 
 def emit_fast(fp: FastProgram):
     """把已调度的 FastProgram 直接转成扁平指令表 Binary(零 xDSL IR 开销)。"""
+    from operator import attrgetter
     from .sim import Binary, Instr
 
     ops = fp.ops
     ports = OP_PORTS
     names = OP_NAMES
-    instrs = [None] * len(ops)
+    instrs = []
+    append = instrs.append
     next_vid = 0
-    for idx, op in enumerate(ops):
+    for op in ops:
+        k = op.kind
         if op.cycle < 0:
-            raise ValueError(f"{names[op.kind]} 没有 cycle:先运行调度")
+            raise ValueError(f"{names[k]} 没有 cycle:先运行调度")
+        if k == OP_INSTALL_TILE:
+            rows_loc, f_norm, rd_cycs, inst_cycs, row_st = op.extra
+            ch, pl, t_id, d, src, u_mxm = op.chip, op.a0, op.a2, op.dir, op.src, op.unit
+            base_ia = {"plane": pl}
+            if f_norm is not None:
+                base_ia["fmt"] = f_norm
+            if t_id >= 0:
+                base_ia["tile"] = t_id
+            for r, ((s, a), cr, ci, st) in enumerate(zip(rows_loc, rd_cycs, inst_cycs, row_st)):
+                rv = next_vid
+                next_vid += 1
+                st_l = [st]
+                ia = dict(base_ia)
+                ia["row"] = r
+                append(Instr(cr, ch, s, "rd", "tsp.read", {"slice": s, "addr": a}, [], (rv, d, st_l), None, None, src))
+                append(Instr(ci, ch, u_mxm, "install", "tsp.install", ia, [(rv, d, st_l)], None, None, None, src))
+            continue
         ins = []
         link_in = None
         for p in op.ins:
@@ -217,9 +239,9 @@ def emit_fast(fp: FastProgram):
                 link_out = rv
             else:
                 out = (rv, op.dir, list(op.streams))
-        instrs[idx] = Instr(op.cycle, op.chip, op.unit, ports[op.kind], names[op.kind],
-                            op.to_args(), ins, out, link_in, link_out, op.src)
-    instrs.sort(key=lambda i: i.cycle)
+        append(Instr(op.cycle, op.chip, op.unit, ports[k], names[k],
+                     op.to_args(), ins, out, link_in, link_out, op.src))
+    instrs.sort(key=attrgetter("cycle"))
     return Binary(instrs, list(fp.preloads), list(fp.outputs), list(fp.node_kinds))
 
 
@@ -234,6 +256,26 @@ def materialize_program(fp: FastProgram) -> ProgramOp:
     for op in fp.ops:
         k = op.kind
         ch = op.chip
+        if k == OP_INSTALL_TILE:
+            rows_loc, f_norm, rd_cycs, inst_cycs, row_st = op.extra
+            pl, t_id, d, src = op.a0, op.a2, op.dir, op.src
+            sched = rd_cycs is not None
+            for r, (s, a) in enumerate(rows_loc):
+                rd = ReadOp(s, a, vl, chip=ch)
+                rd.attributes["src"] = _i(src)
+                if sched:
+                    rd.attributes["cycle"] = _i(rd_cycs[r])
+                    rd.attributes["dir"] = _i(d)
+                    rd.attributes["streams"] = _ints((row_st[r],))
+                blk.add_op(rd)
+                inst = InstallOp(rd.results[0], pl, r, chip=ch, fmt=f_norm)
+                if t_id >= 0:
+                    inst.properties["tile"] = _i(t_id)
+                inst.attributes["src"] = _i(src)
+                if sched:
+                    inst.attributes["cycle"] = _i(inst_cycs[r])
+                blk.add_op(inst)
+            continue
         ins = [val_map[p] for p in op.ins]
         if k == OP_READ:
             xop = ReadOp(op.a0, op.a1, vl, chip=ch)

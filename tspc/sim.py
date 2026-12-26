@@ -418,7 +418,7 @@ class Simulator:
         return SimStats(end, len(binary.instrs), len(chips), dict(busy))
 
     # 这些 VXM 运算的前几个操作数是码字(依次按 fa、fb 的格式);16 位格式占两个操作数(hi、lo)
-    _CODE_OPS = {"add2": 2, "mul2": 2, "rmsmul": 1, "sqf": 1, "gprod": 2, "gmul": 1}
+    _CODE_OPS = {"add2": 2, "mul2": 2, "rmsmul": 1, "lnmul": 1, "sqf": 1, "gprod": 2, "gmul": 1}
 
     def _vxm(self, ch, a, opnd, who, cycle):
         fn = a["fn"]
@@ -469,15 +469,20 @@ class Simulator:
             else:
                 acc = self.vacc[(ch, a["slot"])].astype(np.float64)
                 if fn == "koadd":
+                    if len(core) == 4:
+                        acc = acc + nm.int32_from_planes(core).astype(np.int64) * a["scale"]
                     h = nm.requant(acc, 1.0, relu, fa)
                 else:
+                    scales, rest = (nm.float32_from_planes(core[-4:]), core[:-4]) if "pc" in a else (None, core)
+                    if len(rest) == 4:
+                        acc = acc + nm.int32_from_planes(rest).astype(np.int64)
                     if "rslot" in a:
                         st = self.attn.get((ch, a["rslot"]))
                         if st is None or "r" not in st:
                             raise Hazard(f"{who} @ 第 {cycle} 拍: rms_r 的 r(slot {a['rslot']})未就绪")
                         acc = acc * np.asarray(st["r"], np.float32).astype(np.float64)
-                    if "pc" in a:
-                        h = nm.requant_pc(acc, nm.float32_from_planes(core[-4:]), relu, fa)
+                    if scales is not None:
+                        h = nm.requant_pc(acc, scales, relu, fa)
                     else:
                         h = nm.requant(acc, a["scale"], relu, fa)
             return nm.add2(h, r, sa, sb, fa, fb, fo) if first else nm.add2(r, h, sa, sb, fb, fa, fo)
@@ -516,7 +521,14 @@ class Simulator:
             self.attn[(ch, a["slot"])] = {"sx": opnd[0].astype(np.int64)}
             return None
         if fn == "lnst":                             # LayerNorm 统计量:Σx²(两种做法同 RMSNorm)与 Σx
-            if "fa" in a:
+            if a.get("fa") == "e4m3x2":              # 16 位(双 E4M3):lnsx 先存 Σlo,lnst 收 Σx² 与 Σhi,合并精确 Σx
+                st = self.attn.get((ch, a["slot"]))
+                if st is None or "sx" not in st:
+                    raise Hazard(f"{who} @ 第 {cycle} 拍: LayerNorm 的 Σx_lo {a['slot']} 未就绪")
+                sq = opnd[0].astype(np.float64) * sh * nm.SQ_SCALE
+                sx = (opnd[1].astype(np.int64) * 16 + st["sx"]).astype(np.float64) * 2.0 ** -(nm.UNIT_SHIFT["e4m3"] + 4)
+                mu, r = nm.ln_stats(sx, sq, a["dim"], a["scale"], a["scale_b"], exact=False)
+            elif "fa" in a:
                 sq = opnd[0].astype(np.float64) * sh * nm.SQ_SCALE
                 sx = opnd[1].astype(np.float64) * 2.0 ** -nm.UNIT_SHIFT[a["fa"]]
                 mu, r = nm.ln_stats(sx, sq, a["dim"], a["scale"], a["scale_b"], exact=False)
@@ -599,7 +611,10 @@ class Simulator:
                 self.vacc[key] = (self.vacc[key] + val).astype(np.float32)
             return None
         if fn in ("kout", "kout_relu"):
-            return nm.requant(self.vacc[(ch, a["slot"])].astype(np.float64), 1.0, fn == "kout_relu", fo)
+            acc = self.vacc[(ch, a["slot"])].astype(np.float64)
+            if len(opnd) == 4:
+                acc = acc + nm.int32_from_planes(opnd).astype(np.int64) * a["scale"]
+            return nm.requant(acc, 1.0, fn == "kout_relu", fo)
         if fn == "fstore":                           # 行切分:本段部分和(MXM 整数单位)舍入成 float32 存进累加器 slot
             self.vacc[(ch, a["slot"])] = (np.asarray(opnd[0]).astype(np.int64).astype(np.float64) * sh).astype(np.float32)
             return None
@@ -612,15 +627,18 @@ class Simulator:
             else:
                 self.vacc[key] = (self.vacc[key] + val).astype(np.float32)
             return None
-        if fn in ("prq", "prq_relu"):                # 行切分:各段加完之后重量化(可带逐通道 scale 的 4 个字节平面与 fold_norm 的 rslot)
+        if fn in ("prq", "prq_relu"):                # 行切分:各段加完之后重量化(可带 bias / 逐通道 scale 的 4 个字节平面与 fold_norm 的 rslot)
             acc = self.vacc[(ch, a["slot"])].astype(np.float64)
+            scales, rest = (nm.float32_from_planes(opnd[-4:]), opnd[:-4]) if "pc" in a else (None, opnd)
+            if len(rest) == 4:
+                acc = acc + nm.int32_from_planes(rest).astype(np.int64)
             if "rslot" in a:
                 st = self.attn.get((ch, a["rslot"]))
                 if st is None or "r" not in st:
                     raise Hazard(f"{who} @ 第 {cycle} 拍: rms_r 的 r(slot {a['rslot']})未就绪")
                 acc = acc * np.asarray(st["r"], np.float32).astype(np.float64)
-            if "pc" in a:
-                return nm.requant_pc(acc, nm.float32_from_planes(opnd[-4:]), fn == "prq_relu", fo)
+            if scales is not None:
+                return nm.requant_pc(acc, scales, fn == "prq_relu", fo)
             return nm.requant(acc, a["scale"], fn == "prq_relu", fo)
         if fn == "accp":                             # 累加器 slot(float32)的第 dim 个字节平面(专家张量并行的部分和)
             key = (ch, a["slot"])

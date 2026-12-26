@@ -29,9 +29,9 @@ from .dialect import (
     ShuffleOp,
 )
 from .fast_ir import (
-    FLAG_F32, FLAG_LINK, FLAG_RES, OP_ACTIVATE, OP_INSTALL, OP_INSTALL4, OP_MATVEC, OP_MATVEC_OUT, OP_PERM,
-    OP_READ, OP_READ_IND, OP_RECV, OP_ROUTE, OP_SEND, OP_TEMIT, OP_TLOAD, OP_VXM, OP_WRITE, FastOp, FastProgram,
-    link_name, materialize_program, mxm_name,
+    FLAG_F32, FLAG_LINK, FLAG_RES, OP_ACTIVATE, OP_INSTALL, OP_INSTALL4, OP_INSTALL_TILE, OP_MATVEC, OP_MATVEC_OUT,
+    OP_PERM, OP_READ, OP_READ_IND, OP_RECV, OP_ROUTE, OP_SEND, OP_TEMIT, OP_TLOAD, OP_VXM, OP_WRITE, FastOp,
+    FastProgram, link_name, materialize_program, mxm_name,
 )
 from xdsl.dialects.builtin import BFloat16Type, DenseArrayBase, Float8E4M3FNType, Float8E5M2Type
 
@@ -105,6 +105,8 @@ class SramAllocator:
         self._recent = {}
         self._imbal = set()
         self._cool = max(0, min(t.mem_slices_per_side - 1, max(t.install_rows_per_cycle, 8)))
+        ns = t.mem_slices_per_side
+        self._snames = {"W": tuple(f"W{i}" for i in range(ns)), "E": tuple(f"E{i}" for i in range(ns))}
 
     def mark_imbalanced(self, chip: int, side: str):
         self._imbal.add((chip, side))
@@ -113,59 +115,76 @@ class SramAllocator:
         """在一个 slice 上分配 n 个连续地址(MoE 的 E 个专家共用一个 slice)。"""
         ns = self.t.mem_slices_per_side
         mw = self.t.mem_words
+        snames = self._snames[side]
         if n > 1:
             self._imbal.add((chip, side))
         if (chip, side) not in self._imbal:
+            rr = self.rr[(chip, side)]
             for _ in range(ns):
-                idx = self.rr[(chip, side)] % ns
-                self.rr[(chip, side)] = idx + 1
-                s = f"{side}{idx}"
-                if s in avoid:
+                idx = rr % ns
+                rr = idx + 1
+                s = snames[idx]
+                if avoid and s in avoid:
                     continue
-                if self.next[(chip, s)] + n <= mw:
-                    a = self.next[(chip, s)]
-                    self.next[(chip, s)] = a + n
-                    return s, a
+                u = self.next[(chip, s)]
+                if u + n <= mw:
+                    self.rr[(chip, side)] = rr
+                    self.next[(chip, s)] = u + n
+                    return s, u
             raise LoweringError(f"芯片 {chip} 的 {side} 侧 SRAM 已满:增加芯片数(--chips)或减小模型")
         rec = self._recent.get((chip, side))
         if rec is None:
             rec = self._recent[(chip, side)] = deque(maxlen=self._cool)
         rr = self.rr[(chip, side)] % ns
-        best_fresh = None
-        best_any = None
+        best_fresh_u = mw + 1
+        best_fresh_idx = -1
+        best_any_u = mw + 1
+        best_any_idx = -1
+        nxt_d = self.next
         for step in range(ns):
-            idx = (rr + step) % ns
-            s = f"{side}{idx}"
-            if s in avoid:
+            idx = rr + step
+            if idx >= ns:
+                idx -= ns
+            s = snames[idx]
+            if avoid and s in avoid:
                 continue
-            u = self.next[(chip, s)]
+            u = nxt_d[(chip, s)]
             if u + n > mw:
                 continue
-            cand = (u, step, idx, s)
-            if best_any is None or cand < best_any:
-                best_any = cand
-            if idx not in rec and (best_fresh is None or cand < best_fresh):
-                best_fresh = cand
-        pick = best_fresh if best_fresh is not None else best_any
-        if pick is None:
+            if u < best_any_u:
+                best_any_u = u
+                best_any_idx = idx
+            if u < best_fresh_u and idx not in rec:
+                best_fresh_u = u
+                best_fresh_idx = idx
+        idx = best_fresh_idx if best_fresh_idx >= 0 else best_any_idx
+        if idx < 0:
             raise LoweringError(f"芯片 {chip} 的 {side} 侧 SRAM 已满:增加芯片数(--chips)或减小模型")
-        u, _, idx, s = pick
-        self.next[(chip, s)] = u + n
+        s = snames[idx]
+        u = best_fresh_u if best_fresh_idx >= 0 else best_any_u
+        nxt_d[(chip, s)] = u + n
         self.rr[(chip, side)] = (idx + 1) % ns
         if self._cool:
             rec.append(idx)
         return s, u
 
     def alloc_tile(self, chip: int, side: str, n_rows: int) -> list[tuple[str, int]]:
-        """批量分配 n_rows 个单地址行(权重 tile 的热路径),轮转结果与连续调用 n_rows 次 alloc() 逐个相同。"""
+        """批量分配 n_rows 个单地址行(权重 tile 的热路径);即使基址不均也用本地数组快速抹平后转轮转。"""
         ns = self.t.mem_slices_per_side
         mw = self.t.mem_words
-        if (chip, side) not in self._imbal:
-            snames = [f"{side}{i}" for i in range(ns)]
-            nxt = [self.next[(chip, sn)] for sn in snames]
+        snames = self._snames[side]
+        nxt_d = self.next
+        nxt = [nxt_d[(chip, sn)] for sn in snames]
+        cs = (chip, side)
+        if cs in self._imbal:
+            lo_u = min(nxt)
+            hi_u = max(nxt)
+            if lo_u == hi_u:
+                self._imbal.discard(cs)
+        if cs not in self._imbal:
             max_add = n_rows // ns + 1
             if max(nxt) + max_add <= mw:
-                rr = self.rr[(chip, side)] % ns
+                rr = self.rr[cs] % ns
                 out = [None] * n_rows
                 for r in range(n_rows):
                     a = nxt[rr]
@@ -175,10 +194,89 @@ class SramAllocator:
                     if rr == ns:
                         rr = 0
                 for sn, v in zip(snames, nxt):
-                    self.next[(chip, sn)] = v
-                self.rr[(chip, side)] = rr
+                    nxt_d[(chip, sn)] = v
+                self.rr[cs] = rr
                 return out
-        return [self.alloc(chip, side) for _ in range(n_rows)]
+            return [self.alloc(chip, side) for _ in range(n_rows)]
+        # 不均状态:用本地整数数组按最少已用 + 冷却窗口抹平,一旦各 slice 拉齐立刻切入 O(1) 轮转
+        cool = self._cool
+        rec = self._recent.get(cs)
+        last_t = [-cool - 1] * ns
+        if rec:
+            for ti, idx in enumerate(rec):
+                last_t[idx] = ti - len(rec)
+        rr = self.rr[cs] % ns
+        out = [None] * n_rows
+        hi_u = max(nxt)
+        n_below = sum(1 for u in nxt if u < hi_u)
+        r = 0
+        while r < n_rows:
+            if n_below == 0:
+                # 所有 slice 已完全拉齐,剩余行直接按轮转填满并退出不均状态
+                rem = n_rows - r
+                if hi_u + rem // ns + 1 <= mw:
+                    self._imbal.discard(cs)
+                    self._recent.pop(cs, None)
+                    for r2 in range(r, n_rows):
+                        a = nxt[rr]
+                        nxt[rr] = a + 1
+                        out[r2] = (snames[rr], a)
+                        rr += 1
+                        if rr == ns:
+                            rr = 0
+                    for sn, v in zip(snames, nxt):
+                        nxt_d[(chip, sn)] = v
+                    self.rr[cs] = rr
+                    return out
+                break
+            bf_u = mw + 1
+            bf_i = -1
+            ba_u = mw + 1
+            ba_i = -1
+            thr = r - cool
+            idx = rr
+            for _ in range(ns):
+                u = nxt[idx]
+                if u < mw:
+                    if u < ba_u:
+                        ba_u = u
+                        ba_i = idx
+                    if u < bf_u and last_t[idx] < thr:
+                        bf_u = u
+                        bf_i = idx
+                idx += 1
+                if idx == ns:
+                    idx = 0
+            pick = bf_i if bf_i >= 0 else ba_i
+            if pick < 0:
+                raise LoweringError(f"芯片 {chip} 的 {side} 侧 SRAM 已满:增加芯片数(--chips)或减小模型")
+            u = nxt[pick]
+            nu = u + 1
+            nxt[pick] = nu
+            if nu > hi_u:
+                hi_u = nu
+                n_below = ns - 1
+            elif nu == hi_u:
+                n_below -= 1
+            last_t[pick] = r
+            out[r] = (snames[pick], u)
+            rr = pick + 1
+            if rr == ns:
+                rr = 0
+            r += 1
+        for sn, v in zip(snames, nxt):
+            nxt_d[(chip, sn)] = v
+        self.rr[cs] = rr
+        if cool and r > 0:
+            if rec is None:
+                rec = self._recent[cs] = deque(maxlen=cool)
+            rec.clear()
+            for r2 in range(max(0, r - cool), r):
+                rec.append(int(out[r2][0][1:]))
+        if r < n_rows:
+            for r2 in range(r, n_rows):
+                out[r2] = self.alloc(chip, side)
+        return out
 
     def used_bytes(self) -> int:
         return sum(self.next.values()) * self.t.vl
@@ -539,7 +637,7 @@ class _Lowerer:
             if n.kind == "rmsr":                      # r 不是激活张量:存在各芯片的 VXM slot 里
                 continue
             act = self.new_act(ret_name.get(n.res, f"t{len(self.acts)}"), n.res)
-            if n.kind == "matmul" and hasattr(n, "local_owner"):
+            if hasattr(n, "local_owner"):
                 act.prod = (lambda node, a_: lambda nt: node.local_owner(a_.lt(nt)))(n, act)
             elif n.kind == "matmul":
                 act.prod = (lambda node, a_: lambda nt: self.chip_plane(node, a_.lt(nt))[0])(n, act)
@@ -555,7 +653,7 @@ class _Lowerer:
                 raise LoweringError(f"{n.op.name} 暂不支持 16 位(bf16)激活")
 
         self.mark_add_fusion(nodes, list(ret_name))
-        self.analyze_needs(nodes, list(ret_name))
+        self.analyze_needs(nodes, list(ret_name), seg)
         if seg is not None:
             self.join_carry(seg)
             if seg.needs_only:
@@ -803,39 +901,96 @@ class _Lowerer:
                     plane_load[(c, p_)] += w_t
 
     def mark_local_cols(self, nodes):
-        """按 head 切的注意力:q、k、v 的投影改成“谁要谁算”—— 每个输出列 tile 在需要它的每颗芯片上各算一份
-        (跨两组的 tile 两边都算),省掉 QKV 的 all-gather。owner(nt) 是包含该 tile 第一列的那组所在的芯片。"""
+        """按 head 切的注意力:q、k、v 的投影(以及中间的逐 head rmsnorm_head / rope)改成“谁要谁算”——
+        每个输出列 tile 只在需要它的芯片上各算一份(跨两组的 tile 两边都算),省掉 QKV 的 all-gather 与芯片 0 的 RoPE 瓶颈。"""
         from .lower_attention import head_shards, kv_ops, n_shards
         pnode = {n.res: n for n in nodes}
         for n in nodes:
-            if n.kind != "attn" or head_shards(n.op) <= 1:
+            if n.kind not in ("attn", "sattn") or head_shards(n.op) <= 1:
                 continue
-            op, G = n.op, head_shards(n.op)
+            op, G, S = n.op, head_shards(n.op), n_shards(n.op)
             H, hd, KVH = op.heads.value.data, op.head_dim.value.data, kv_ops(op)[4]
-            hch = [n.chips[g * n_shards(op)] for g in range(G)]      # 第 g 组的第一颗芯片(组内各芯片按需各算一份)
-            for v, per in ((op.q, H // G), (op.k_new, KVH // G), (op.v_new, KVH // G)):
-                m = pnode.get(v)
-                if m is None or m.kind != "matmul" or kshards(m):
-                    continue
-                m.local_owner = (lambda hch, per: lambda nt: hch[min(len(hch) - 1, (nt * self.V // hd) // max(1, per))])(hch, per)
+            hch_q = [n.chips[g * S] for g in range(G)]
+            hch_kv = [n.chips[g * S + S - 1] for g in range(G)]      # 新 k/v 落在组内最后一段,host 读出也与该芯片对齐
+            targets = [(op.q, H // G, hch_q)]
+            if KVH >= G:                                             # MQA(KVH=1)各组共用一份 KV,只对 Q 做谁要谁算
+                targets += [(op.k_new, KVH // G, hch_kv), (op.v_new, KVH // G, hch_kv)]
+            for v, per, hch in targets:
+                owner = (lambda hch, per: lambda nt: hch[min(len(hch) - 1, (nt * self.V // hd) // max(1, per))])(hch, per)
+                cur = pnode.get(v)
+                while cur is not None and cur.chips == n.chips:
+                    if cur.kind == "rope" or (cur.kind == "norm" and isinstance(cur.op, RmsNormHeadOp)):
+                        cur.local_owner = owner
+                        cur = pnode.get(cur.op.x)
+                        continue
+                    if cur.kind == "matmul" and not kshards(cur):
+                        cur.local_owner = owner
+                    break
 
-    def analyze_needs(self, nodes, rets):
+    def _tile_reps(self, n, out, tt):
+        """某节点输出 tile tt 在本 stage 需要它的芯片列表与外部目标芯片集合(供 RoPE / rmsnorm_head 按需本地执行)。"""
+        users = {c for b in range(out.B) for c, _ in out.needs[(b, tt)]}
+        chips_set = set(n.chips)
+        reps = sorted(users & chips_set)
+        extern = users - set(reps)
+        if not reps and extern:
+            reps = [out.prod(tt)]
+        return reps, extern
+
+    def analyze_needs(self, nodes, rets, seg=None):
         t = self.t
         pnode = {n.res: n for n in nodes}
-        for n in nodes:
+        # 先填返回值与段外需求,再按逆拓扑序回传需求,使 RoPE / rmsnorm_head 只在真正需要该 tile 的芯片上请求输入
+        for r in rets:
+            if r not in self.acts:                     # 非激活结果(Gated DeltaNet 的状态),由节点自己处理
+                continue
+            out = self.acts[r]
+            for b in range(out.B):
+                for tt in range(out.T):
+                    out.needs[(b, tt)].add((out.prod(tt), "W"))
+        if seg is not None:
+            for v, extra in seg.extra_needs.items():
+                if v in self.acts:
+                    for key, s in extra.items():
+                        self.acts[v].needs[key] |= set(s)
+        for n in reversed(nodes):
             if n.kind == "rmsr":                   # norm 融进矩阵乘:每颗芯片各算一份 r(输入要在各芯片的西侧)
                 x = self.acts[n.ins[0]]
                 for b in range(x.B):
                     for tt in range(x.T):
                         for c in n.chips:
                             x.needs[(b, tt)].add((c, "W"))
-            if n.kind == "norm":                   # 一个 token 的所有 tile 都要在同一颗芯片的西侧(每个副本各一份)
+            if n.kind == "norm" and isinstance(n.op, RmsNormHeadOp):
+                out, x = self.acts[n.res], self.acts[n.op.x]
+                D, hd, V = _shape(n.op.x)[1], n.op.head_dim.value.data, self.V
+                for nt in range(out.T):
+                    reps, extern = self._tile_reps(n, out, nt)
+                    if not reps:
+                        continue
+                    h0, h1 = nt * V // hd, (min(D, (nt + 1) * V) - 1) // hd
+                    kts = list(range(h0 * hd // V, ((h1 + 1) * hd - 1) // V + 1))
+                    for ri, c in enumerate(reps):
+                        only = ({c} | extern) if ri == 0 else {c}
+                        for b in range(x.B):
+                            if not self.wanted(out, b, nt, only):
+                                continue
+                            for kt in kts:
+                                x.needs[(b, kt)].add((c, "W"))
+            elif n.kind == "norm":                 # 一个 token 的所有 tile 都要在同一颗芯片的西侧(每个副本各一份)
                 x = self.acts[n.ins[0]]
                 for b in range(x.B):
                     for tt in range(x.T):
                         for c in self.norm_replicas(n):
                             x.needs[(b, tt)].add((c, "W"))
-            if n.kind in ("conv", "gdn", "topk", "egate"):  # 激活输入都在西侧(gdn 的 q、k、a、b 经 SXM_W 广播)
+            if n.kind == "topk":                   # 稀疏注意力按 head 切时每组芯片各自写入相同的 top-k 索引寄存器
+                tchips = getattr(n, "topk_chips", None) or [n.chips[0]]
+                for v in n.ins:
+                    a = self.acts[v]
+                    for b in range(a.B):
+                        for tt in range(a.T):
+                            for c in tchips:
+                                a.needs[(b, tt)].add((c, "W"))
+            elif n.kind in ("conv", "gdn", "egate"):  # 激活输入都在西侧(gdn 的 q、k、a、b 经 SXM_W 广播)
                 for v in n.ins:
                     a = self.acts[v]
                     for b in range(a.B):
@@ -847,19 +1002,33 @@ class _Lowerer:
                     for b in range(a.B):
                         for tt in range(a.T):
                             a.needs[(b, tt)].add((n.chips[0], "W"))
-            if n.kind == "rope":                   # x 在西侧(经 SXM_W 置换 + 直送 VXM),cos/sin 在东侧
-                for v, side in zip(n.ins, ("W", "E", "E")):
-                    a = self.acts[v]
-                    for b in range(a.B):
-                        for tt in range(a.T):
-                            a.needs[(b, tt)].add((n.chips[0], side))
+            if n.kind == "rope":                   # x 在西侧(经 SXM_W 置换 + 直送 VXM),cos/sin 在东侧;多芯片时按需求本地执行
+                V = self.V
+                x, cs, sn, out = (self.acts[v] for v in (n.op.x, n.op.cos, n.op.sin, n.res))
+                D, hd = x.N, n.op.head_dim.value.data
+                partner = rope_partner(D, hd)
+                for tt in range(x.T):
+                    reps, extern = self._tile_reps(n, out, tt)
+                    if not reps:
+                        continue
+                    lanes = range(tt * V, min(D, (tt + 1) * V))
+                    srcs = sorted({int(partner[g]) // V for g in lanes} | {tt})
+                    for ri, c in enumerate(reps):
+                        only = ({c} | extern) if ri == 0 else {c}
+                        for b in range(x.B):
+                            if not self.wanted(out, b, tt, only):
+                                continue
+                            for s in srcs:
+                                x.needs[(b, s)].add((c, "W"))
+                            cs.needs[(b, tt)].add((c, "E"))
+                            sn.needs[(b, tt)].add((c, "E"))
             if n.kind == "matmul" and kshards(n):    # 行切分:第 kt 块只在用到它的那一段的芯片上用
                 x, S = self.acts[n.ins[0]], kshards(n)
                 kb = n.op.k_block.value.data if getattr(n.op, "k_block", None) is not None else 0
                 K = _shape(mm_x(n.mm))[1]
                 sides = {t.plane_side(self.kplane(n, nt)) for nt in range(cdiv(_shape(n.res)[1], self.V))}
                 src = pnode.get(n.ins[0])
-                if kb and src is not None and src.kind == "attn":
+                if kb and src is not None and src.kind in ("attn", "sattn"):
                     from .lower_attention import head_shards, n_shards
                     G, Sa = head_shards(src.op), n_shards(src.op)      # 按 head 切 G 组 × 每组序列并行 Sa 段
                     if G > 1 and G * Sa == S and src.op.heads.value.data // G * src.op.head_dim.value.data == kb * Sa:
@@ -887,6 +1056,12 @@ class _Lowerer:
                             x.needs[(b, kt)].add((c, t.plane_side(p)))
             elif n.kind in ("attn", "sattn"):
                 attn_needs(self, n, t)
+                if n.kind == "sattn":
+                    from .lower_attention import head_shards
+                    Gs = head_shards(n.op)
+                    if Gs > 1 and n.op.sel in pnode:
+                        tk = pnode[n.op.sel]
+                        tk.topk_chips = sorted(set(getattr(tk, "topk_chips", ())) | set(n.chips[:Gs]))
             elif n.kind == "add" and any(kshards(pnode[v]) for v in n.ins if v in pnode) and len(n.chips) > 1:
                 n.replicate = True                     # 一个输入是行切分矩阵乘(各芯片都有):残差加也在各芯片上各做一遍
                 for v in n.ins:
@@ -911,13 +1086,6 @@ class _Lowerer:
                         for c in n.chips:              # 专家张量并行:每颗芯片都要 x(各算 gate 和自己那段 F)
                             for s in sides:
                                 x.needs[(b, kt)].add((c, s))
-        for r in rets:
-            if r not in self.acts:                     # 非激活结果(Gated DeltaNet 的状态),由节点自己处理
-                continue
-            out = self.acts[r]
-            for b in range(out.B):
-                for tt in range(out.T):
-                    out.needs[(b, tt)].add((out.prod(tt), "W"))
 
     def join_carry(self, seg):
         """帧出口与入口必须有完全相同的摆放(出口 = 下一层的入口),所以两者的需求取并集,再并上下一段的需求。"""
@@ -1062,19 +1230,12 @@ class _Lowerer:
         """装一个 320×320 的权重 tile。n_rows < V 时只装前 n_rows 行:其余行保留 plane 里的旧值,
         调用方必须保证输入向量在这些 lane 上为 0(SXM 广播 / 收集时未指定的 lane 填 0)。"""
         n_r = self.V if n_rows is None else n_rows
-        if reg is None and self._before_idx is None and isinstance(rows_loc, list):
-            ops_append = self.ops.append
-            u_mxm = mxm_name(plane)
+        if reg is None and self._before_idx is None:
+            locs = (rows_loc if len(rows_loc) == n_r else rows_loc[:n_r]) if isinstance(rows_loc, list) else [rows_loc(r) for r in range(n_r)]
             f_norm = None if fmt == "i8" else fmt
-            src = self.cur_src
             t_id = self._act_n.get((chip, plane), 0) if self._shadow_depth > 1 else -1
-            for r in range(n_r):
-                s, a = rows_loc[r]
-                rd = FastOp(OP_READ, chip, s, s, a, -1, None, _EMPTY, 1, FLAG_RES, src)
-                inst = FastOp(OP_INSTALL, chip, u_mxm, plane, r, t_id, f_norm, (rd,), 0, 0, src)
-                rd.user0 = inst
-                ops_append(rd)
-                ops_append(inst)
+            self.ops.append(FastOp(OP_INSTALL_TILE, chip, mxm_name(plane), plane, len(locs), t_id,
+                                   (locs, f_norm, None, None, None), _EMPTY, 0, 0, self.cur_src))
             self.activate(plane, chip)
             return
         for r in range(n_r):
@@ -1129,8 +1290,6 @@ class _Lowerer:
         x, out = self.acts[n.ins[0]], self.acts[n.res]
         K, N = _shape(mm_x(n.mm))[1], _shape(n.res)[1]
         KT, NT = cdiv(K, V), cdiv(N, V)
-        if n.bias is not None:
-            raise LoweringError("行切分暂不支持 bias")
         fp4 = isinstance(n.mm, MatmulNvfp4Op)
         wname = None if fp4 else self.names[mm_w(n.mm)[0]]
         xf, fo = fmt_of(mm_x(n.mm)), fmt_of(n.res)
@@ -1155,10 +1314,12 @@ class _Lowerer:
         extern = set(users) - set(reps)
 
         cache = {}
+        bcache = {}
 
         def scale_planes(c, nt):                       # 逐通道 scale 的 4 个字节平面(放东侧不同 slice,每颗芯片每个 tile 一份)
             if (c, nt) not in cache:
-                used, locs = set(), []
+                used = {l[0] for l in bcache.get((c, nt), ())}
+                locs = []
                 for byte in range(4):
                     s_, a_ = self.alloc.alloc(c, "E", avoid=used)
                     used.add(s_)
@@ -1166,6 +1327,18 @@ class _Lowerer:
                     self.preload(c, s_, a_, self.names[n.scales], (nt,), byte=byte)
                 cache[(c, nt)] = locs
             return cache[(c, nt)]
+
+        def bias_planes(c, nt):                        # bias(int32) 的 4 个字节平面(归约时加在输出上,与 scale 不撞 slice)
+            if (c, nt) not in bcache:
+                used = {l[0] for l in cache.get((c, nt), ())}
+                locs = []
+                for byte in range(4):
+                    s_, a_ = self.alloc.alloc(c, "E", avoid=used)
+                    used.add(s_)
+                    locs.append((s_, a_))
+                    self.preload(c, s_, a_, self.names[n.bias], (nt,), byte=byte)
+                bcache[(c, nt)] = locs
+            return bcache[(c, nt)]
         k0 = getattr(n, "k_chip0", 0)
         parts = {}
         for s in shards:                               # 第 s 段的部分和(NP 个字节平面)送到各个 reps
@@ -1238,11 +1411,19 @@ class _Lowerer:
                         self.vxm([self.read(*l, chip=c) for l in locs], "kadd" if kf else "padd", c,
                                  result=False, slot=slot, first=(i == 0), alus=2, fb=_f(kf) if kf else None,
                                  fs=_farr([kshard_headroom(S)]) if kf else None)
-                    extra = [self.read(*l, chip=c) for l in scale_planes(c, nt)] if pc and not kf else []
+                    extra, av = [], set()
+                    if n.bias is not None:
+                        bp = bias_planes(c, nt)
+                        extra.extend(self.read(*l, chip=c) for l in bp)
+                        av.update(l[0] for l in bp)
+                    if pc and not kf:
+                        sp = scale_planes(c, nt)
+                        extra.extend(self.read(*l, chip=c) for l in sp)
+                        av.update(l[0] for l in sp)
                     rs = self.r_slot[(rr, c)] + b if (rr is not None and not kf) else None
                     self.emit_out(n, c, b, nt, extra, fn,
                                   dict(slot=slot, rslot=rs, scale=scale, pc=pc and not kf, fo=_f(fo)), only,
-                                  avoid={l[0] for l in scale_planes(c, nt)} if pc and not kf else ())
+                                  avoid=av)
 
     def lower_matmul(self, n):
         S = kshards(n)
@@ -1467,26 +1648,34 @@ class _Lowerer:
         return out
 
     def lower_rope(self, n):
-        """RoPE:配对 lane 的值由 SXM 置换得到(可来自相邻 tile),与 x、cos、sin 同拍到达 VXM。"""
-        V, c = self.V, n.chips[0]
+        """RoPE:配对 lane 的值由 SXM 置换得到(可来自相邻 tile),与 x、cos、sin 同拍到达 VXM。
+        多芯片时按需求在用到该 tile 的各芯片上本地执行(消除芯片 0 汇聚/广播瓶颈)。"""
+        V = self.V
         x, cs, sn, out = (self.acts[v] for v in (n.op.x, n.op.cos, n.op.sin, n.res))
         D, hd = x.N, n.op.head_dim.value.data
         partner = rope_partner(D, hd)
-        for b in range(x.B):
-            for tt in range(x.T):
-                lanes = range(tt * V, min(D, (tt + 1) * V))
-                srcs = sorted({int(partner[g]) // V for g in lanes})
-                perm = [-1] * V
-                for g in lanes:
-                    perm[g - tt * V] = srcs.index(int(partner[g]) // V) * V + int(partner[g]) % V
-                src_locs = self.distinct(c, [x.loc[(c, "W", b, s)] for s in srcs], ["W"] * len(srcs))
-                xs = self.perm([self.read(*l, chip=c) for l in src_locs], "SXM_W", perm, chip=c)
-                rx = self.read(*x.loc[(c, "W", b, tt)], chip=c)
-                lc, ls = self.distinct(c, [cs.loc[(c, "E", b, tt)], sn.loc[(c, "E", b, tt)]], ["E", "E"])
-                rc = self.read(*lc, chip=c)
-                rs = self.read(*ls, chip=c)
-                self.deliver(lambda rx=rx, xs=xs, rc=rc, rs=rs: self.vxm(
-                    [rx, xs, rc, rs], "rope", c, fa=_f(fmt_of(n.op.x)), fo=_f(fmt_of(n.res))), out, b, tt, c)
+        for tt in range(x.T):
+            reps, extern = self._tile_reps(n, out, tt)
+            if not reps:
+                continue
+            lanes = range(tt * V, min(D, (tt + 1) * V))
+            srcs = sorted({int(partner[g]) // V for g in lanes})
+            perm = [-1] * V
+            for g in lanes:
+                perm[g - tt * V] = srcs.index(int(partner[g]) // V) * V + int(partner[g]) % V
+            for ri, c in enumerate(reps):
+                only = ({c} | extern) if ri == 0 else {c}
+                for b in range(x.B):
+                    if not self.wanted(out, b, tt, only):
+                        continue
+                    src_locs = self.distinct(c, [x.loc[(c, "W", b, s)] for s in srcs], ["W"] * len(srcs))
+                    xs = self.perm([self.read(*l, chip=c) for l in src_locs], "SXM_W", perm, chip=c)
+                    rx = self.read(*x.loc[(c, "W", b, tt)], chip=c)
+                    lc, ls = self.distinct(c, [cs.loc[(c, "E", b, tt)], sn.loc[(c, "E", b, tt)]], ["E", "E"])
+                    rc = self.read(*lc, chip=c)
+                    rs = self.read(*ls, chip=c)
+                    self.deliver(lambda rx=rx, xs=xs, rc=rc, rs=rs, c=c: self.vxm(
+                        [rx, xs, rc, rs], "rope", c, fa=_f(fmt_of(n.op.x)), fo=_f(fmt_of(n.res))), out, b, tt, c, only)
 
     def _install_ones(self, c, planes):
         """在芯片 c 的西侧准备全 1 矩阵并装进 planes(如 (0,) 或 (0, 1))。
@@ -1519,12 +1708,11 @@ class _Lowerer:
     def lower_layernorm(self, n, c, only=None):
         """LayerNorm:在 RMSNorm 的做法上再用全 1 矩阵求 Σx。
         int8:x² 的高低字节走 plane 0 / 1,x 本身走 plane 0 的另一个累加器 slot —— Σx、Σx² 都是精确整数;
-        FP8:x²/SQ_SCALE 编码成 E4M3 走 plane 0,x 走 plane 1(按 FP8 整数单位精确累加)。
+        FP8:x²/SQ_SCALE 编码成 E4M3 走 plane 0,x 走 plane 1(按 FP8 整数单位精确累加);
+        16 位(双 E4M3):x² 走 plane 0,lo 字节走 plane 1(slot B+b)先存 lnsx,hi 字节走 plane 1(slot b)进 lnst 精确求和。
         μ 和 1/σ 存进 VXM slot,再逐 tile 算 (x − μ)·w·r·scale_out + b·scale_b。"""
         t, V, op = self.t, self.V, n.op
         x, out = self.acts[op.x], self.acts[n.res]
-        if x.x2:
-            raise LoweringError("LayerNorm 暂不支持 16 位输入")
         D, T, B = _shape(op.x)[1], x.T1, x.B
         s_in, s_out, s_b, eps = (getattr(op, k).value.data for k in ("scale_in", "scale_out", "scale_b", "eps"))
         self._install_ones(c, (0, 1))
@@ -1542,9 +1730,9 @@ class _Lowerer:
                 last, first = tt == T - 1, tt == 0
                 mv = (lambda v, p, s, f=None: self.matvec_out(v, p, s, first, chip=c, fmt=f)) if last \
                     else (lambda v, p, s, f=None: self.matvec(v, p, s, first, chip=c, fmt=f))
-                # x 另读一次直接流向西侧 MXM 求 Σx(VXM 在东边,一条 stream 只能往一个方向)
-                rx2 = self.read_tiles(c, b, tt, [x])[0]
                 if fa == "i8":
+                    # x 另读一次直接流向西侧 MXM 求 Σx(VXM 在东边,一条 stream 只能往一个方向)
+                    rx2 = self.read_tiles(c, b, tt, [x])[0]
                     sx = mv(rx2, 0, B + b)                    # Σx 与 hi 同在 plane 0:先单独交给 VXM 存起来(先发,保证先排)
                     if last:
                         self.vxm([sx], "lnsx", c, result=False, slot=vs + b)
@@ -1553,20 +1741,34 @@ class _Lowerer:
                     res = [mv(hi, 0, b), mv(lo, 1, b)]
                     if last:
                         self.vxm(res, "lnst", c, result=False, slot=vs + b, scale=s_in, scale_b=eps, dim=D, lanes=T * V)
+                elif fa == "e4m3x2":
+                    rlo2 = self.read(*x.loc[(c, "W", b, T + tt)], chip=c)
+                    slo = mv(rlo2, 1, B + b, "e4m3")          # Σlo 先存进 slot,再由 lnst 与 Σhi 精确合并
+                    if last:
+                        self.vxm([slo], "lnsx", c, result=False, slot=vs + b)
+                    rxs = self.read_tiles(c, b, tt, [x])
+                    sq = self.vxm(rxs, "sqf", c, fa=fa)
+                    rhi2 = self.read(*x.loc[(c, "W", b, tt)], chip=c)
+                    res = [mv(sq, 0, b, SQ_FMT), mv(rhi2, 1, b, "e4m3")]
+                    if last:
+                        self.vxm(res, "lnst", c, result=False, slot=vs + b, scale=s_in, scale_b=eps, dim=D,
+                                 fa=fa, ush=UNIT_SHIFT[SQ_FMT])
                 else:
+                    rx2 = self.read_tiles(c, b, tt, [x])[0]
                     (rx,) = self.read_tiles(c, b, tt, [x])
                     sq = self.vxm([rx], "sqf", c, fa=fa)
                     res = [mv(sq, 0, b, SQ_FMT), mv(rx2, 1, b, fa)]
                     if last:
                         self.vxm(res, "lnst", c, result=False, slot=vs + b, scale=s_in, scale_b=eps, dim=D,
                                  fa=fa, ush=UNIT_SHIFT[SQ_FMT])
+        for b in range(B):
             for tt in range(T):
                 if not self.wanted(out, b, tt, only):
                     continue
                 rxs = self.read_tiles(c, b, tt, [x])
                 rw = self.read(*wloc[tt], chip=c)
                 rb = self.read(*bloc[tt], chip=c)
-                self.deliver_parts(lambda part, rxs=rxs, rw=rw, rb=rb: self.vxm(
+                self.deliver_parts(lambda part, rxs=rxs, rw=rw, rb=rb, b=b: self.vxm(
                     rxs + [rw, rb], "lnmul", c, slot=vs + b, scale=s_out, scale_b=s_b, fa=_f(fa), fo=_f(fo), part=part),
                     out, b, tt, c, only)
 
@@ -1576,14 +1778,16 @@ class _Lowerer:
         return list(n.chips) if len(n.chips) > 1 else n.chips[:1]
 
     def lower_norm(self, n):
+        if isinstance(n.op, RmsNormHeadOp):
+            self.lower_rmsnorm_head(n)
+            return
         out = self.acts[n.res]
         users = {c for need in out.needs.values() for c, _ in need}
         reps = [c for c in self.norm_replicas(n) if c in users] or n.chips[:1]   # 只在用得到输出的芯片上算
         extern = users - set(reps)
         for i, c in enumerate(reps):
             only = None if len(reps) == 1 else ({c} | extern if i == 0 else {c})
-            fn = (self.lower_layernorm if isinstance(n.op, LayerNormOp)
-                  else self.lower_rmsnorm_head if isinstance(n.op, RmsNormHeadOp) else self.lower_rmsnorm)
+            fn = self.lower_layernorm if isinstance(n.op, LayerNormOp) else self.lower_rmsnorm
             fn(n, c, only)
 
     def lower_rmsr(self, n):
@@ -1624,11 +1828,9 @@ class _Lowerer:
                     ml = self.matvec_out(lo, 1, b, tt == 0, chip=c)
                     self.vxm([mh, ml], "rms", c, result=False, slot=vs + b, scale=s_in, scale_b=eps, dim=D, lanes=T * V)
 
-    def lower_rmsnorm_head(self, n, c, only=None):
-        """逐 head 的 RMSNorm(Qwen3 的 q_norm / k_norm)。head_dim 不一定整除 320,一个 head 可能跨两个 tile,
-        所以每个 lane 所在 head 的 Σx² 用 MXM 求:G(kt, nt)[i][j] = 1 当且仅当输入 tile kt 的 lane i 与输出 tile nt 的
-        lane j 属于同一个 head;对每个输出 tile 把相关输入 tile 的 x² 乘 G 累加起来(int8 拆高低字节、FP8 用 E4M3 的
-        x²/SQ_SCALE,同 RMSNorm)。G 与 token 无关,一批 token 共用一次装载。之后逐 lane 的 r 与乘法沿用 RMSNorm。"""
+    def lower_rmsnorm_head(self, n):
+        """逐 head 的 RMSNorm(Qwen3 的 q_norm / k_norm)。按需只在真正用到该输出 tile 的芯片上计算,
+        跳过不需要的 tile(与按 head 切结合时省去 75~85% 的群矩阵装载与跨片通信)。"""
         t, V, op = self.t, self.V, n.op
         x, out = self.acts[op.x], self.acts[n.res]
         if x.x2:
@@ -1645,46 +1847,56 @@ class _Lowerer:
         def near(nt):                               # 与输出 tile nt 有共同 head 的输入 tile
             h0, h1 = nt * V // hd, (min(D, (nt + 1) * V) - 1) // hd
             return list(range(h0 * hd // V, ((h1 + 1) * hd - 1) // V + 1))
-        wloc = {}
-        for tt in range(T):
-            wloc[tt] = self.alloc.alloc(c, "E")
-            self.preload(c, *wloc[tt], self.names[op.w], (tt,), xform=f"tile:{D // hd}")
-        vs = self.vslot
-        self.vslot += B * T
+
+        per_chip = defaultdict(list)
         for nt in range(T):
-            ps = [(2 * nt) % P, (2 * nt + 1) % P] if i8 else [nt % P]      # int8:高低字节各一个 plane
-            kts = near(nt)
-            for ki, kt in enumerate(kts):
-                for p in ps:
-                    side = t.plane_side(p)
-                    rows = []
-                    for r in range(V):
-                        rows.append(self.alloc.alloc(c, side))
-                        self.preload(c, *rows[-1], "__grp__", (r, 0), xform=f"grp:{hd}:{kt}:{nt}:{D}")
-                    self.install_tile(c, p, lambda r, rows=rows: rows[r])
-                for b in range(B):
-                    last = ki == len(kts) - 1
-                    (rx,) = self.read_tiles(c, b, kt, [x])
-                    parts = [self.vxm([rx], "sqhi", c), self.vxm([rx], "sqlo", c)] if i8 else [self.vxm([rx], "sqf", c, fa=fa)]
-                    res = []
-                    for p, v in zip(ps, parts):
-                        f_ = None if i8 else SQ_FMT
+            reps, extern = self._tile_reps(n, out, nt)
+            for ri, c in enumerate(reps):
+                only = ({c} | extern) if ri == 0 else {c}
+                if any(self.wanted(out, b, nt, only) for b in range(B)):
+                    per_chip[c].append((nt, only))
+        for c, items in sorted(per_chip.items()):
+            wloc = {}
+            for nt, _ in items:
+                wloc[nt] = self.alloc.alloc(c, "E")
+                self.preload(c, *wloc[nt], self.names[op.w], (nt,), xform=f"tile:{D // hd}")
+            vs = self.vslot
+            self.vslot += B * len(items)
+            for idx_nt, (nt, only) in enumerate(items):
+                ps = [(2 * idx_nt) % P, (2 * idx_nt + 1) % P] if i8 else [idx_nt % P]
+                kts = near(nt)
+                bs = [b for b in range(B) if self.wanted(out, b, nt, only)]
+                for ki, kt in enumerate(kts):
+                    for p in ps:
+                        side = t.plane_side(p)
+                        rows = self.alloc.alloc_tile(c, side, V)
+                        for r, loc in enumerate(rows):
+                            self.preload(c, *loc, "__grp__", (r, 0), xform=f"grp:{hd}:{kt}:{nt}:{D}")
+                        self.install_tile(c, p, rows)
+                    for b in bs:
+                        last = ki == len(kts) - 1
+                        (rx,) = self.read_tiles(c, b, kt, [x])
+                        parts = [self.vxm([rx], "sqhi", c), self.vxm([rx], "sqlo", c)] if i8 else [self.vxm([rx], "sqf", c, fa=fa)]
+                        res = []
+                        for p, v in zip(ps, parts):
+                            f_ = None if i8 else SQ_FMT
+                            if last:
+                                res.append(self.matvec_out(v, p, b, ki == 0, chip=c, fmt=f_))
+                            else:
+                                self.matvec(v, p, b, ki == 0, chip=c, fmt=f_)
                         if last:
-                            res.append(self.matvec_out(v, p, b, ki == 0, chip=c, fmt=f_))
-                        else:
-                            self.matvec(v, p, b, ki == 0, chip=c, fmt=f_)
-                    if last:
-                        kw = dict(lanes=hd) if i8 else dict(fa=fa, ush=UNIT_SHIFT[SQ_FMT])
-                        self.vxm(res, "rms", c, result=False, slot=vs + b * T + nt, scale=s_in, scale_b=eps, dim=hd, **kw)
-        for b in range(B):
-            for tt in range(T):
-                if not self.wanted(out, b, tt, only):
-                    continue
-                rxs = self.read_tiles(c, b, tt, [x])
-                rw = self.read(*wloc[tt], chip=c)
-                self.deliver_parts(lambda part, rxs=rxs, rw=rw, b=b, tt=tt: self.vxm(
-                    rxs + [rw], "rmsmul", c, slot=vs + b * T + tt, scale=s_out, fa=_f(fa), fo=_f(fo), part=part),
-                    out, b, tt, c, only)
+                            kw = dict(lanes=hd) if i8 else dict(fa=fa, ush=UNIT_SHIFT[SQ_FMT])
+                            self.vxm(res, "rms", c, result=False, slot=vs + b * len(items) + idx_nt,
+                                     scale=s_in, scale_b=eps, dim=hd, **kw)
+            for b in range(B):
+                for idx_nt, (nt, only) in enumerate(items):
+                    if not self.wanted(out, b, nt, only):
+                        continue
+                    rxs = self.read_tiles(c, b, nt, [x])
+                    rw = self.read(*wloc[nt], chip=c)
+                    self.deliver_parts(lambda part, rxs=rxs, rw=rw, b=b, idx_nt=idx_nt: self.vxm(
+                        rxs + [rw], "rmsmul", c, slot=vs + b * len(items) + idx_nt, scale=s_out,
+                        fa=_f(fa), fo=_f(fo), part=part), out, b, nt, c, only)
 
     def lower_rmsnorm(self, n, c, only=None):
         """RMSNorm:Σx² 用 MXM 的全 1 矩阵求和(结果自动广播到所有 lane)。x² 超出 int8,拆成高低两个字节,
@@ -1727,13 +1939,14 @@ class _Lowerer:
                 mh = self.matvec_out(hi, 0, b, tt == 0, chip=c)
                 ml = self.matvec_out(lo, 1, b, tt == 0, chip=c)
                 self.vxm([mh, ml], "rms", c, result=False, slot=vs + b, scale=s_in, scale_b=eps, dim=D, lanes=T * V)
+        for b in range(x.B):
             for tt in range(T):
                 if not self.wanted(out, b, tt, only):
                     continue
                 rxs = self.read_tiles(c, b, tt, [x])
                 rw = self.read(*wloc[tt], chip=c)
-                self.deliver_parts(lambda part, rxs=rxs, rw=rw: self.vxm(rxs + [rw], "rmsmul", c, slot=vs + b, scale=s_out,
-                                                                         fa=_f(fa), fo=_f(fo), part=part), out, b, tt, c, only)
+                self.deliver_parts(lambda part, rxs=rxs, rw=rw, b=b: self.vxm(
+                    rxs + [rw], "rmsmul", c, slot=vs + b, scale=s_out, fa=_f(fa), fo=_f(fo), part=part), out, b, tt, c, only)
 
     def lower_shuffle(self, n):
         """每个输出 tile:来源 tile 各经一次 SXM 置换(互不重叠的 lane),VXM 把它们相加(码字与 0 相加不变)。"""
@@ -2001,7 +2214,8 @@ class _Lowerer:
         位置数超过一个向量(S > 320)时按 320 个位置一个 tile:各 tile 轮流装进西侧的两个 plane(装下一个 tile
         与算这一个重叠),route 做流式 top-k —— 第一个 tile 直接取 top-k,之后每个 tile 与寄存器里已有的
         k 个(位置, 键)合并再取 top-k;(键降序, 位置升序)是全序,逐 tile 合并与一次全局取 top-k 逐位一致。"""
-        t, V, c, op = self.t, self.V, n.chips[0], n.op
+        t, V, op = self.t, self.V, n.op
+        chips = getattr(n, "topk_chips", None) or [n.chips[0]]
         qi = self.acts[op.qi]
         H, di, k = op.heads.value.data, op.dim.value.data, op.k.value.data
         S = _shape(op.kit)[1]
@@ -2017,33 +2231,33 @@ class _Lowerer:
         ush = UNIT_SHIFT[fq] + UNIT_SHIFT[fk]
         reg0 = self.reg_rr % t.n_idx_regs
         self.reg_rr += k * Bq
-        qh = {}
-        for bq in range(Bq):                          # q 的各 head 只广播一次,所有位置 tile 共用
-            for h in range(H):
-                gl = [h * di + r for r in range(di)]
-                ts = sorted({g // V for g in gl})
-                locs = self.distinct(c, [qi.loc[(c, "W", bq, x)] for x in ts], ["W"] * len(ts))
-                qh[(bq, h)] = (locs, [ts.index(g // V) * V + g % V for g in gl])
         ST = cdiv(S, V)
-        for st in range(ST):
-            P = st % t.mxm_planes_per_side            # 西侧 plane 轮流用
-            rows = []
-            for r in range(di):
-                rows.append(self.alloc.alloc(c, "W"))
-                self.preload(c, *rows[-1], self.names[op.kit], (r, st))
-            self.install_tile(c, P, lambda r: rows[r], fmt=_f(fk), n_rows=di)    # q_h 只占前 di 个 lane,其余为 0
-            vloc = self.alloc.alloc(c, "W")
-            self.preload(c, *vloc, self.names[op.valid], (0, st))
-            for bq in range(Bq):                      # 每个 token 各选各的 top-k,写进各自的一段索引寄存器
-                vs = self.vslot
-                self.vslot += 1
+        for c in chips:
+            qh = {}
+            for bq in range(Bq):                      # q 的各 head 只广播一次,所有位置 tile 共用
                 for h in range(H):
-                    q = self.bcast(c, *qh[(bq, h)])
-                    mv = self.matvec_out(q, P, 0, True, chip=c, fmt=_f(fq))
-                    self.vxm([mv], "iacc", c, result=False, slot=vs, first=(h == 0), ush=ush or None,
-                             fs=_farr([op.scale.value.data, hw[h]]), alus=3)
-                self.route_op(self.read(*vloc, chip=c), k, min(V, S - st * V), 0.0,
-                              (reg0 + bq * k) % t.n_idx_regs, chip=c, slot=vs, off=st * V, merge=st > 0)
+                    gl = [h * di + r for r in range(di)]
+                    ts = sorted({g // V for g in gl})
+                    locs = self.distinct(c, [qi.loc[(c, "W", bq, x)] for x in ts], ["W"] * len(ts))
+                    qh[(bq, h)] = (locs, [ts.index(g // V) * V + g % V for g in gl])
+            for st in range(ST):
+                P = st % t.mxm_planes_per_side        # 西侧 plane 轮流用
+                rows = self.alloc.alloc_tile(c, "W", di)
+                for r, loc in enumerate(rows):
+                    self.preload(c, *loc, self.names[op.kit], (r, st))
+                self.install_tile(c, P, rows, fmt=_f(fk), n_rows=di)    # q_h 只占前 di 个 lane,其余为 0
+                vloc = self.alloc.alloc(c, "W")
+                self.preload(c, *vloc, self.names[op.valid], (0, st))
+                for bq in range(Bq):                  # 每个 token 各选各的 top-k,写进各自的一段索引寄存器
+                    vs = self.vslot
+                    self.vslot += 1
+                    for h in range(H):
+                        q = self.bcast(c, *qh[(bq, h)])
+                        mv = self.matvec_out(q, P, 0, True, chip=c, fmt=_f(fq))
+                        self.vxm([mv], "iacc", c, result=False, slot=vs, first=(h == 0), ush=ush or None,
+                                 fs=_farr([op.scale.value.data, hw[h]]), alus=3)
+                    self.route_op(self.read(*vloc, chip=c), k, min(V, S - st * V), 0.0,
+                                  (reg0 + bq * k) % t.n_idx_regs, chip=c, slot=vs, off=st * V, merge=st > 0)
         self.idx_regs[op.res] = (reg0, k)
 
     def lower_sattn(self, n):

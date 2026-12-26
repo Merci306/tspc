@@ -207,10 +207,10 @@ def kshard_headroom(S: int) -> float:
 
 
 def kshard_out(x, fx: str, w, fw: str, S: int, scale, relu: bool, fo: str, pf: str, tile: int = 320,
-               block: int = 0, r=None) -> np.ndarray:
+               block: int = 0, r=None, bias=None) -> np.ndarray:
     """行切分、部分和用低精度传输:每段 v_s = 精确部分和 × scale(scale 是标量或逐通道向量,给了 r 时再乘 r[b]),
     编码成 pf(先除以 H = kshard_headroom(S) 防饱和;e4m3x2 两个字节平面 / e4m3 一个),解码后乘回 H、
-    按段的顺序用 float32 相加,最后 relu、编码成输出格式。支持普通 8 位与 NVFP4 权重。"""
+    按段的顺序用 float32 相加,再加 bias·scale(若有)、relu、编码成输出格式。支持普通 8 位与 NVFP4 权重。"""
     xu, wu = units(x, fx), _weight_units(w, fw)
     sh = 2.0 ** -(UNIT_SHIFT[fx] + UNIT_SHIFT[fw])
     sc = np.asarray(scale, np.float32).astype(np.float64) if np.ndim(scale) else float(scale)
@@ -227,7 +227,10 @@ def kshard_out(x, fx: str, w, fw: str, S: int, scale, relu: bool, fo: str, pf: s
             v = v * rv
         part = (decode(encode(v / H, pf), pf) * H).astype(np.float32)
         total = part if total is None else (total + part).astype(np.float32)
-    return requant(total.astype(np.float64), 1.0, relu, fo)
+    acc = total.astype(np.float64)
+    if bias is not None:
+        acc = acc + np.asarray(bias, np.int64).astype(np.float64) * sc
+    return requant(acc, 1.0, relu, fo)
 
 
 def quant_fp(x, fmt: str, scale: float) -> np.ndarray:
